@@ -1,49 +1,49 @@
 {
-  "timestamp": "2026-11-28T15:50:02Z",
+  "timestamp": "2026-11-28T16:29:17Z",
   "target_environment": "Render Free (0.1 vCPU / 512 MB RAM)",
-  "port_bind_ms": 2643.54,
-  "background_hydration_ms": 5614.57,
-  "idle_rss_mb": 361.3,
-  "peak_cgroup_memory_mb": 385.43,
-  "memory_headroom_mb": 126.57,
+  "port_bind_ms": 2682.67,
+  "background_hydration_ms": 1594.68,
+  "idle_rss_mb": 235.07,
+  "peak_cgroup_memory_mb": 311.4,
+  "memory_headroom_mb": 200.6,
   "cgroup_memory_limit_mb": 512.0,
-  "p50_latency_ms": 26.84,
-  "p95_latency_ms": 1836.55,
-  "p99_latency_ms": 2167.54,
-  "mean_latency_ms": 268.69,
+  "p50_latency_ms": 18.06,
+  "p95_latency_ms": 2125.56,
+  "p99_latency_ms": 3089.59,
+  "mean_latency_ms": 365.04,
   "total_requests": 32,
   "concurrency": 3,
   "endpoint_breakdown": {
     "/api/v1/health": {
       "count": 7,
-      "p50_ms": 10.54,
-      "p95_ms": 175.88
+      "p50_ms": 5.08,
+      "p95_ms": 169.02
     },
     "/api/v1/supervisor/status": {
       "count": 7,
-      "p50_ms": 6.49,
-      "p95_ms": 26.84
+      "p50_ms": 5.64,
+      "p95_ms": 1423.16
     },
     "/api/v1/screener?limit=50": {
       "count": 6,
-      "p50_ms": 64.36,
-      "p95_ms": 153.87
+      "p50_ms": 39.24,
+      "p95_ms": 59.32
     },
     "/api/v1/stocks/RELIANCE/status": {
       "count": 6,
-      "p50_ms": 50.65,
-      "p95_ms": 74.91
+      "p50_ms": 7.73,
+      "p95_ms": 58.92
     },
     "/api/v1/copilot/deliberate": {
       "count": 6,
-      "p50_ms": 1755.38,
-      "p95_ms": 2167.54
+      "p50_ms": 1867.04,
+      "p95_ms": 3089.59
     }
   },
   "memory_ceiling_check": {
     "threshold_mb": 410.0,
-    "peak_observed_mb": 385.43,
-    "oom_buffer_mb": 126.57,
+    "peak_observed_mb": 311.4,
+    "oom_buffer_mb": 200.6,
     "status": "PASS (VERIFIED SAFE)"
   }
 }

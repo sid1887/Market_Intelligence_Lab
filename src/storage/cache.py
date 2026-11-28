@@ -45,7 +45,7 @@ def register_memory_guard_hook(hook_fn) -> None:
         _MEMORY_GUARD_HOOKS.append(hook_fn)
 
 
-def enforce_rss_memory_guard(threshold_mb: float = 375.0) -> Dict[str, Any]:
+def enforce_rss_memory_guard(threshold_mb: float = 365.0) -> Dict[str, Any]:
     """
     Checks process RSS memory against threshold. If exceeded, triggers emergency cache
     eviction and garbage collection to protect Render's 512 MB container against SIGKILL 137.

@@ -8,6 +8,21 @@ export function getApiBase(): string {
   return raw.endsWith("/api/v1") ? raw : `${raw.replace(/\/$/, "")}/api/v1`;
 }
 
+export function getDirectBackendApiBase(): string {
+  const envDirect = process.env.NEXT_PUBLIC_RENDER_BACKEND_URL;
+  if (envDirect) {
+    return envDirect.endsWith("/api/v1") ? envDirect : `${envDirect.replace(/\/$/, "")}/api/v1`;
+  }
+  if (
+    typeof window !== "undefined" &&
+    !window.location.hostname.includes("localhost") &&
+    !window.location.hostname.includes("127.0.0.1")
+  ) {
+    return "https://mil-quant-backend.onrender.com/api/v1";
+  }
+  return getApiBase();
+}
+
 export const API_BASE = getApiBase();
 
 export function getPortfolioProxyBase(): string {

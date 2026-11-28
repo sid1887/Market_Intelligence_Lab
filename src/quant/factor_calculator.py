@@ -135,7 +135,7 @@ def _compute_symbol_factors_chunk(args: Tuple[str, List[str], Optional[int]]) ->
         for symbol in sym_chunk:
             if recent_bars:
                 cur = conn.execute("""
-                    SELECT trading_date, open, high, low, close, volume
+                    SELECT trading_date, open, high, low, close, adj_close, volume
                     FROM (
                         SELECT trading_date, open, high, low, close, COALESCE(adj_close, close) AS adj_close, volume
                         FROM ohlcv_daily

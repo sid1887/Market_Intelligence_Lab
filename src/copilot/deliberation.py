@@ -13,12 +13,15 @@ Supports live multi-turn history and live streaming via Server-Sent Events (SSE)
 
 import os
 import re
+import gc
 import json
 import time
 import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import AsyncGenerator, Dict, Any, List, Optional, Tuple
+
+LLM_STAGE_TIMEOUT_SEC = 12.0
 
 from src.copilot.llm_client import (
     get_copilot_client,
@@ -638,6 +641,12 @@ class MultiAgentDeliberationEngine:
             }
         })
         yield "data: [DONE]\n\n"
+        try:
+            from src.storage.cache import enforce_rss_memory_guard
+            gc.collect()
+            enforce_rss_memory_guard(threshold_mb=365.0)
+        except Exception:
+            gc.collect()
 
     # ─────────────────────────────────────────────────────────────────────────────
     # 5. 3-AGENT COMMITTEE STREAM (DEBATE_THESIS)
@@ -792,6 +801,7 @@ class MultiAgentDeliberationEngine:
                 "position_sizing": verdict_meta.get("position_sizing", {}),
                 "trader_dna_eval": verdict_meta.get("trader_dna_eval", {}),
                 "regime_analogs": verdict_meta.get("regime_analogs"),
+                "conformal_cones": verdict_meta.get("conformal_cones"),
                 "bull_thesis": bull_content,
                 "bear_thesis": bear_content,
                 "judge_memo": judge_content,
@@ -801,6 +811,12 @@ class MultiAgentDeliberationEngine:
             }
         })
         yield "data: [DONE]\n\n"
+        try:
+            from src.storage.cache import enforce_rss_memory_guard
+            gc.collect()
+            enforce_rss_memory_guard(threshold_mb=365.0)
+        except Exception:
+            gc.collect()
 
     # ─────────────────────────────────────────────────────────────────────────────
     # 6. DETERMINISTIC SYNTHESIS ENGINES
@@ -1184,7 +1200,10 @@ class MultiAgentDeliberationEngine:
             {"role": "system", "content": f"You are a specialized institutional quant agent: {role}. Be concise, analytical, and cite specific data points."},
             {"role": "user", "content": f"Context:\n{json.dumps(compact_ctx, indent=2, default=str)}\n\n{f'Prior Bull Thesis:\n{counter_argument}' if counter_argument else ''}\n\nTask:\n{instruction}"}
         ]
-        reply = await call_llm_completion(messages, max_tokens=650, temperature=0.3)
+        reply = await asyncio.wait_for(
+            call_llm_completion(messages, max_tokens=650, temperature=0.3),
+            timeout=LLM_STAGE_TIMEOUT_SEC,
+        )
         return reply or ""
 
     async def _stream_llm_judge(
@@ -1212,7 +1231,10 @@ class MultiAgentDeliberationEngine:
                 )
             }
         ]
-        content = await call_llm_completion(messages, max_tokens=750, temperature=0.3) or ""
+        content = await asyncio.wait_for(
+            call_llm_completion(messages, max_tokens=750, temperature=0.3),
+            timeout=LLM_STAGE_TIMEOUT_SEC,
+        ) or ""
         sym = context.get("symbol", "")
         price = context.get("current_price", 0.0)
         forecast = context.get("forecast_20d", {})
@@ -1599,6 +1621,7 @@ class MultiAgentDeliberationEngine:
             "coaching": eval_res,
             "trader_dna_eval": eval_res,
             "regime_analogs": regime_report.to_dict() if regime_report and hasattr(regime_report, "to_dict") else None,
+            "conformal_cones": ctx.get("conformal_cones") or ctx.get("forecast_20d", {}).get("conformal_cones"),
         }
 
     async def deliberate_json(
@@ -1696,6 +1719,7 @@ class MultiAgentDeliberationEngine:
                 "position_sizing": verdict_meta.get("position_sizing", {}),
                 "trader_dna_eval": verdict_meta.get("trader_dna_eval", {}),
                 "regime_analogs": verdict_meta.get("regime_analogs"),
+                "conformal_cones": verdict_meta.get("conformal_cones"),
                 "bull_thesis": bull_content,
                 "bear_thesis": bear_content,
                 "judge_memo": judge_content,

@@ -1,0 +1,50 @@
+name: Daily EOD OHLCV & Factors Sync
+
+on:
+  schedule:
+    # Weekdays 18:30 IST (13:00 UTC) post-NSE settlement
+    - cron: "0 13 * * 1-5"
+  workflow_dispatch:
+
+concurrency:
+  group: mil-eod-sync
+  cancel-in-progress: true
+
+jobs:
+  run-eod-sync:
+    name: Daily EOD OHLCV + Total-Return Factor Sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Fast Worker Dependencies
+        run: |
+          pip install -r requirements-worker.txt
+
+      - name: Execute Daily EOD OHLCV + Factor Sync
+        env:
+          RENDER_API_URL: ${{ secrets.RENDER_API_URL || secrets.RENDER_BACKEND_URL }}
+          RENDER_BACKEND_URL: ${{ secrets.RENDER_API_URL || secrets.RENDER_BACKEND_URL }}
+          MIL_INTERNAL_SYNC_SECRET: ${{ secrets.MIL_INTERNAL_SYNC_SECRET || secrets.INTERNAL_SYNC_TOKEN }}
+          INTERNAL_SYNC_TOKEN: ${{ secrets.MIL_INTERNAL_SYNC_SECRET || secrets.INTERNAL_SYNC_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python scripts/cloud_worker.py --mode eod
+
+      - name: Commit & Push Updated Cloud Seed Snapshot
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/cloud_seed_snapshot.json.gz 2>/dev/null || true
+          git diff --staged --quiet || (git commit -m "chore(data): daily EOD OHLCV & factor snapshot sync [skip ci]" && git push)

@@ -728,6 +728,176 @@ def run_ml_tournament_pipeline(
     return result
 
 
+def build_eod_delta_payload(
+    db: DatabaseManager,
+    lookback_days: int = 10,
+    max_bars: int = 15000,
+) -> Dict[str, Any]:
+    """
+    Extracts delta OHLCV bars and latest quant/technical factor updates from SQLite
+    for pushing to Render POST /api/v1/internal/sync.
+    """
+    ohlcv_bars: List[Dict[str, Any]] = []
+    factor_updates: List[Dict[str, Any]] = []
+    latest_date: Optional[str] = None
+
+    with db.get_connection() as conn:
+        max_row = conn.execute("SELECT MAX(trading_date) FROM ohlcv_daily WHERE is_synthetic = 0").fetchone()
+        if max_row and max_row[0]:
+            latest_date = str(max_row[0])
+            cutoff_dt = datetime.datetime.strptime(latest_date, "%Y-%m-%d") - datetime.timedelta(days=lookback_days)
+            cutoff_str = cutoff_dt.strftime("%Y-%m-%d")
+            bar_rows = conn.execute(
+                """
+                SELECT symbol, trading_date, series, open, high, low, close, prev_close, volume
+                FROM ohlcv_daily
+                WHERE trading_date >= ? AND COALESCE(is_synthetic, 0) = 0 AND (series = 'EQ' OR series IS NULL)
+                ORDER BY trading_date DESC, symbol ASC
+                LIMIT ?
+                """,
+                (cutoff_str, max_bars),
+            ).fetchall()
+            ohlcv_bars = [dict(r) for r in bar_rows]
+
+        qf_max_row = conn.execute("SELECT MAX(trading_date) FROM quant_factors_daily WHERE COALESCE(is_orphaned, 0) = 0").fetchone()
+        if qf_max_row and qf_max_row[0]:
+            qf_date = str(qf_max_row[0])
+            has_fd = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factors_daily'").fetchone())
+            if has_fd:
+                f_rows = conn.execute(
+                    """
+                    SELECT q.symbol, q.trading_date,
+                           COALESCE(q.ret_1d, fd.ret_1d) AS ret_1d,
+                           COALESCE(q.ret_5d, fd.ret_5d) AS ret_5d,
+                           COALESCE(q.ret_20d, fd.ret_20d) AS ret_20d,
+                           COALESCE(q.sma_20, fd.sma_20) AS sma_20,
+                           COALESCE(q.sma_50, fd.sma_50) AS sma_50,
+                           COALESCE(q.sma_200, fd.sma_200) AS sma_200,
+                           COALESCE(q.volatility_annualized, fd.volatility_annualized) AS volatility_annualized,
+                           q.roe_pct, q.opm_pct, q.debt_to_equity, q.ttm_pe,
+                           q.volume_ratio_20d, q.volume_zscore_50d,
+                           q.distance_52w_high, q.distance_52w_low
+                    FROM quant_factors_daily q
+                    LEFT JOIN factors_daily fd ON q.symbol = fd.symbol AND q.trading_date = fd.trading_date
+                    WHERE q.trading_date = ? AND COALESCE(q.is_orphaned, 0) = 0
+                    """,
+                    (qf_date,),
+                ).fetchall()
+            else:
+                f_rows = conn.execute(
+                    """
+                    SELECT q.symbol, q.trading_date,
+                           q.ret_1d, q.ret_5d, q.ret_20d,
+                           q.sma_20, q.sma_50, q.sma_200,
+                           q.volatility_annualized,
+                           q.roe_pct, q.opm_pct, q.debt_to_equity, q.ttm_pe,
+                           q.volume_ratio_20d, q.volume_zscore_50d,
+                           q.distance_52w_high, q.distance_52w_low
+                    FROM quant_factors_daily q
+                    WHERE q.trading_date = ? AND COALESCE(q.is_orphaned, 0) = 0
+                    """,
+                    (qf_date,),
+                ).fetchall()
+            factor_updates = [dict(r) for r in f_rows]
+
+    return {
+        "latest_date": latest_date,
+        "ohlcv_bars": ohlcv_bars,
+        "factor_updates": factor_updates,
+    }
+
+
+def run_eod_sync_pipeline(
+    backend_url: str,
+    token: str,
+    db_path: str = "data/market_lab.db",
+    dry_run: bool = False,
+    skip_ingest: bool = False,
+    lookback_days: int = 10,
+    snapshot_days: int = 260,
+) -> Dict[str, Any]:
+    """
+    Daily EOD OHLCV + Total-Return Factor Sync Pipeline:
+    1. Fetches latest NSE OHLCV bars for active universe symbols.
+    2. Recomputes vectorized technical/quant factors on adj_close.
+    3. Pushes delta ohlcv_bars + factor_updates to Render POST /api/v1/internal/sync.
+    4. Exports compact data/cloud_seed_snapshot.json.gz (latest 260 sessions).
+    """
+    t0 = time.time()
+    db = DatabaseManager(db_path)
+
+    ingest_res: Dict[str, Any] = {"skipped": True}
+    if not skip_ingest:
+        with db.get_connection() as conn:
+            syms = [r[0] for r in conn.execute("SELECT symbol FROM securities_master WHERE is_active = 1").fetchall()]
+        if syms:
+            logger.info(f"[EOD-SYNC] Fetching latest OHLCV bars for {len(syms)} active equities...")
+            ingest_res = ingest_symbols_parallel(db, syms, max_workers=8, chunk_size=30, period="1mo")
+            logger.info(f"[EOD-SYNC] Ingestion complete: {ingest_res}")
+
+        try:
+            from src.quant.factor_calculator import VectorizedFactorCalculator
+            calc = VectorizedFactorCalculator(db)
+            f_res = calc.compute_for_all_parallel(recent_bars=snapshot_days)
+            logger.info(f"[EOD-SYNC] Factor recompute complete: {f_res}")
+        except Exception as f_err:
+            logger.warning(f"[EOD-SYNC] Factor recompute warning: {f_err}")
+
+    delta = build_eod_delta_payload(db, lookback_days=lookback_days)
+    ohlcv_bars = delta["ohlcv_bars"]
+    factor_updates = delta["factor_updates"]
+
+    synced = False
+    if not dry_run and backend_url and token:
+        sync_url = f"{backend_url}/api/v1/internal/sync"
+        chunk_size = 5000
+        bar_chunks = [ohlcv_bars[i:i + chunk_size] for i in range(0, max(1, len(ohlcv_bars)), chunk_size)] if ohlcv_bars else [[]]
+        for idx, bar_chunk in enumerate(bar_chunks):
+            payload = {
+                "ohlcv_bars": bar_chunk if bar_chunk else None,
+                "factor_updates": factor_updates if idx == 0 else None,
+            }
+            try:
+                resp = _request_with_wake(
+                    "POST",
+                    sync_url,
+                    backend_url=backend_url,
+                    json=payload,
+                    headers={
+                        "X-Internal-Token": token,
+                        "X-Internal-Sync-Secret": token,
+                        "Content-Type": "application/json",
+                    },
+                    timeout=95,
+                )
+                if resp.status_code == 200:
+                    synced = True
+                    logger.info(f"[EOD-SYNC] Chunk {idx + 1}/{len(bar_chunks)} synced: {resp.json().get('counts', {})}")
+                else:
+                    logger.error(f"[EOD-SYNC] Chunk {idx + 1} failed HTTP {resp.status_code}: {resp.text[:300]}")
+            except Exception as exc:
+                logger.error(f"[EOD-SYNC] Chunk {idx + 1} error: {exc}")
+
+    snapshot_path = None
+    if not dry_run:
+        try:
+            from src.storage.cloud_snapshot import export_cloud_snapshot
+            snapshot_path = export_cloud_snapshot(db, output_path="data/cloud_seed_snapshot.json.gz", max_ohlcv_days=snapshot_days)
+            logger.info(f"[EOD-SYNC] Updated cloud seed snapshot: {snapshot_path}")
+        except Exception as snap_err:
+            logger.warning(f"[EOD-SYNC] Snapshot export warning: {snap_err}")
+
+    return {
+        "latest_date": delta["latest_date"],
+        "ohlcv_bars_count": len(ohlcv_bars),
+        "factor_updates_count": len(factor_updates),
+        "ingest_result": ingest_res,
+        "synced": synced,
+        "snapshot_path": str(snapshot_path) if snapshot_path else None,
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN CLI ENTRYPOINT
 # ─────────────────────────────────────────────────────────────────────────────
@@ -738,9 +908,9 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["news", "news_radar", "ml", "backfill", "full_harvest", "all"],
+        choices=["news", "news_radar", "eod", "ml", "backfill", "full_harvest", "all"],
         default="all",
-        help="Pipeline mode to execute: 'news'/'news_radar', 'ml', 'backfill', 'full_harvest', or 'all' (default: all)"
+        help="Pipeline mode to execute: 'news'/'news_radar', 'eod', 'ml', 'backfill', 'full_harvest', or 'all' (default: all)"
     )
     parser.add_argument(
         "--dry-run",
@@ -796,6 +966,14 @@ def main():
             token=args.token,
             db_path=args.db_path,
             dry_run=args.dry_run
+        )
+
+    if args.mode in ("eod", "all"):
+        results["eod"] = run_eod_sync_pipeline(
+            backend_url=args.backend_url,
+            token=args.token,
+            db_path=args.db_path,
+            dry_run=args.dry_run,
         )
 
     if args.mode in ("ml", "all"):

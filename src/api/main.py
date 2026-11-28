@@ -99,7 +99,7 @@ logger = logging.getLogger(__name__)
 
 # Thread-safe In-Memory Screener Materialized Snapshot View (Milestone B6 / P0)
 SCREENER_CACHE_MAX_ITEMS: int = 1500
-_screener_cache_lock = threading.Lock()
+_screener_cache_lock = threading.RLock()
 _screener_snapshot_cache: Optional[Dict[str, Any]] = None
 _screener_cached_bytes: Optional[bytes] = None
 _screener_cached_gzip: Optional[bytes] = None
@@ -572,7 +572,7 @@ def get_screener(
             media_type="application/json",
             headers={"Retry-After": "2"},
         )
-    enforce_rss_memory_guard(threshold_mb=375.0)
+    enforce_rss_memory_guard(threshold_mb=365.0)
     try:
         is_default_query = (
             min_roe is None and
@@ -685,7 +685,7 @@ def get_screener(
 
                 del df, df_clean, raw_bytes, raw_1000_bytes
                 gc.collect()
-                enforce_rss_memory_guard(threshold_mb=375.0)
+                enforce_rss_memory_guard(threshold_mb=365.0)
 
                 if offset == 0 and limit == 1000:
                     if accepts_gzip:
@@ -1352,7 +1352,7 @@ async def stream_copilot_deliberation(request: CopilotStreamRequest):
     Server-Sent Events (SSE) endpoint for multi-agent deliberation:
     Bull Analyst -> Bear Analyst -> Portfolio Manager Judge.
     """
-    enforce_rss_memory_guard(threshold_mb=375.0)
+    enforce_rss_memory_guard(threshold_mb=365.0)
     sym = request.symbol.strip().upper()
     user_prompt = request.prompt or "Debate Bull vs Bear Thesis"
 
@@ -1390,7 +1390,7 @@ async def deliberate_copilot_json(request: CopilotStreamRequest):
     Direct non-streaming JSON endpoint fallback for Copilot deliberation.
     Guarantees reliable turn completion when network proxies or edge limits sever SSE streams.
     """
-    enforce_rss_memory_guard(threshold_mb=375.0)
+    enforce_rss_memory_guard(threshold_mb=365.0)
     sym = request.symbol.strip().upper()
     user_prompt = request.prompt or "Debate Bull vs Bear Thesis"
     res = await copilot_engine.deliberate_json(

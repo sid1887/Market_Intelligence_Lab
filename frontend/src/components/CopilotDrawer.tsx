@@ -29,7 +29,7 @@ import {
 import { RobustSSEParser, ServerSentEvent } from "@/lib/sseParser";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import { useBackButtonClose } from "@/hooks/useBackButtonClose";
-import { getApiBase, fetchWithColdStartRetry } from "@/lib/api";
+import { getApiBase, getDirectBackendApiBase, fetchWithColdStartRetry } from "@/lib/api";
 import { milEvents } from "@/lib/store";
 import { Database, Gauge, Zap } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -926,7 +926,8 @@ export default function CopilotDrawer({
     let lastTokenUsage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null = null;
 
     try {
-      const response = await fetchWithColdStartRetry(`${API_BASE}/copilot/stream`, {
+      const streamBase = getDirectBackendApiBase();
+      const response = await fetchWithColdStartRetry(`${streamBase}/copilot/stream`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1095,7 +1096,8 @@ export default function CopilotDrawer({
           progressPct: 60
         }));
 
-        const fbRes = await fetch(`${API_BASE}/copilot/deliberate`, {
+        const fbBase = getDirectBackendApiBase();
+        const fbRes = await fetchWithColdStartRetry(`${fbBase}/copilot/deliberate`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",

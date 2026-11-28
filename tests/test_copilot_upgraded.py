@@ -203,3 +203,50 @@ async def test_copilot_direct_response_dip_query(copilot_engine):
     assert "58" in resp or "59" in resp or "Dip" in resp or "Drawdown" in resp
     assert "3838" in resp or "1575" in resp or "2024" in resp
 
+
+@pytest.mark.asyncio
+async def test_copilot_llm_timeout_deterministic_fallback(copilot_engine):
+    """Verifies LLM timeout triggers clean deterministic 3-agent fallback with aligned CopilotDrawer schema."""
+    async def _slow_llm(*args, **kwargs):
+        raise asyncio.TimeoutError("Simulated LLM timeout")
+
+    with patch("src.copilot.deliberation.is_live_llm_configured", return_value=True), \
+         patch("src.copilot.deliberation.call_llm_completion", side_effect=_slow_llm):
+        out = await copilot_engine.deliberate_json("RELIANCE", "Debate Bull vs Bear Thesis")
+
+    res = out.get("result", {})
+    assert out.get("stage") == "complete"
+    assert res.get("bull_thesis")
+    assert res.get("bear_thesis")
+    assert res.get("judge_memo")
+    assert "hard_veto_reasons" in res and isinstance(res["hard_veto_reasons"], list)
+    assert "can_trade" in res and isinstance(res["can_trade"], bool)
+    assert "trader_dna_eval" in res and isinstance(res["trader_dna_eval"], dict)
+    assert "conformal_cones" in res
+
+
+def test_cloud_worker_eod_delta_payload_construction(tmp_path):
+    """Verifies cloud_worker.build_eod_delta_payload constructs valid ohlcv_bars + factor_updates."""
+    from scripts.cloud_worker import build_eod_delta_payload
+    from src.storage.database import DatabaseManager
+
+    db = DatabaseManager(str(tmp_path / "eod_test.db"))
+    with db.get_connection() as conn:
+        conn.execute("INSERT OR IGNORE INTO securities_master (symbol, company_name, is_active) VALUES ('INFY', 'Infosys Ltd', 1)")
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, prev_close, volume, source, retrieval_timestamp) "
+            "VALUES ('INFY', '2026-11-27', 'EQ', 1850.0, 1875.0, 1840.0, 1865.0, 1852.0, 500000, 'exchange_eod', '2026-11-27T11:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, ret_1d, ret_5d, ret_20d, sma_50, sma_200, volatility_annualized, is_orphaned, updated_at) "
+            "VALUES ('INFY', '2026-11-27', 0.007, 0.021, 0.045, 1800.0, 1720.0, 0.21, 0, '2026-11-27T11:00:00Z')"
+        )
+        conn.commit()
+
+    delta = build_eod_delta_payload(db, lookback_days=5)
+    assert delta["latest_date"] == "2026-11-27"
+    assert len(delta["ohlcv_bars"]) == 1
+    assert delta["ohlcv_bars"][0]["symbol"] == "INFY"
+    assert len(delta["factor_updates"]) == 1
+    assert delta["factor_updates"][0]["symbol"] == "INFY"
+
