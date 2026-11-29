@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import Link from "next/link";
 import { motion } from "framer-motion";
 import {
   UploadCloud,
@@ -12,6 +13,10 @@ import {
   AlertCircle,
   RefreshCw,
   Loader2,
+  Search,
+  TrendingUp,
+  BarChart3,
+  Wallet,
 } from "lucide-react";
 import {
   fetchTradebookSummary,
@@ -27,7 +32,10 @@ export function RealTradebookPanel() {
   const [uploading, setUploading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [activeSubTab, setActiveSubTab] = useState<"closed" | "open" | "attribution" | "security">("closed");
+  const [activeSubTab, setActiveSubTab] = useState<"closed" | "open" | "attribution" | "capital" | "security">("closed");
+  const [tradeSearch, setTradeSearch] = useState<string>("");
+  const [outcomeFilter, setOutcomeFilter] = useState<"ALL" | "WIN" | "LOSS">("ALL");
+  const [tradeSort, setTradeSort] = useState<"latest" | "net_pnl" | "return_pct" | "hold_days">("latest");
   
   // Drag & drop state
   const [dragOver, setDragOver] = useState<boolean>(false);
@@ -113,9 +121,9 @@ export function RealTradebookPanel() {
     }
   };
 
-  const handleDownloadExcel = async () => {
+  const handleDownloadExport = async (format: "xlsx" | "csv" = "xlsx") => {
     try {
-      const url = getTradebookExportUrl();
+      const url = getTradebookExportUrl(format);
       const res = await fetchWithColdStartRetry(url, { method: "GET" });
       if (!res.ok) {
         throw new Error(`Export failed (HTTP ${res.status})`);
@@ -124,15 +132,37 @@ export function RealTradebookPanel() {
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = blobUrl;
-      a.download = "MIL_Master_Trading_Record.xlsx";
+      a.download = format === "csv" ? "MIL_Closed_Roundtrips.csv" : "MIL_Master_Trading_Record.xlsx";
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to download Excel export");
+      setError(err instanceof Error ? err.message : "Failed to download export");
     }
   };
+
+  const filteredClosedTrades = useMemo(() => {
+    const raw = summary?.closed_trades || [];
+    const q = tradeSearch.trim().toLowerCase();
+    const filtered = raw.filter((t) => {
+      if (outcomeFilter !== "ALL" && t.outcome !== outcomeFilter) return false;
+      if (q && !t.symbol.toLowerCase().includes(q) && !(t.isin || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (tradeSort === "latest") return filtered;
+    return [...filtered].sort((a, b) => {
+      if (tradeSort === "net_pnl") return b.net_pnl - a.net_pnl;
+      if (tradeSort === "return_pct") return b.net_return_pct - a.net_return_pct;
+      return b.hold_days - a.hold_days;
+    });
+  }, [summary?.closed_trades, tradeSearch, outcomeFilter, tradeSort]);
+
+  const maxAbsScripPnl = useMemo(() => {
+    const attrs = summary?.scrip_attribution || [];
+    if (!attrs.length) return 1;
+    return Math.max(1, ...attrs.map((s) => Math.abs(s.net_pnl)));
+  }, [summary?.scrip_attribution]);
 
   const formatInr = (val?: number) => {
     if (val === undefined || val === null) return "₹0.00";
@@ -199,7 +229,16 @@ export function RealTradebookPanel() {
 
             <button
               type="button"
-              onClick={handleDownloadExcel}
+              onClick={() => handleDownloadExport("csv")}
+              className="px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-xs font-mono text-slate-200 flex items-center space-x-1.5 transition-all"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Export CSV</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleDownloadExport("xlsx")}
               className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-xs font-mono font-bold text-white shadow-[0_0_20px_rgba(16,185,129,0.3)] flex items-center space-x-2 transition-all"
             >
               <Download className="w-4 h-4" />
@@ -399,6 +438,119 @@ export function RealTradebookPanel() {
         </div>
       )}
 
+      {/* Institutional Edge Analytics: Equity Curve (Gross vs Net) & Monthly Performance */}
+      {summary && summary.total_trades > 0 && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+          {/* Cumulative Realized P&L Curve (Gross vs True Net) */}
+          <div className="xl:col-span-7 p-4 rounded-xl bg-[#080d18] border border-white/[0.08] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <TrendingUp className="w-4 h-4 text-cyan-400" />
+                <span className="text-xs font-mono font-bold text-white">Cumulative Realized Equity Curve</span>
+              </div>
+              <div className="flex items-center gap-4 text-[10px] font-mono">
+                <span className="flex items-center gap-1.5 text-slate-400">
+                  <span className="w-3 h-0.5 bg-slate-400 inline-block border-t border-dashed border-slate-400" />
+                  Gross ({formatInr(summary.realized_gross_pnl)})
+                </span>
+                <span className="flex items-center gap-1.5 text-emerald-400">
+                  <span className="w-3 h-0.5 bg-emerald-400 inline-block" />
+                  True Net ({formatInr(summary.true_net_pnl)})
+                </span>
+              </div>
+            </div>
+
+            {summary.equity_curve && summary.equity_curve.length > 1 ? (
+              (() => {
+                const pts = summary.equity_curve;
+                const vals = pts.flatMap((p) => [p.cum_gross_pnl, p.cum_net_pnl, 0]);
+                const minV = Math.min(...vals);
+                const maxV = Math.max(...vals);
+                const span = Math.max(1, maxV - minV);
+                const w = 600;
+                const h = 110;
+                const pad = 8;
+                const toX = (i: number) => pad + (i / Math.max(1, pts.length - 1)) * (w - pad * 2);
+                const toY = (v: number) => h - pad - ((v - minV) / span) * (h - pad * 2);
+                const grossLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(p.cum_gross_pnl).toFixed(1)}`).join(" ");
+                const netLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(p.cum_net_pnl).toFixed(1)}`).join(" ");
+                const zeroY = toY(0);
+                const netColor = summary.true_net_pnl >= 0 ? "#34d399" : "#fb7185";
+                return (
+                  <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-28 overflow-visible">
+                    <line x1={pad} y1={zeroY} x2={w - pad} y2={zeroY} stroke="rgba(255,255,255,0.08)" strokeDasharray="3,3" />
+                    <polyline fill="none" stroke="#94a3b8" strokeWidth="1.5" strokeDasharray="4,3" points={grossLine} />
+                    <polyline fill="none" stroke={netColor} strokeWidth="2.2" points={netLine} />
+                  </svg>
+                );
+              })()
+            ) : (
+              <div className="h-24 flex items-center justify-center text-[11px] font-mono text-slate-500">
+                Single closed round-trip recorded ({formatInr(summary.true_net_pnl)}). Upload more swings to plot equity curve.
+              </div>
+            )}
+
+            {/* Expectancy & Payoff Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-white/[0.06] text-[11px] font-mono">
+              <div>
+                <span className="text-slate-500 block text-[10px]">Expectancy / Swing</span>
+                <span className={`font-bold ${(summary.expectancy_inr ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                  {formatInr(summary.expectancy_inr ?? 0)}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block text-[10px]">Payoff Ratio</span>
+                <span className="font-bold text-cyan-300">{(summary.payoff_ratio ?? 0).toFixed(2)}x</span>
+              </div>
+              <div>
+                <span className="text-slate-500 block text-[10px]">Max Realized DD</span>
+                <span className="font-bold text-amber-400">-{formatInr(summary.max_drawdown_inr ?? 0)}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 block text-[10px]">Best / Worst Swing</span>
+                <span className="font-bold text-slate-200">
+                  {summary.best_trade ? `${summary.best_trade.symbol} (${formatInr(summary.best_trade.net_pnl)})` : "—"}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Monthly P&L Heatmap Strip */}
+          <div className="xl:col-span-5 p-4 rounded-xl bg-[#080d18] border border-white/[0.08] space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <BarChart3 className="w-4 h-4 text-indigo-400" />
+                <span className="text-xs font-mono font-bold text-white">Monthly Net P&L Cadence</span>
+              </div>
+              <span className="text-[10px] font-mono text-slate-400">
+                {summary.monthly_pnl?.length || 0} Active Month(s)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
+              {(summary.monthly_pnl || []).slice().reverse().map((m) => (
+                <div
+                  key={m.month}
+                  className={`p-2.5 rounded-lg border text-xs font-mono ${
+                    m.net_pnl >= 0
+                      ? "bg-emerald-950/25 border-emerald-500/25"
+                      : "bg-rose-950/25 border-rose-500/25"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                    <span>{m.month}</span>
+                    <span>{m.trades}T · {m.win_rate_pct.toFixed(0)}%</span>
+                  </div>
+                  <div className={`text-xs font-bold mt-1 ${m.net_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                    {formatInr(m.net_pnl)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Sub-Tab Navigation */}
       <div className="flex border-b border-white/[0.08] space-x-6 text-xs font-mono">
         <button
@@ -442,6 +594,20 @@ export function RealTradebookPanel() {
 
         <button
           type="button"
+          onClick={() => setActiveSubTab("capital")}
+          className={`pb-3 font-semibold transition-all relative flex items-center gap-1.5 ${
+            activeSubTab === "capital" ? "text-cyan-400" : "text-slate-400 hover:text-white"
+          }`}
+        >
+          <Wallet className="w-3.5 h-3.5" />
+          <span>Capital Ledger ({summary?.capital_ledger?.length || 0})</span>
+          {activeSubTab === "capital" && (
+            <motion.div layoutId="tradebook_tab_glow" className="absolute bottom-0 left-0 right-0 h-0.5 bg-cyan-400" />
+          )}
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveSubTab("security")}
           className={`pb-3 font-semibold transition-all relative ${
             activeSubTab === "security" ? "text-cyan-400" : "text-slate-400 hover:text-white"
@@ -456,71 +622,118 @@ export function RealTradebookPanel() {
 
       {/* TAB 1: CLOSED ROUND-TRIPS TABLE */}
       {activeSubTab === "closed" && (
-        <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-white/[0.08] bg-white/[0.02] text-slate-400 font-mono">
-                <th className="py-3 px-4">Symbol</th>
-                <th className="py-3 px-3">ISIN</th>
-                <th className="py-3 px-3">Qty</th>
-                <th className="py-3 px-3">Buy Date</th>
-                <th className="py-3 px-3">Sell Date</th>
-                <th className="py-3 px-3 text-right">Hold Days</th>
-                <th className="py-3 px-3 text-right">Avg Buy (₹)</th>
-                <th className="py-3 px-3 text-right">Avg Sell (₹)</th>
-                <th className="py-3 px-3 text-right">Gross P&L</th>
-                <th className="py-3 px-3 text-right">Taxes</th>
-                <th className="py-3 px-3 text-right">DP Fee</th>
-                <th className="py-3 px-3 text-right">True Net P&L</th>
-                <th className="py-3 px-3 text-right">Return %</th>
-                <th className="py-3 px-4 text-center">Outcome</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/[0.04] font-mono">
-              {summary?.closed_trades && summary.closed_trades.length > 0 ? (
-                summary.closed_trades.map((t, idx) => (
-                  <tr key={idx} className="hover:bg-white/[0.02] transition-colors">
-                    <td className="py-3 px-4 font-bold text-white flex items-center gap-1.5">
-                      <span>{t.symbol}</span>
-                    </td>
-                    <td className="py-3 px-3 text-slate-400 text-[11px]">{t.isin || "—"}</td>
-                    <td className="py-3 px-3 text-slate-200">{t.qty}</td>
-                    <td className="py-3 px-3 text-slate-400 text-[11px]">{t.buy_date}</td>
-                    <td className="py-3 px-3 text-slate-400 text-[11px]">{t.sell_date}</td>
-                    <td className="py-3 px-3 text-right text-slate-300">{t.hold_days}d</td>
-                    <td className="py-3 px-3 text-right text-slate-300">₹{t.avg_buy_price.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-right text-slate-300">₹{t.avg_sell_price.toFixed(2)}</td>
-                    <td className={`py-3 px-3 text-right ${t.gross_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {formatInr(t.gross_pnl)}
-                    </td>
-                    <td className="py-3 px-3 text-right text-slate-400">₹{t.trade_charges.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-right text-amber-400">₹{t.dp_charge.toFixed(2)}</td>
-                    <td className={`py-3 px-3 text-right font-bold ${t.net_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {formatInr(t.net_pnl)}
-                    </td>
-                    <td className={`py-3 px-3 text-right font-semibold ${t.net_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {t.net_return_pct >= 0 ? "+" : ""}{t.net_return_pct.toFixed(2)}%
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                        t.outcome === "WIN"
-                          ? "bg-emerald-950/80 text-emerald-400 border border-emerald-500/30"
-                          : "bg-rose-950/80 text-rose-400 border border-rose-500/30"
-                      }`}>
-                        {t.outcome}
-                      </span>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="relative flex-1 min-w-[200px] max-w-xs">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={tradeSearch}
+                onChange={(e) => setTradeSearch(e.target.value)}
+                placeholder="Filter symbol or ISIN..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#080d18] border border-white/[0.1] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+              {(["ALL", "WIN", "LOSS"] as const).map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  onClick={() => setOutcomeFilter(status)}
+                  className={`px-2.5 py-1 rounded-lg border transition-colors ${
+                    outcomeFilter === status
+                      ? "bg-cyan-950/70 border-cyan-500/50 text-cyan-300"
+                      : "bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {status}
+                </button>
+              ))}
+
+              <select
+                value={tradeSort}
+                onChange={(e) => setTradeSort(e.target.value as "latest" | "net_pnl" | "return_pct" | "hold_days")}
+                className="px-2.5 py-1 rounded-lg bg-[#080d18] border border-white/[0.1] text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              >
+                <option value="latest">Sort: Latest Exit</option>
+                <option value="net_pnl">Sort: True Net P&L</option>
+                <option value="return_pct">Sort: Return %</option>
+                <option value="hold_days">Sort: Hold Days</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-white/[0.08] bg-white/[0.02] text-slate-400 font-mono">
+                  <th className="py-3 px-4">Symbol</th>
+                  <th className="py-3 px-3">ISIN</th>
+                  <th className="py-3 px-3">Qty</th>
+                  <th className="py-3 px-3">Buy Date</th>
+                  <th className="py-3 px-3">Sell Date</th>
+                  <th className="py-3 px-3 text-right">Hold Days</th>
+                  <th className="py-3 px-3 text-right">Avg Buy (₹)</th>
+                  <th className="py-3 px-3 text-right">Avg Sell (₹)</th>
+                  <th className="py-3 px-3 text-right">Gross P&L</th>
+                  <th className="py-3 px-3 text-right">Taxes</th>
+                  <th className="py-3 px-3 text-right">DP Fee</th>
+                  <th className="py-3 px-3 text-right">True Net P&L</th>
+                  <th className="py-3 px-3 text-right">Return %</th>
+                  <th className="py-3 px-4 text-center">Outcome</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.04] font-mono">
+                {filteredClosedTrades.length > 0 ? (
+                  filteredClosedTrades.map((t, idx) => (
+                    <tr key={`${t.symbol}-${t.sell_date}-${idx}`} className="hover:bg-white/[0.02] transition-colors">
+                      <td className="py-3 px-4 font-bold text-white">
+                        <Link href={`/stocks/${encodeURIComponent(t.symbol)}`} className="hover:text-cyan-300 transition-colors">
+                          {t.symbol}
+                        </Link>
+                      </td>
+                      <td className="py-3 px-3 text-slate-400 text-[11px]">{t.isin || "—"}</td>
+                      <td className="py-3 px-3 text-slate-200">{t.qty}</td>
+                      <td className="py-3 px-3 text-slate-400 text-[11px]">{t.buy_date}</td>
+                      <td className="py-3 px-3 text-slate-400 text-[11px]">{t.sell_date}</td>
+                      <td className="py-3 px-3 text-right text-slate-300">{t.hold_days}d</td>
+                      <td className="py-3 px-3 text-right text-slate-300">₹{t.avg_buy_price.toFixed(2)}</td>
+                      <td className="py-3 px-3 text-right text-slate-300">₹{t.avg_sell_price.toFixed(2)}</td>
+                      <td className={`py-3 px-3 text-right ${t.gross_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {formatInr(t.gross_pnl)}
+                      </td>
+                      <td className="py-3 px-3 text-right text-slate-400">₹{t.trade_charges.toFixed(2)}</td>
+                      <td className="py-3 px-3 text-right text-amber-400">₹{t.dp_charge.toFixed(2)}</td>
+                      <td className={`py-3 px-3 text-right font-bold ${t.net_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {formatInr(t.net_pnl)}
+                      </td>
+                      <td className={`py-3 px-3 text-right font-semibold ${t.net_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {t.net_return_pct >= 0 ? "+" : ""}{t.net_return_pct.toFixed(2)}%
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          t.outcome === "WIN"
+                            ? "bg-emerald-950/80 text-emerald-400 border border-emerald-500/30"
+                            : "bg-rose-950/80 text-rose-400 border border-rose-500/30"
+                        }`}>
+                          {t.outcome}
+                        </span>
+                      </td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={14} className="py-8 text-center text-slate-500">
+                      {summary?.closed_trades?.length
+                        ? "No closed trades match your current filter."
+                        : "No closed trades recorded. Upload an Angel One Tax P&L or Trades History file above."}
                     </td>
                   </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={14} className="py-8 text-center text-slate-500">
-                    No closed trades recorded. Upload an Angel One Tax P&L or Trades History file above.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -544,24 +757,34 @@ export function RealTradebookPanel() {
             </thead>
             <tbody className="divide-y divide-white/[0.04] font-mono">
               {summary?.open_holdings && summary.open_holdings.length > 0 ? (
-                summary.open_holdings.map((h, idx) => (
-                  <tr key={idx} className="hover:bg-white/[0.02] transition-colors">
-                    <td className="py-3 px-4 font-bold text-white">{h.symbol}</td>
-                    <td className="py-3 px-3 text-slate-400 text-[11px]">{h.isin}</td>
-                    <td className="py-3 px-3 text-slate-300">{h.scrip_name}</td>
-                    <td className="py-3 px-3 text-right text-slate-200">{h.qty}</td>
-                    <td className="py-3 px-3 text-right text-slate-300">₹{h.avg_buy_price.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-right text-slate-300">₹{h.buy_value.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-right text-cyan-300 font-bold">₹{h.closing_rate.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-right text-slate-200">₹{h.current_value.toFixed(2)}</td>
-                    <td className={`py-3 px-3 text-right font-bold ${h.unrealized_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {formatInr(h.unrealized_pnl)}
-                    </td>
-                    <td className={`py-3 px-4 text-right font-semibold ${h.unrealized_pnl_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {h.unrealized_pnl_pct >= 0 ? "+" : ""}{h.unrealized_pnl_pct.toFixed(2)}%
-                    </td>
-                  </tr>
-                ))
+                summary.open_holdings.map((h, idx) => {
+                  const weightPct = summary.open_current > 0 ? (h.current_value / summary.open_current) * 100 : 0;
+                  return (
+                    <tr key={`${h.symbol}-${idx}`} className="hover:bg-white/[0.02] transition-colors">
+                      <td className="py-3 px-4 font-bold text-white">
+                        <Link href={`/stocks/${encodeURIComponent(h.symbol)}`} className="hover:text-cyan-300 transition-colors">
+                          {h.symbol}
+                        </Link>
+                      </td>
+                      <td className="py-3 px-3 text-slate-400 text-[11px]">{h.isin}</td>
+                      <td className="py-3 px-3 text-slate-300">{h.scrip_name}</td>
+                      <td className="py-3 px-3 text-right text-slate-200">{h.qty}</td>
+                      <td className="py-3 px-3 text-right text-slate-300">₹{h.avg_buy_price.toFixed(2)}</td>
+                      <td className="py-3 px-3 text-right text-slate-300">₹{h.buy_value.toFixed(2)}</td>
+                      <td className="py-3 px-3 text-right text-cyan-300 font-bold">₹{h.closing_rate.toFixed(2)}</td>
+                      <td className="py-3 px-3 text-right text-slate-200">
+                        <div>₹{h.current_value.toFixed(2)}</div>
+                        <div className="text-[10px] text-slate-500">{weightPct.toFixed(1)}% wt</div>
+                      </td>
+                      <td className={`py-3 px-3 text-right font-bold ${h.unrealized_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {formatInr(h.unrealized_pnl)}
+                      </td>
+                      <td className={`py-3 px-4 text-right font-semibold ${h.unrealized_pnl_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {h.unrealized_pnl_pct >= 0 ? "+" : ""}{h.unrealized_pnl_pct.toFixed(2)}%
+                      </td>
+                    </tr>
+                  );
+                })
               ) : (
                 <tr>
                   <td colSpan={10} className="py-8 text-center text-slate-500">
@@ -594,24 +817,37 @@ export function RealTradebookPanel() {
             </thead>
             <tbody className="divide-y divide-white/[0.04] font-mono">
               {summary?.scrip_attribution && summary.scrip_attribution.length > 0 ? (
-                summary.scrip_attribution.map((s, idx) => (
-                  <tr key={idx} className="hover:bg-white/[0.02] transition-colors">
-                    <td className="py-3 px-4 font-bold text-white">{s.symbol}</td>
-                    <td className="py-3 px-3 text-slate-300">{s.company_name}</td>
-                    <td className="py-3 px-3 text-right text-slate-200">{s.trades}</td>
-                    <td className="py-3 px-3 text-right text-emerald-400">{s.wins}</td>
-                    <td className="py-3 px-3 text-right text-rose-400">{s.losses}</td>
-                    <td className="py-3 px-3 text-right text-slate-200">{s.win_rate_pct.toFixed(1)}%</td>
-                    <td className={`py-3 px-3 text-right ${s.gross_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {formatInr(s.gross_pnl)}
-                    </td>
-                    <td className="py-3 px-3 text-right text-slate-400">₹{s.trade_charges.toFixed(2)}</td>
-                    <td className="py-3 px-3 text-right text-amber-400">₹{s.dp_charges.toFixed(2)}</td>
-                    <td className={`py-3 px-4 text-right font-bold ${s.net_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {formatInr(s.net_pnl)}
-                    </td>
-                  </tr>
-                ))
+                summary.scrip_attribution.map((s, idx) => {
+                  const barPct = Math.min(100, Math.round((Math.abs(s.net_pnl) / maxAbsScripPnl) * 100));
+                  return (
+                    <tr key={`${s.symbol}-${idx}`} className="hover:bg-white/[0.02] transition-colors">
+                      <td className="py-3 px-4 font-bold text-white">
+                        <Link href={`/stocks/${encodeURIComponent(s.symbol)}`} className="hover:text-cyan-300 transition-colors">
+                          {s.symbol}
+                        </Link>
+                      </td>
+                      <td className="py-3 px-3 text-slate-300">{s.company_name}</td>
+                      <td className="py-3 px-3 text-right text-slate-200">{s.trades}</td>
+                      <td className="py-3 px-3 text-right text-emerald-400">{s.wins}</td>
+                      <td className="py-3 px-3 text-right text-rose-400">{s.losses}</td>
+                      <td className="py-3 px-3 text-right text-slate-200">{s.win_rate_pct.toFixed(1)}%</td>
+                      <td className={`py-3 px-3 text-right ${s.gross_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {formatInr(s.gross_pnl)}
+                      </td>
+                      <td className="py-3 px-3 text-right text-slate-400">₹{s.trade_charges.toFixed(2)}</td>
+                      <td className="py-3 px-3 text-right text-amber-400">₹{s.dp_charges.toFixed(2)}</td>
+                      <td className={`py-3 px-4 text-right font-bold ${s.net_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        <div>{formatInr(s.net_pnl)}</div>
+                        <div className="mt-1 h-1 w-20 ml-auto rounded-full bg-white/[0.06] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${s.net_pnl >= 0 ? "bg-emerald-400" : "bg-rose-400"}`}
+                            style={{ width: `${barPct}%` }}
+                          />
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               ) : (
                 <tr>
                   <td colSpan={10} className="py-8 text-center text-slate-500">
@@ -624,7 +860,45 @@ export function RealTradebookPanel() {
         </div>
       )}
 
-      {/* TAB 4: ZERO-PII & ENCRYPTION SPECIFICATION */}
+      {/* TAB 4: CAPITAL LEDGER */}
+      {activeSubTab === "capital" && (
+        <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-white/[0.08] bg-white/[0.02] text-slate-400 font-mono">
+                <th className="py-3 px-4">Date</th>
+                <th className="py-3 px-3">Type</th>
+                <th className="py-3 px-3">Voucher</th>
+                <th className="py-3 px-3 text-right">Debit (₹)</th>
+                <th className="py-3 px-3 text-right">Credit (₹)</th>
+                <th className="py-3 px-4 text-right">Running Balance</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/[0.04] font-mono">
+              {summary?.capital_ledger && summary.capital_ledger.length > 0 ? (
+                summary.capital_ledger.map((c, idx) => (
+                  <tr key={`${c.tx_date}-${c.voucher}-${idx}`} className="hover:bg-white/[0.02] transition-colors">
+                    <td className="py-3 px-4 text-slate-300">{c.tx_date || "—"}</td>
+                    <td className="py-3 px-3 font-semibold text-cyan-300">{c.transaction_type}</td>
+                    <td className="py-3 px-3 text-slate-400">{c.voucher || "—"}</td>
+                    <td className="py-3 px-3 text-right text-rose-400">{c.debit > 0 ? formatInr(c.debit) : "—"}</td>
+                    <td className="py-3 px-3 text-right text-emerald-400">{c.credit > 0 ? formatInr(c.credit) : "—"}</td>
+                    <td className="py-3 px-4 text-right text-slate-200 font-semibold">{formatInr(c.running_balance)}</td>
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    No capital ledger entries recorded. Upload an Angel One Broking Ledger report above.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* TAB 5: ZERO-PII & ENCRYPTION SPECIFICATION */}
       {activeSubTab === "security" && (
         <div className="p-6 rounded-xl border border-white/[0.08] bg-[#070b14]/80 space-y-5 text-xs text-slate-300">
           <div className="flex items-center space-x-3 pb-3 border-b border-white/[0.08]">

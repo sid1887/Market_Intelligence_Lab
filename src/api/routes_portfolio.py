@@ -388,15 +388,48 @@ def get_angelone_tradebook_summary(_auth: bool = Depends(verify_portfolio_mutati
 
 
 @router.get("/tradebook/export")
-def export_master_tradebook_excel(_auth: bool = Depends(verify_portfolio_mutation_auth)):
+def export_master_tradebook_excel(
+    format: str = "xlsx",
+    _auth: bool = Depends(verify_portfolio_mutation_auth),
+):
     """
-    Decrypts master_tradebook.enc in RAM and streams MIL_Master_Trading_Record.xlsx.
+    Decrypts master_tradebook.enc in RAM and streams MIL_Master_Trading_Record.xlsx
+    (or closed_trades CSV when format=csv).
     Guaranteed zero PII, 5 institutional tabs, and full DP friction reconciliation.
     """
     try:
         from src.portfolio.tradebook_engine import EncryptedTradebookEngine
         db = get_database_manager(DATABASE_PATH)
         engine = EncryptedTradebookEngine(db)
+
+        if format.lower().strip() == "csv":
+            import csv
+            import io
+            summary = engine.get_tradebook_summary()
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow([
+                "Symbol", "ISIN", "Qty", "Buy Date", "Sell Date", "Hold Days",
+                "Avg Buy (INR)", "Avg Sell (INR)", "Gross P&L", "Trade Charges",
+                "DP Charge", "True Net P&L", "Net Return %", "Outcome",
+            ])
+            for t in summary.get("closed_trades", []):
+                writer.writerow([
+                    t.get("symbol"), t.get("isin"), t.get("qty"), t.get("buy_date"),
+                    t.get("sell_date"), t.get("hold_days"), t.get("avg_buy_price"),
+                    t.get("avg_sell_price"), t.get("gross_pnl"), t.get("trade_charges"),
+                    t.get("dp_charge"), t.get("net_pnl"), t.get("net_return_pct"), t.get("outcome"),
+                ])
+            return Response(
+                content=buf.getvalue().encode("utf-8"),
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": "attachment; filename=MIL_Closed_Roundtrips.csv",
+                    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                    "Pragma": "no-cache",
+                },
+            )
+
         excel_bytes = engine.export_decrypted_master_excel()
 
         return Response(

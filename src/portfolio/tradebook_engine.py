@@ -1114,21 +1114,130 @@ class EncryptedTradebookEngine:
                     "dp_charges": round(r[7], 2), "net_pnl": round(r[8], 2)
                 })
 
+            # Capital Ledger (Deposits / Withdrawals)
+            cap_rows = conn.execute("""
+                SELECT transaction_type, tx_date, voucher, debit, credit, running_balance
+                FROM real_capital_ledger
+                ORDER BY tx_date DESC, id DESC
+                LIMIT 100
+            """).fetchall()
+            capital_ledger = [
+                {
+                    "transaction_type": r[0] or "LEDGER",
+                    "tx_date": r[1] or "",
+                    "voucher": r[2] or "",
+                    "debit": round(float(r[3] or 0.0), 2),
+                    "credit": round(float(r[4] or 0.0), 2),
+                    "running_balance": round(float(r[5] or 0.0), 2),
+                }
+                for r in cap_rows
+            ]
+
+        # Chronological realized equity curve, monthly P&L, expectancy & drawdown
+        chrono_trades = sorted(
+            closed_trades,
+            key=lambda x: (x.get("sell_date") or "", x.get("buy_date") or "", x.get("symbol") or ""),
+        )
+        cum_gross = 0.0
+        cum_net = 0.0
+        cum_friction = 0.0
+        peak_net = 0.0
+        max_drawdown_inr = 0.0
+        equity_curve: List[Dict[str, Any]] = []
+        monthly_map: Dict[str, Dict[str, Any]] = {}
+
+        for t in chrono_trades:
+            g_pnl = float(t.get("gross_pnl") or 0.0)
+            n_pnl = float(t.get("net_pnl") or 0.0)
+            fric = float(t.get("trade_charges") or 0.0) + float(t.get("dp_charge") or 0.0)
+            cum_gross += g_pnl
+            cum_net += n_pnl
+            cum_friction += fric
+            if cum_net > peak_net:
+                peak_net = cum_net
+            dd = max(0.0, peak_net - cum_net)
+            if dd > max_drawdown_inr:
+                max_drawdown_inr = dd
+            sell_dt = str(t.get("sell_date") or "")
+            equity_curve.append({
+                "date": sell_dt,
+                "symbol": t.get("symbol"),
+                "trade_net_pnl": round(n_pnl, 2),
+                "cum_gross_pnl": round(cum_gross, 2),
+                "cum_net_pnl": round(cum_net, 2),
+                "cum_friction": round(cum_friction, 2),
+                "drawdown_inr": round(-dd, 2),
+            })
+
+            month_key = sell_dt[:7] if len(sell_dt) >= 7 else "Unknown"
+            m_entry = monthly_map.setdefault(
+                month_key,
+                {"month": month_key, "trades": 0, "wins": 0, "gross_pnl": 0.0, "friction": 0.0, "net_pnl": 0.0},
+            )
+            m_entry["trades"] += 1
+            if n_pnl > 0:
+                m_entry["wins"] += 1
+            m_entry["gross_pnl"] += g_pnl
+            m_entry["friction"] += fric
+            m_entry["net_pnl"] += n_pnl
+
+        monthly_pnl = []
+        for mk in sorted(monthly_map.keys()):
+            me = monthly_map[mk]
+            monthly_pnl.append({
+                "month": mk,
+                "trades": me["trades"],
+                "wins": me["wins"],
+                "win_rate_pct": round((me["wins"] / me["trades"] * 100.0), 1) if me["trades"] > 0 else 0.0,
+                "gross_pnl": round(me["gross_pnl"], 2),
+                "friction": round(me["friction"], 2),
+                "net_pnl": round(me["net_pnl"], 2),
+            })
+
+        loss_count = total_trades - win_count
+        avg_win_inr = round(gross_wins / win_count, 2) if win_count > 0 else 0.0
+        avg_loss_inr = round(gross_losses / loss_count, 2) if loss_count > 0 else 0.0
+        payoff_ratio = round(avg_win_inr / avg_loss_inr, 2) if avg_loss_inr > 0 else (round(avg_win_inr, 2) if avg_win_inr > 0 else 0.0)
+        win_prob = (win_count / total_trades) if total_trades > 0 else 0.0
+        expectancy_inr = round((win_prob * avg_win_inr) - ((1.0 - win_prob) * avg_loss_inr), 2) if total_trades > 0 else 0.0
+        dp_share_pct = round((total_dp_charges / total_friction * 100.0), 1) if total_friction > 0 else 0.0
+
+        best_trade = max(closed_trades, key=lambda x: float(x.get("net_pnl") or 0.0)) if closed_trades else None
+        worst_trade = min(closed_trades, key=lambda x: float(x.get("net_pnl") or 0.0)) if closed_trades else None
+
         return {
             "total_capital": round(total_capital, 2),
             "realized_gross_pnl": round(realized_gross_pnl, 2),
             "total_trade_taxes": round(total_trade_taxes, 2),
             "total_dp_charges": round(total_dp_charges, 2),
             "total_friction": round(total_friction, 2),
+            "dp_share_of_friction_pct": dp_share_pct,
             "true_net_pnl": round(true_net_pnl, 2),
             "net_roi_pct": net_roi_pct,
             "total_trades": total_trades,
             "win_count": win_count,
-            "loss_count": total_trades - win_count,
+            "loss_count": loss_count,
             "win_rate_pct": win_rate_pct,
             "profit_factor": profit_factor,
             "avg_hold_days": round(avg_hold_days, 1),
             "fee_drag_pct": fee_drag_pct,
+            "expectancy_inr": expectancy_inr,
+            "avg_win_inr": avg_win_inr,
+            "avg_loss_inr": avg_loss_inr,
+            "payoff_ratio": payoff_ratio,
+            "max_drawdown_inr": round(max_drawdown_inr, 2),
+            "best_trade": {
+                "symbol": best_trade["symbol"],
+                "net_pnl": best_trade["net_pnl"],
+                "net_return_pct": best_trade["net_return_pct"],
+                "sell_date": best_trade["sell_date"],
+            } if best_trade else None,
+            "worst_trade": {
+                "symbol": worst_trade["symbol"],
+                "net_pnl": worst_trade["net_pnl"],
+                "net_return_pct": worst_trade["net_return_pct"],
+                "sell_date": worst_trade["sell_date"],
+            } if worst_trade else None,
             "open_count": open_count,
             "open_invested": round(open_invested, 2),
             "open_current": round(open_current, 2),
@@ -1136,7 +1245,10 @@ class EncryptedTradebookEngine:
             "open_unrealized_pct": open_unrealized_pct,
             "closed_trades": closed_trades,
             "open_holdings": open_holdings,
-            "scrip_attribution": scrip_attribution
+            "scrip_attribution": scrip_attribution,
+            "equity_curve": equity_curve,
+            "monthly_pnl": monthly_pnl,
+            "capital_ledger": capital_ledger,
         }
 
     # =========================================================================
@@ -1203,6 +1315,9 @@ class EncryptedTradebookEngine:
             ("Profit Factor", summary["profit_factor"], "0.00"),
             ("Average Holding Days", summary["avg_hold_days"], "0.0"),
             ("Friction Drag on Gross P&L (%)", summary["fee_drag_pct"] / 100.0, "0.00%"),
+            ("Expectancy per Trade (₹)", summary.get("expectancy_inr", 0.0), "₹#,##0.00"),
+            ("Payoff Ratio (Avg Win / Avg Loss)", summary.get("payoff_ratio", 0.0), "0.00"),
+            ("Max Realized Drawdown (₹)", summary.get("max_drawdown_inr", 0.0), "₹#,##0.00"),
         ]
 
         row_cursor = 5

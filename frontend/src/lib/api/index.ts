@@ -1575,12 +1575,42 @@ export interface TradebookScripAttribution {
   net_pnl: number;
 }
 
+export interface TradebookEquityPoint {
+  date: string;
+  symbol: string;
+  trade_net_pnl: number;
+  cum_gross_pnl: number;
+  cum_net_pnl: number;
+  cum_friction: number;
+  drawdown_inr: number;
+}
+
+export interface TradebookMonthlyPnl {
+  month: string;
+  trades: number;
+  wins: number;
+  win_rate_pct: number;
+  gross_pnl: number;
+  friction: number;
+  net_pnl: number;
+}
+
+export interface TradebookCapitalEntry {
+  transaction_type: string;
+  tx_date: string;
+  voucher: string;
+  debit: number;
+  credit: number;
+  running_balance: number;
+}
+
 export interface TradebookSummary {
   total_capital: number;
   realized_gross_pnl: number;
   total_trade_taxes: number;
   total_dp_charges: number;
   total_friction: number;
+  dp_share_of_friction_pct?: number;
   true_net_pnl: number;
   net_roi_pct: number;
   total_trades: number;
@@ -1590,6 +1620,13 @@ export interface TradebookSummary {
   profit_factor: number;
   avg_hold_days: number;
   fee_drag_pct: number;
+  expectancy_inr?: number;
+  avg_win_inr?: number;
+  avg_loss_inr?: number;
+  payoff_ratio?: number;
+  max_drawdown_inr?: number;
+  best_trade?: { symbol: string; net_pnl: number; net_return_pct: number; sell_date: string } | null;
+  worst_trade?: { symbol: string; net_pnl: number; net_return_pct: number; sell_date: string } | null;
   open_count: number;
   open_invested: number;
   open_current: number;
@@ -1598,6 +1635,9 @@ export interface TradebookSummary {
   closed_trades: TradebookClosedTrade[];
   open_holdings: TradebookOpenHolding[];
   scrip_attribution: TradebookScripAttribution[];
+  equity_curve?: TradebookEquityPoint[];
+  monthly_pnl?: TradebookMonthlyPnl[];
+  capital_ledger?: TradebookCapitalEntry[];
   merge_stats?: {
     files_processed: number;
     executions_merged: number;
@@ -1637,8 +1677,9 @@ export async function uploadTradebookFiles(files: File[]): Promise<TradebookSumm
   return (await res.json()) as TradebookSummary;
 }
 
-export function getTradebookExportUrl(): string {
-  return `${getPortfolioProxyBase()}/tradebook/export`;
+export function getTradebookExportUrl(format: "xlsx" | "csv" = "xlsx"): string {
+  const base = `${getPortfolioProxyBase()}/tradebook/export`;
+  return format === "csv" ? `${base}?format=csv` : base;
 }
 
 export interface TraderDNAProfile {
