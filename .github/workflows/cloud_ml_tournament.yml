@@ -2,10 +2,10 @@ name: Walk-Forward ML Tournament & Alpha Forecast Precomputation
 
 on:
   schedule:
-    # Twice on weekdays: 12:30 IST mid-session (07:00 UTC) + 16:30 IST EOD settlement (11:00 UTC)
-    - cron: "0 7,11 * * 1-5"
-    # Sunday evening full-horizon retrain at 18:00 IST (12:30 UTC)
-    - cron: "30 12 * * 0"
+    # Weekdays 19:11 IST (13:41 UTC) after EOD sync completes (staggered off :00/:30)
+    - cron: "41 13 * * 1-5"
+    # Sunday evening full-horizon retrain at 18:17 IST (12:47 UTC)
+    - cron: "47 12 * * 0"
   workflow_dispatch:
 
 concurrency:

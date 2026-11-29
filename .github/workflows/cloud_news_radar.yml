@@ -2,10 +2,12 @@ name: Cloud News Radar & Causal Catalyst Engine
 
 on:
   schedule:
-    # NSE trading hours (08:30–15:30 IST / 03:00–10:00 UTC, Mon–Fri): every 30 minutes
-    - cron: "*/30 3-10 * * 1-5"
-    # Off-market / weekend cadence: every 4 hours
-    - cron: "0 */4 * * *"
+    # NSE trading hours (08:41–16:11 IST / 03:11–10:41 UTC, Mon–Fri): every 30m, staggered off :00/:30
+    - cron: "11,41 3-10 * * 1-5"
+    # Off-market weekday windows (non-overlapping with market hours)
+    - cron: "23 0,12,16,20 * * 1-5"
+    # Weekend cadence: every 4 hours, staggered off :00
+    - cron: "23 */4 * * 0,6"
   workflow_dispatch:
 
 concurrency:

@@ -628,7 +628,7 @@ def get_stock_tearsheet(
     try:
         cur.execute(
             """
-            SELECT period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops
+            SELECT period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops
             FROM financial_statements_quarterly
             WHERE symbol = ?
             ORDER BY period_end_date DESC
@@ -638,17 +638,22 @@ def get_stock_tearsheet(
         )
         q_rows = cur.fetchall()
         for qr in q_rows:
+            # Rows ingested from raw yfinance without source_url were stored in INR Rupees (1e7x Crores)
+            scale = 1e-7 if qr["source_url"] is None else 1.0
+            def _scaled(v):
+                f = safe_float(v, 2)
+                return round(f * scale, 2) if f is not None and scale != 1.0 else f
             quarterly_statements.append({
                 "period_end_date": qr["period_end_date"],
                 "filing_date": qr["filing_date"],
                 "is_audited": bool(qr["is_audited"]),
-                "revenue": safe_float(qr["revenue"], 2),
-                "ebitda": safe_float(qr["ebitda"], 2),
-                "net_profit": safe_float(qr["net_profit"], 2),
+                "revenue": _scaled(qr["revenue"]),
+                "ebitda": _scaled(qr["ebitda"]),
+                "net_profit": _scaled(qr["net_profit"]),
                 "eps": safe_float(qr["eps"], 2),
-                "total_debt": safe_float(qr["total_debt"], 2),
-                "total_equity": safe_float(qr["total_equity"], 2),
-                "cash_flow_from_ops": safe_float(qr["cash_flow_from_ops"], 2)
+                "total_debt": _scaled(qr["total_debt"]),
+                "total_equity": _scaled(qr["total_equity"]),
+                "cash_flow_from_ops": _scaled(qr["cash_flow_from_ops"])
             })
     except Exception as e:
         logger.debug(f"Quarterly statements fetch non-fatal: {e}")

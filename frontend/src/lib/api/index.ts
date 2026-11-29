@@ -1361,13 +1361,43 @@ export interface MultiStockCompareRequestPayload {
 }
 
 export interface StockComparisonMetric {
+  key?: string;
   symbol: string;
+  company_name?: string;
+  sector?: string;
+  is_benchmark?: boolean;
+  is_basket?: boolean;
   total_return_pct: number;
   cagr_pct: number;
   annualized_volatility_pct: number;
   sharpe_ratio: number;
+  sortino_ratio?: number;
+  calmar_ratio?: number;
   max_drawdown_pct: number;
   beta_to_bench: number;
+  alpha_annual_pct?: number;
+  information_ratio?: number;
+  win_rate_pct?: number;
+  var_95_daily_pct?: number;
+  sessions_count?: number;
+  active_start_date?: string | null;
+  active_end_date?: string | null;
+  roe_pct?: number | null;
+  debt_to_equity?: number | null;
+  opm_pct?: number | null;
+  rsi_14?: number | null;
+  price_above_sma200?: boolean | null;
+}
+
+export interface CompareDiversificationSummary {
+  avg_pairwise_correlation: number | null;
+  best_diversifier_pair: { pair: [string, string]; correlation: number } | null;
+  highest_correlation_pair: { pair: [string, string]; correlation: number } | null;
+  avg_asset_volatility_pct: number;
+  basket_volatility_pct: number;
+  avg_asset_mdd_pct: number;
+  basket_mdd_pct: number;
+  diversification_ratio: number;
 }
 
 export interface MultiStockCompareResponse {
@@ -1375,10 +1405,15 @@ export interface MultiStockCompareResponse {
   end_date: string;
   benchmark_symbol: string;
   symbols: string[];
-  normalized_series: Array<Record<string, string | number>>;
+  normalized_series: Array<Record<string, string | number | null>>;
+  drawdown_series?: Array<Record<string, string | number | null>>;
   comparison_metrics: Record<string, StockComparisonMetric>;
   correlation_matrix: Record<string, Record<string, number>>;
-  radar_scores: Record<string, { quality: number; momentum: number; trend: number; volatility: number }>;
+  diversification_summary?: CompareDiversificationSummary;
+  radar_scores: Record<
+    string,
+    { quality: number | null; momentum: number | null; trend: number | null; volatility: number | null }
+  >;
 }
 
 export async function runMultiStockComparison(

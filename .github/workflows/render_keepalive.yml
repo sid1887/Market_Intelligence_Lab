@@ -1,9 +1,8 @@
-name: Render Backend Keep-Alive (NSE Market Hours 08:45–15:30 IST)
+name: Render Backend Keep-Alive (Manual Dispatch — 24/7 Ping Managed via cron-job.org)
 
 on:
-  schedule:
-    # Every 14 minutes during NSE trading hours (08:45–15:30 IST / 03:15–10:00 UTC, Mon–Fri)
-    - cron: "*/14 3-10 * * 1-5"
+  # Disabled GitHub Actions */14 schedule to preserve repo cron quota;
+  # 24/7 10-minute keep-alive is handled externally by cron-job.org.
   workflow_dispatch:
 
 concurrency:

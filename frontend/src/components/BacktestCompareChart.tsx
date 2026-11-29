@@ -23,15 +23,19 @@ const SYMBOL_COLORS = [
 ];
 
 interface BacktestCompareChartProps {
-  normalizedSeries: Array<Record<string, string | number>>;
+  normalizedSeries: Array<Record<string, string | number | null>>;
   symbols: string[];
   benchmarkSymbol?: string;
+  mode?: "normalized" | "drawdown";
+  showBasket?: boolean;
 }
 
 export default function BacktestCompareChart({
   normalizedSeries,
   symbols,
   benchmarkSymbol = "BENCHMARK",
+  mode = "normalized",
+  showBasket = true,
 }: BacktestCompareChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -131,6 +135,26 @@ export default function BacktestCompareChart({
       newSeriesMap.set(benchmarkSymbol, benchSeries);
     }
 
+    // 1b. Equal-Weight Basket overlay (when >= 2 symbols and enabled)
+    if (showBasket && symbols.length >= 2) {
+      const basketData = normalizedSeries
+        .filter((d) => d.trading_date && d["BASKET_EW"] != null)
+        .map((d) => ({
+          time: String(d.trading_date),
+          value: Number(d["BASKET_EW"]),
+        }));
+      if (basketData.length > 0) {
+        const bkSeries = chart.addSeries(LineSeries, {
+          color: "#e2e8f0",
+          lineWidth: 2,
+          lineStyle: LineStyle.Dotted,
+          title: "EW BASKET",
+        });
+        bkSeries.setData(basketData);
+        newSeriesMap.set("BASKET_EW", bkSeries);
+      }
+    }
+
     // 2. Stock series
     symbols.forEach((sym) => {
       const symData = normalizedSeries
@@ -153,16 +177,16 @@ export default function BacktestCompareChart({
 
     seriesMapRef.current = newSeriesMap;
 
-    // Add 100 baseline price line to the first available series
+    // Add baseline price line (100 for Base-100, 0% for Drawdown)
     const firstSeries = newSeriesMap.get(benchmarkSymbol) || newSeriesMap.values().next().value;
     if (firstSeries) {
       firstSeries.createPriceLine({
-        price: 100,
+        price: mode === "drawdown" ? 0 : 100,
         color: "#334155",
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
-        title: "Base 100",
+        title: mode === "drawdown" ? "0% Peak" : "Base 100",
       });
     }
 
@@ -179,6 +203,9 @@ export default function BacktestCompareChart({
         symbols.forEach((s) => {
           if (row[s] != null) vals[s] = Number(row[s]);
         });
+        if (showBasket && row["BASKET_EW"] != null) {
+          vals["BASKET_EW"] = Number(row["BASKET_EW"]);
+        }
         if (row[benchmarkSymbol] != null) {
           vals[benchmarkSymbol] = Number(row[benchmarkSymbol]);
         }
@@ -194,6 +221,9 @@ export default function BacktestCompareChart({
         symbols.forEach((s) => {
           if (last[s] != null) vals[s] = Number(last[s]);
         });
+        if (showBasket && last["BASKET_EW"] != null) {
+          vals["BASKET_EW"] = Number(last["BASKET_EW"]);
+        }
         if (last[benchmarkSymbol] != null) {
           vals[benchmarkSymbol] = Number(last[benchmarkSymbol]);
         }
@@ -230,7 +260,7 @@ export default function BacktestCompareChart({
         chartRef.current = null;
       }
     };
-  }, [normalizedSeries, symbols, benchmarkSymbol, symbolColorMap]);
+  }, [normalizedSeries, symbols, benchmarkSymbol, symbolColorMap, mode, showBasket]);
 
   return (
     <div className="w-full flex flex-col space-y-3">
@@ -244,18 +274,30 @@ export default function BacktestCompareChart({
           {/* Benchmark pill */}
           <div className="flex items-center space-x-1.5 px-2.5 py-1 rounded-xl bg-white/[0.04] border border-white/[0.08]">
             <span className="w-2.5 h-0.5 bg-slate-400 inline-block border-b border-dashed border-slate-300" />
-            <span className="text-slate-400 text-[11px]">{benchmarkSymbol}:</span>
+            <span className="text-slate-400 text-[11px]">{benchmarkSymbol === "BENCHMARK" ? "NIFTY 50" : benchmarkSymbol}:</span>
             <span className="font-semibold text-slate-300 tabular-nums">
               {hoveredData?.values[benchmarkSymbol] != null
-                ? hoveredData.values[benchmarkSymbol].toFixed(2)
+                ? `${hoveredData.values[benchmarkSymbol].toFixed(2)}${mode === "drawdown" ? "%" : ""}`
                 : "—"}
             </span>
           </div>
+          {/* Equal-Weight Basket pill */}
+          {showBasket && symbols.length >= 2 && (
+            <div className="flex items-center space-x-1.5 px-2.5 py-1 rounded-xl bg-white/[0.06] border border-white/[0.14]">
+              <span className="w-2.5 h-0.5 bg-slate-200 inline-block border-b border-dotted border-white" />
+              <span className="text-slate-200 text-[11px] font-semibold">EW BASKET:</span>
+              <span className="font-semibold text-white tabular-nums">
+                {hoveredData?.values["BASKET_EW"] != null
+                  ? `${hoveredData.values["BASKET_EW"].toFixed(2)}${mode === "drawdown" ? "%" : ""}`
+                  : "—"}
+              </span>
+            </div>
+          )}
           {/* Symbol pills */}
           {symbols.map((sym) => {
             const val = hoveredData?.values[sym];
             const color = symbolColorMap[sym] || "#06b6d4";
-            const diffFromBase = val != null ? val - 100 : null;
+            const diffFromBase = val != null ? (mode === "drawdown" ? val : val - 100) : null;
             return (
               <div
                 key={sym}
@@ -267,9 +309,9 @@ export default function BacktestCompareChart({
                 />
                 <span className="text-slate-300 font-medium text-[11px]">{sym}:</span>
                 <span className="font-semibold tabular-nums" style={{ color }}>
-                  {val != null ? val.toFixed(2) : "—"}
+                  {val != null ? `${val.toFixed(2)}${mode === "drawdown" ? "%" : ""}` : "—"}
                 </span>
-                {diffFromBase != null && (
+                {mode === "normalized" && diffFromBase != null && (
                   <span
                     className={`text-[10px] font-mono tabular-nums font-semibold ${
                       diffFromBase >= 0 ? "text-emerald-400" : "text-rose-400"

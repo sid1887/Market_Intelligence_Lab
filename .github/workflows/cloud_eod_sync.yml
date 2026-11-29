@@ -2,8 +2,8 @@ name: Daily EOD OHLCV & Factors Sync
 
 on:
   schedule:
-    # Weekdays 18:30 IST (13:00 UTC) post-NSE settlement
-    - cron: "0 13 * * 1-5"
+    # Weekdays 18:47 IST (13:17 UTC) post-NSE settlement (staggered off :00)
+    - cron: "17 13 * * 1-5"
   workflow_dispatch:
 
 concurrency:

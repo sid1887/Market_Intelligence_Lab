@@ -115,19 +115,22 @@ def backfill_symbol_yfinance(
                                 return float(v)
                     return None
 
-                rev = _get_val(q_fin, ["Total Revenue", "Operating Revenue"])
-                ebitda = _get_val(q_fin, ["EBITDA", "Normalized EBITDA"])
-                net_inc = _get_val(q_fin, ["Net Income", "Net Income Common Stockholders"])
+                def _to_cr(val):
+                    return round(val / 1e7, 2) if val is not None else None
+
+                rev = _to_cr(_get_val(q_fin, ["Total Revenue", "Operating Revenue"]))
+                ebitda = _to_cr(_get_val(q_fin, ["EBITDA", "Normalized EBITDA"]))
+                net_inc = _to_cr(_get_val(q_fin, ["Net Income", "Net Income Common Stockholders"]))
                 eps = _get_val(q_fin, ["Diluted EPS", "Basic EPS"])
-                debt = _get_val(q_bs, ["Total Debt", "Long Term Debt"])
-                eq = _get_val(q_bs, ["Stockholders Equity", "Total Equity Gross Minority Interest"])
+                debt = _to_cr(_get_val(q_bs, ["Total Debt", "Long Term Debt"]))
+                eq = _to_cr(_get_val(q_bs, ["Stockholders Equity", "Total Equity Gross Minority Interest"]))
 
                 if rev is not None or net_inc is not None:
                     conn.execute("""
                         INSERT OR IGNORE INTO financial_statements_quarterly (
-                            symbol, period_end_date, filing_date, is_audited,
+                            symbol, period_end_date, filing_date, source_url, is_audited,
                             revenue, ebitda, net_profit, eps, total_debt, total_equity, created_at
-                        ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, 'yfinance_quarterly_cr_normalized', 0, ?, ?, ?, ?, ?, ?, ?)
                     """, (symbol, p_end, filing_dt, rev, ebitda, net_inc, eps, debt, eq, now_iso))
                     counts["financials"] += 1
     except Exception as e:

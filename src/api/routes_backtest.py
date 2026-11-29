@@ -126,14 +126,22 @@ def run_portfolio_backtest(req: PortfolioBacktestRequest = Body(...)):
 @router.post("/compare")
 def compare_multi_stock(req: MultiStockCompareRequest = Body(...)):
     """
-    Executes cross-sectional comparison across multiple equities:
-    - Base-100 normalized equity curves vs NIFTY 50 benchmark
-    - Comparative risk and return metrics (CAGR, Volatility, Sharpe, Drawdown, Beta)
-    - Pairwise daily return correlation matrix
-    - Radar factor percentile profile (Quality, Momentum, Trend, Volatility)
+    Executes institutional cross-sectional comparison across multiple equities:
+    - Total-Return (adj_close) Base-100 normalized equity curves + Underwater Drawdown %
+    - Equal-Weight Basket (BASKET_EW) diversification benchmark vs NIFTY 50
+    - Date-aligned Risk & Return metrics (CAGR, Vol, Sharpe, Sortino, Calmar, MDD, Beta, Alpha, IR, VaR95, Win Rate)
+    - Date-aligned Pairwise Pearson Correlation Matrix & Diversification Ratio
+    - Fundamental & Factor Radar Profile (Quality, Momentum, Trend, Low-Vol) without fabricated defaults
     """
     try:
-        symbols = [s.strip().upper() for s in req.symbols if s.strip()]
+        # Deduplicate while preserving order
+        seen_req = set()
+        symbols: List[str] = []
+        for raw_s in req.symbols:
+            cleaned = raw_s.strip().upper()
+            if cleaned and cleaned not in seen_req:
+                seen_req.add(cleaned)
+                symbols.append(cleaned)
         if not symbols:
             raise HTTPException(status_code=400, detail="At least one valid symbol must be provided.")
 
@@ -144,224 +152,352 @@ def compare_multi_stock(req: MultiStockCompareRequest = Body(...)):
         db = DatabaseManager(DATABASE_PATH)
         tester = PortfolioBacktester(db)
 
-        # 1. Fetch benchmark price series
+        # 1. Fetch trading calendar & benchmark curve
         trading_dates = tester._get_trading_calendar(start_d, end_d)
         if len(trading_dates) < 5:
             raise HTTPException(status_code=400, detail=f"Insufficient trading sessions between {start_d} and {end_d}.")
 
         bench_curve_raw = tester._build_benchmark_curve(trading_dates, initial_capital=100.0)
+        bench_series = pd.Series(
+            [float(bench_curve_raw.get(d, np.nan)) for d in trading_dates],
+            index=trading_dates,
+            dtype=float,
+        ).ffill().bfill()
 
-        # 2. Fetch prices for requested symbols
+        # 2. Fetch full-history Total-Return prices from ohlcv_daily (COALESCE(adj_close, close))
         placeholders = ",".join("?" for _ in symbols)
+        sym_price_map: Dict[str, Dict[str, float]] = {s: {} for s in symbols}
         with db.get_connection() as conn:
             cur = conn.execute(f"""
-                SELECT symbol, trading_date, adj_close
-                FROM factors_daily
+                SELECT symbol, trading_date, close AS px
+                FROM ohlcv_daily
                 WHERE symbol IN ({placeholders})
                   AND trading_date >= ? AND trading_date <= ?
+                  AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0
+                  AND COALESCE(is_eligible_for_live_analytics, 1) = 1
                 ORDER BY trading_date ASC
             """, (*symbols, start_d, end_d))
-            rows = cur.fetchall()
+            for r in cur.fetchall():
+                if r[2] is not None and float(r[2]) > 0:
+                    sym_price_map[str(r[0])][str(r[1])] = float(r[2])
 
-        # Fallback to ohlcv_daily if factors_daily empty for any symbols
-        sym_price_map: Dict[str, Dict[str, float]] = {s: {} for s in symbols}
-        for r in rows:
-            sym_price_map[str(r[0])][str(r[1])] = float(r[2])
-
-        missing_symbols = [s for s in symbols if not sym_price_map[s]]
-        if missing_symbols:
-            with db.get_connection() as conn:
+            # Supplement any missing symbols from factors_daily.adj_close
+            missing_symbols = [s for s in symbols if not sym_price_map[s]]
+            if missing_symbols:
+                m_ph = ",".join("?" for _ in missing_symbols)
                 cur = conn.execute(f"""
-                    SELECT symbol, trading_date, close
-                    FROM ohlcv_daily
-                    WHERE symbol IN ({",".join("?" for _ in missing_symbols)})
+                    SELECT symbol, trading_date, adj_close
+                    FROM factors_daily
+                    WHERE symbol IN ({m_ph})
                       AND trading_date >= ? AND trading_date <= ?
-                      AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0
                     ORDER BY trading_date ASC
                 """, (*missing_symbols, start_d, end_d))
                 for r in cur.fetchall():
-                    sym_price_map[str(r[0])][str(r[1])] = float(r[2])
+                    if r[2] is not None and float(r[2]) > 0:
+                        sym_price_map[str(r[0])][str(r[1])] = float(r[2])
 
-        # 3. Construct Base-100 Normalized Series
-        normalized_series: List[Dict[str, Any]] = []
-        base_prices: Dict[str, Optional[float]] = {s: None for s in symbols}
-        base_bench = bench_curve_raw.get(trading_dates[0], 100.0)
+            # Fetch metadata & latest factor/fundamental snapshot
+            meta_map: Dict[str, Dict[str, Any]] = {}
+            cur = conn.execute(f"""
+                SELECT symbol, company_name, sector
+                FROM securities_master
+                WHERE symbol IN ({placeholders})
+            """, (*symbols,))
+            for r in cur.fetchall():
+                meta_map[str(r[0])] = {
+                    "company_name": str(r[1] or r[0]),
+                    "sector": str(r[2] or "Uncategorized"),
+                }
 
-        # Keep running prices for metric calculation
-        running_prices: Dict[str, List[float]] = {s: [] for s in symbols}
-        bench_prices_list: List[float] = []
+            factor_map: Dict[str, Dict[str, Any]] = {}
+            cur = conn.execute(f"""
+                SELECT q.symbol, q.roe_pct, q.debt_to_equity, q.opm_pct, q.sma_200,
+                       f.adj_close, f.momentum_1y, f.volatility_20d, f.rsi_14, f.trend_regime
+                FROM (
+                    SELECT symbol, MAX(trading_date) AS max_dt
+                    FROM quant_factors_daily
+                    WHERE symbol IN ({placeholders})
+                    GROUP BY symbol
+                ) latest
+                JOIN quant_factors_daily q
+                  ON q.symbol = latest.symbol AND q.trading_date = latest.max_dt
+                LEFT JOIN factors_daily f
+                  ON f.symbol = q.symbol AND f.trading_date = q.trading_date
+            """, (*symbols,))
+            for r in cur.fetchall():
+                sma200 = float(r[4]) if r[4] is not None else None
+                px_last = float(r[5]) if r[5] is not None else None
+                factor_map[str(r[0])] = {
+                    "roe_pct": round(float(r[1]), 2) if r[1] is not None else None,
+                    "debt_to_equity": round(float(r[2]), 2) if r[2] is not None else None,
+                    "opm_pct": round(float(r[3]), 2) if r[3] is not None else None,
+                    "price_above_sma200": bool(px_last > sma200) if (px_last is not None and sma200 is not None and sma200 > 0) else None,
+                    "momentum_1y": float(r[6]) if r[6] is not None else None,
+                    "volatility_20d": float(r[7]) if r[7] is not None else None,
+                    "rsi_14": round(float(r[8]), 1) if r[8] is not None else None,
+                    "trend_regime": str(r[9]) if r[9] is not None else None,
+                }
 
-        for d in trading_dates:
-            entry: Dict[str, Any] = {"date": d, "trading_date": d}
+        # 3. Date-aligned Price DataFrame (ffill internal gaps only after first listing date)
+        price_df = pd.DataFrame(index=trading_dates)
+        for s in symbols:
+            s_series = pd.Series(sym_price_map[s], dtype=float).reindex(trading_dates).ffill()
+            price_df[s] = s_series
 
-            # Benchmark base 100
-            b_val = bench_curve_raw.get(d, base_bench)
-            entry["BENCHMARK"] = round((b_val / base_bench) * 100.0, 2) if base_bench > 0 else 100.0
-            bench_prices_list.append(b_val)
+        ret_df = price_df.pct_change()
+        bench_ret = bench_series.pct_change()
 
-            for s in symbols:
-                p = sym_price_map[s].get(d)
-                if p is not None and p > 0:
-                    if base_prices[s] is None:
-                        base_prices[s] = p
-                    norm_val = round((p / base_prices[s]) * 100.0, 2)
-                    entry[s] = norm_val
-                    running_prices[s].append(p)
-                else:
-                    # Carry forward previous normalized value if already started
-                    if base_prices[s] is not None and running_prices[s]:
-                        last_p = running_prices[s][-1]
-                        entry[s] = round((last_p / base_prices[s]) * 100.0, 2)
-                    else:
-                        entry[s] = None
+        # Equal-Weight Daily-Rebalanced Basket across active assets on each day
+        has_basket = len(symbols) >= 2
+        if has_basket:
+            basket_ret = ret_df.mean(axis=1, skipna=True).fillna(0.0)
+            basket_series = 100.0 * (1.0 + basket_ret).cumprod()
+            if len(basket_series) > 0 and basket_series.iloc[0] > 0:
+                basket_series = (basket_series / basket_series.iloc[0]) * 100.0
+        else:
+            basket_ret = pd.Series(dtype=float)
+            basket_series = pd.Series(dtype=float)
 
-            normalized_series.append(entry)
+        # 4. Build Base-100 Normalized Series & Underwater Drawdown % Series
+        norm_df = pd.DataFrame(index=trading_dates)
+        dd_df = pd.DataFrame(index=trading_dates)
 
-        # 4. Compute Performance & Risk Metrics
-        comparison_metrics: Dict[str, Any] = {}
-        rf_annual = 0.065
-        years = len(trading_dates) / 252.0 if len(trading_dates) > 0 else 1.0
+        b_base = float(bench_series.iloc[0]) if len(bench_series) > 0 and bench_series.iloc[0] > 0 else 100.0
+        norm_df["BENCHMARK"] = (bench_series / b_base) * 100.0
+        b_peak = norm_df["BENCHMARK"].cummax()
+        dd_df["BENCHMARK"] = ((norm_df["BENCHMARK"] - b_peak) / b_peak) * 100.0
 
-        # Benchmark metrics
-        b_ret_series = pd.Series(bench_prices_list).pct_change().dropna()
-        b_total_ret = ((bench_prices_list[-1] / bench_prices_list[0]) - 1.0) * 100.0 if bench_prices_list else 0.0
-        b_cagr = (((bench_prices_list[-1] / bench_prices_list[0]) ** (1.0 / max(years, 0.1))) - 1.0) * 100.0 if bench_prices_list else 0.0
-        b_vol = float(b_ret_series.std() * np.sqrt(252.0) * 100.0) if len(b_ret_series) > 1 else 0.0
-        b_sharpe = float((b_cagr / 100.0 - rf_annual) / (b_vol / 100.0)) if b_vol > 0 else 0.0
-
-        b_peaks = pd.Series(bench_prices_list).cummax()
-        b_dds = (pd.Series(bench_prices_list) - b_peaks) / b_peaks * 100.0
-        b_mdd = float(abs(b_dds.min())) if len(b_dds) > 0 else 0.0
-
-        comparison_metrics["BENCHMARK"] = {
-            "symbol": "NIFTY 50",
-            "total_return_pct": round(b_total_ret, 2),
-            "cagr_pct": round(b_cagr, 2),
-            "annualized_volatility_pct": round(b_vol, 2),
-            "sharpe_ratio": round(b_sharpe, 2),
-            "max_drawdown_pct": round(b_mdd, 2),
-            "beta_to_bench": 1.0
-        }
-
-        # Per symbol metrics
-        daily_returns_dict: Dict[str, pd.Series] = {}
+        if has_basket:
+            norm_df["BASKET_EW"] = basket_series
+            bk_peak = basket_series.cummax()
+            dd_df["BASKET_EW"] = ((basket_series - bk_peak) / bk_peak) * 100.0
 
         for s in symbols:
-            p_list = running_prices[s]
-            if len(p_list) < 5:
-                comparison_metrics[s] = {
-                    "symbol": s,
+            valid = price_df[s].dropna()
+            if len(valid) > 0 and valid.iloc[0] > 0:
+                norm_s = (price_df[s] / valid.iloc[0]) * 100.0
+                peak_s = norm_s.cummax()
+                dd_s = ((norm_s - peak_s) / peak_s) * 100.0
+                norm_df[s] = norm_s
+                dd_df[s] = dd_s
+            else:
+                norm_df[s] = np.nan
+                dd_df[s] = np.nan
+
+        normalized_series: List[Dict[str, Any]] = []
+        drawdown_series: List[Dict[str, Any]] = []
+        for d in trading_dates:
+            n_row: Dict[str, Any] = {"date": d, "trading_date": d}
+            d_row: Dict[str, Any] = {"date": d, "trading_date": d}
+            for col in norm_df.columns:
+                nv = norm_df.at[d, col]
+                dv = dd_df.at[d, col]
+                n_row[col] = round(float(nv), 2) if pd.notna(nv) else None
+                d_row[col] = round(float(dv), 2) if pd.notna(dv) else None
+            normalized_series.append(n_row)
+            drawdown_series.append(d_row)
+
+        # 5. Date-Aligned Institutional Risk & Return Metrics Helper
+        rf_annual = 0.065
+        rf_daily = rf_annual / 252.0
+
+        def _compute_metrics(
+            key_label: str,
+            px_s: pd.Series,
+            r_s: pd.Series,
+            meta: Optional[Dict[str, Any]] = None,
+            f_info: Optional[Dict[str, Any]] = None,
+            is_bench: bool = False,
+            is_basket: bool = False,
+        ) -> Dict[str, Any]:
+            valid_px = px_s.dropna()
+            valid_r = r_s.dropna()
+            if len(valid_px) < 5 or len(valid_r) < 3 or valid_px.iloc[0] <= 0:
+                return {
+                    "key": key_label,
+                    "symbol": key_label,
+                    "company_name": (meta or {}).get("company_name", key_label),
+                    "sector": (meta or {}).get("sector", "Benchmark" if is_bench else "Basket"),
+                    "is_benchmark": is_bench,
+                    "is_basket": is_basket,
                     "total_return_pct": 0.0,
                     "cagr_pct": 0.0,
                     "annualized_volatility_pct": 0.0,
                     "sharpe_ratio": 0.0,
+                    "sortino_ratio": 0.0,
+                    "calmar_ratio": 0.0,
                     "max_drawdown_pct": 0.0,
-                    "beta_to_bench": 1.0
+                    "beta_to_bench": 1.0 if is_bench else 0.0,
+                    "alpha_annual_pct": 0.0,
+                    "information_ratio": 0.0,
+                    "win_rate_pct": 0.0,
+                    "var_95_daily_pct": 0.0,
+                    "sessions_count": int(len(valid_px)),
+                    "active_start_date": str(valid_px.index[0]) if len(valid_px) > 0 else None,
+                    "active_end_date": str(valid_px.index[-1]) if len(valid_px) > 0 else None,
+                    "roe_pct": (f_info or {}).get("roe_pct"),
+                    "debt_to_equity": (f_info or {}).get("debt_to_equity"),
+                    "opm_pct": (f_info or {}).get("opm_pct"),
+                    "rsi_14": (f_info or {}).get("rsi_14"),
+                    "price_above_sma200": (f_info or {}).get("price_above_sma200"),
                 }
-                daily_returns_dict[s] = pd.Series(dtype=float)
-                continue
 
-            p_s = pd.Series(p_list)
-            r_s = p_s.pct_change().dropna()
-            daily_returns_dict[s] = r_s
+            yrs = max(len(valid_px) / 252.0, 0.08)
+            tot_ret = ((float(valid_px.iloc[-1]) / float(valid_px.iloc[0])) - 1.0) * 100.0
+            cagr = (((float(valid_px.iloc[-1]) / float(valid_px.iloc[0])) ** (1.0 / yrs)) - 1.0) * 100.0
+            vol = float(valid_r.std() * np.sqrt(252.0) * 100.0)
+            sharpe = float((cagr / 100.0 - rf_annual) / (vol / 100.0)) if vol > 1e-6 else 0.0
 
-            tot_ret = ((p_list[-1] / p_list[0]) - 1.0) * 100.0
-            cagr = (((p_list[-1] / p_list[0]) ** (1.0 / max(years, 0.1))) - 1.0) * 100.0
-            vol = float(r_s.std() * np.sqrt(252.0) * 100.0) if len(r_s) > 1 else 0.0
-            sharpe = float((cagr / 100.0 - rf_annual) / (vol / 100.0)) if vol > 0 else 0.0
+            downside = valid_r[valid_r < rf_daily] - rf_daily
+            downside_dev = float(np.sqrt((downside ** 2).mean()) * np.sqrt(252.0) * 100.0) if len(downside) > 0 else 0.0
+            sortino = float((cagr / 100.0 - rf_annual) / (downside_dev / 100.0)) if downside_dev > 1e-6 else sharpe
 
-            peaks = p_s.cummax()
-            dds = (p_s - peaks) / peaks * 100.0
+            peaks = valid_px.cummax()
+            dds = ((valid_px - peaks) / peaks) * 100.0
             mdd = float(abs(dds.min())) if len(dds) > 0 else 0.0
+            calmar = float(cagr / mdd) if mdd > 1e-6 else 0.0
 
-            # Beta vs benchmark
-            if len(r_s) == len(b_ret_series) and b_ret_series.var() > 1e-8:
-                cov = float(np.cov(r_s, b_ret_series)[0, 1])
-                beta = float(cov / b_ret_series.var())
-            else:
+            win_rate = float((valid_r > 0).mean() * 100.0)
+            var_95 = float(abs(np.percentile(valid_r, 5)) * 100.0)
+
+            if is_bench:
                 beta = 1.0
+                alpha_annual = 0.0
+                info_ratio = 0.0
+            else:
+                aligned = pd.concat([valid_r.rename("a"), bench_ret.rename("b")], axis=1).dropna()
+                if len(aligned) >= 5 and aligned["b"].var() > 1e-10:
+                    cov = float(np.cov(aligned["a"], aligned["b"])[0, 1])
+                    beta = float(cov / aligned["b"].var())
+                    b_ann = float(aligned["b"].mean() * 252.0)
+                    a_ann = float(aligned["a"].mean() * 252.0)
+                    alpha_annual = (a_ann - (rf_annual + beta * (b_ann - rf_annual))) * 100.0
+                    active_diff = aligned["a"] - aligned["b"]
+                    te = float(active_diff.std() * np.sqrt(252.0))
+                    info_ratio = float((active_diff.mean() * 252.0) / te) if te > 1e-8 else 0.0
+                else:
+                    beta = 1.0
+                    alpha_annual = 0.0
+                    info_ratio = 0.0
 
-            comparison_metrics[s] = {
-                "symbol": s,
+            return {
+                "key": key_label,
+                "symbol": (meta or {}).get("display_symbol", key_label),
+                "company_name": (meta or {}).get("company_name", key_label),
+                "sector": (meta or {}).get("sector", "Benchmark" if is_bench else "Multi-Asset Blend"),
+                "is_benchmark": is_bench,
+                "is_basket": is_basket,
                 "total_return_pct": round(tot_ret, 2),
                 "cagr_pct": round(cagr, 2),
                 "annualized_volatility_pct": round(vol, 2),
                 "sharpe_ratio": round(sharpe, 2),
+                "sortino_ratio": round(sortino, 2),
+                "calmar_ratio": round(calmar, 2),
                 "max_drawdown_pct": round(mdd, 2),
-                "beta_to_bench": round(beta, 2)
+                "beta_to_bench": round(beta, 2),
+                "alpha_annual_pct": round(alpha_annual, 2),
+                "information_ratio": round(info_ratio, 2),
+                "win_rate_pct": round(win_rate, 1),
+                "var_95_daily_pct": round(var_95, 2),
+                "sessions_count": int(len(valid_px)),
+                "active_start_date": str(valid_px.index[0]),
+                "active_end_date": str(valid_px.index[-1]),
+                "roe_pct": (f_info or {}).get("roe_pct"),
+                "debt_to_equity": (f_info or {}).get("debt_to_equity"),
+                "opm_pct": (f_info or {}).get("opm_pct"),
+                "rsi_14": (f_info or {}).get("rsi_14"),
+                "price_above_sma200": (f_info or {}).get("price_above_sma200"),
             }
 
-        # 5. Pairwise Correlation Matrix
-        corr_matrix: Dict[str, Dict[str, float]] = {}
-        for s1 in symbols:
-            corr_matrix[s1] = {}
-            for s2 in symbols:
-                if s1 == s2:
-                    corr_matrix[s1][s2] = 1.00
-                else:
-                    r1 = daily_returns_dict.get(s1)
-                    r2 = daily_returns_dict.get(s2)
-                    if r1 is not None and r2 is not None and len(r1) > 10 and len(r2) > 10:
-                        min_l = min(len(r1), len(r2))
-                        a1 = r1.values[-min_l:]
-                        a2 = r2.values[-min_l:]
-                        if np.std(a1) > 1e-12 and np.std(a2) > 1e-12:
-                            val = float(np.corrcoef(a1, a2)[0, 1])
-                        else:
-                            val = 0.0
-                        corr_matrix[s1][s2] = round(val if not np.isnan(val) else 0.0, 2)
-                    else:
-                        corr_matrix[s1][s2] = 0.50
-
-        # 6. Radar Factor Percentiles
-        radar_scores: Dict[str, Dict[str, float]] = {}
-        with db.get_connection() as conn:
-            latest_f_row = conn.execute("SELECT MAX(trading_date) FROM factors_daily").fetchone()
-            latest_f_date = latest_f_row[0] if latest_f_row and latest_f_row[0] else None
-            if latest_f_date:
-                cur = conn.execute(f"""
-                    SELECT f.symbol, COALESCE(q.roe_pct, 15.0), f.momentum_1y, f.volatility_20d, f.trend_regime
-                    FROM factors_daily f
-                    LEFT JOIN quant_factors_daily q ON f.symbol = q.symbol AND f.trading_date = q.trading_date
-                    WHERE f.symbol IN ({placeholders}) AND f.trading_date >= date(?, '-14 days')
-                    ORDER BY f.trading_date DESC
-                """, (*symbols, latest_f_date))
-            else:
-                cur = conn.execute(f"""
-                    SELECT f.symbol, COALESCE(q.roe_pct, 15.0), f.momentum_1y, f.volatility_20d, f.trend_regime
-                    FROM factors_daily f
-                    LEFT JOIN quant_factors_daily q ON f.symbol = q.symbol AND f.trading_date = q.trading_date
-                    WHERE f.symbol IN ({placeholders})
-                    ORDER BY f.trading_date DESC
-                """, (*symbols,))
-            seen_syms = set()
-            for r in cur.fetchall():
-                sym = str(r[0])
-                if sym in seen_syms:
-                    continue
-                seen_syms.add(sym)
-                roe = float(r[1]) if r[1] is not None else 15.0
-                mom = float(r[2]) if r[2] is not None else 10.0
-                vol = float(r[3]) if r[3] is not None else 25.0
-                reg = str(r[4]) if r[4] is not None else "NEUTRAL"
-
-                # Map to 0-100 scores
-                q_score = min(100.0, max(10.0, roe * 3.5))
-                m_score = min(100.0, max(10.0, 50.0 + mom * 0.8))
-                t_score = 90.0 if "BULL" in reg else (30.0 if "BEAR" in reg else 55.0)
-                v_score = min(100.0, max(10.0, 100.0 - vol * 1.8))
-
-                radar_scores[sym] = {
-                    "quality": round(q_score, 1),
-                    "momentum": round(m_score, 1),
-                    "trend": round(t_score, 1),
-                    "volatility": round(v_score, 1)
-                }
-
-        # Fill any missing
+        comparison_metrics: Dict[str, Any] = {}
+        comparison_metrics["BENCHMARK"] = _compute_metrics(
+            "BENCHMARK",
+            bench_series,
+            bench_ret,
+            meta={"display_symbol": "NIFTY 50", "company_name": "NSE NIFTY 50 Index", "sector": "Benchmark"},
+            is_bench=True,
+        )
+        if has_basket:
+            comparison_metrics["BASKET_EW"] = _compute_metrics(
+                "BASKET_EW",
+                basket_series,
+                basket_ret,
+                meta={"display_symbol": "EW BASKET", "company_name": f"Equal-Weight ({len(symbols)} Assets)", "sector": "Portfolio Blend"},
+                is_basket=True,
+            )
         for s in symbols:
-            if s not in radar_scores:
-                radar_scores[s] = {"quality": 60.0, "momentum": 55.0, "trend": 65.0, "volatility": 50.0}
+            comparison_metrics[s] = _compute_metrics(
+                s,
+                price_df[s],
+                ret_df[s],
+                meta=meta_map.get(s, {"company_name": s, "sector": "Equity"}),
+                f_info=factor_map.get(s),
+            )
+
+        # 6. Date-Aligned Pairwise Correlation Matrix & Diversification Insights
+        corr_df = ret_df.corr(min_periods=10)
+        corr_matrix: Dict[str, Dict[str, float]] = {}
+        best_div_pair = None
+        highest_corr_pair = None
+        pair_corrs: List[float] = []
+
+        for i, s1 in enumerate(symbols):
+            corr_matrix[s1] = {}
+            for j, s2 in enumerate(symbols):
+                if s1 == s2:
+                    corr_matrix[s1][s2] = 1.0
+                else:
+                    v = corr_df.at[s1, s2] if (s1 in corr_df.index and s2 in corr_df.columns) else np.nan
+                    val = round(float(v), 2) if pd.notna(v) else 0.0
+                    corr_matrix[s1][s2] = val
+                    if j > i and pd.notna(v):
+                        pair_corrs.append(val)
+                        if best_div_pair is None or val < best_div_pair["correlation"]:
+                            best_div_pair = {"pair": [s1, s2], "correlation": val}
+                        if highest_corr_pair is None or val > highest_corr_pair["correlation"]:
+                            highest_corr_pair = {"pair": [s1, s2], "correlation": val}
+
+        asset_vols = [comparison_metrics[s]["annualized_volatility_pct"] for s in symbols if comparison_metrics[s]["sessions_count"] >= 5]
+        asset_mdds = [comparison_metrics[s]["max_drawdown_pct"] for s in symbols if comparison_metrics[s]["sessions_count"] >= 5]
+        avg_asset_vol = round(float(np.mean(asset_vols)), 2) if asset_vols else 0.0
+        avg_asset_mdd = round(float(np.mean(asset_mdds)), 2) if asset_mdds else 0.0
+        basket_vol = comparison_metrics["BASKET_EW"]["annualized_volatility_pct"] if has_basket else avg_asset_vol
+        basket_mdd = comparison_metrics["BASKET_EW"]["max_drawdown_pct"] if has_basket else avg_asset_mdd
+        div_ratio = round(avg_asset_vol / basket_vol, 2) if basket_vol > 1e-6 else 1.0
+
+        diversification_summary = {
+            "avg_pairwise_correlation": round(float(np.mean(pair_corrs)), 2) if pair_corrs else None,
+            "best_diversifier_pair": best_div_pair,
+            "highest_correlation_pair": highest_corr_pair,
+            "avg_asset_volatility_pct": avg_asset_vol,
+            "basket_volatility_pct": basket_vol,
+            "avg_asset_mdd_pct": avg_asset_mdd,
+            "basket_mdd_pct": basket_mdd,
+            "diversification_ratio": div_ratio,
+        }
+
+        # 7. Factor Radar Scores (truthful, null-safe, no fabricated 15.0 ROE / 60-55-65-50 defaults)
+        radar_scores: Dict[str, Dict[str, Any]] = {}
+        for s in symbols:
+            fi = factor_map.get(s, {})
+            roe = fi.get("roe_pct")
+            mom = fi.get("momentum_1y")
+            vol20 = fi.get("volatility_20d")
+            reg = fi.get("trend_regime") or ""
+
+            q_score = round(min(100.0, max(5.0, roe * 3.2)), 1) if roe is not None else None
+            m_score = round(min(100.0, max(5.0, 50.0 + mom * 0.8)), 1) if mom is not None else None
+            t_score = (90.0 if "BULL" in reg else (30.0 if "BEAR" in reg else 55.0)) if reg else (
+                85.0 if fi.get("price_above_sma200") is True else (35.0 if fi.get("price_above_sma200") is False else None)
+            )
+            v_score = round(min(100.0, max(5.0, 100.0 - vol20 * 1.8)), 1) if vol20 is not None else None
+
+            radar_scores[s] = {
+                "quality": q_score,
+                "momentum": m_score,
+                "trend": t_score,
+                "volatility": v_score,
+            }
 
         return sanitize_for_json({
             "start_date": start_d,
@@ -369,8 +505,10 @@ def compare_multi_stock(req: MultiStockCompareRequest = Body(...)):
             "benchmark_symbol": bench_sym,
             "symbols": symbols,
             "normalized_series": normalized_series,
+            "drawdown_series": drawdown_series,
             "comparison_metrics": comparison_metrics,
             "correlation_matrix": corr_matrix,
+            "diversification_summary": diversification_summary,
             "radar_scores": radar_scores
         })
 

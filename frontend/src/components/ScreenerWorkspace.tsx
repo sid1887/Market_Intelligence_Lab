@@ -16,6 +16,7 @@ import {
   ArrowUp,
   ArrowDown,
   SlidersHorizontal,
+  Filter,
   Eye,
   Copy,
   Star,
@@ -29,6 +30,25 @@ import { SectorHeatmap } from "./SectorHeatmap";
 import { computeTicketFriction, TICKET_SIZES, TicketSize } from "@/lib/friction";
 
 export type SectorFilter = string;
+export type CapTierFilter = "all" | "large" | "mid" | "small";
+
+const PRICE_CEILING_OPTIONS: ReadonlyArray<{ label: string; value: number | null }> = [
+  { label: "All", value: null },
+  { label: "<50", value: 50 },
+  { label: "<100", value: 100 },
+  { label: "<250", value: 250 },
+  { label: "<500", value: 500 },
+  { label: "<1k", value: 1000 },
+  { label: "<5k", value: 5000 },
+  { label: "<10k", value: 10000 },
+];
+
+function classifyCapTier(item: ScreenerCandidate): "large" | "mid" | "small" {
+  const t = item.turnover_cr ?? 0;
+  if (t >= 100) return "large";
+  if (t >= 15) return "mid";
+  return "small";
+}
 
 export interface OptionalColumn {
   id: string;
@@ -476,6 +496,9 @@ function ScreenerWorkspaceComponent({
   const [onlyRebalanceTargets, setOnlyRebalanceTargets] = useState<boolean>(false);
   const [columns, setColumns] = useState<Record<string, boolean>>(DEFAULT_COLUMNS);
   const [showColumnPicker, setShowColumnPicker] = useState<boolean>(false);
+  const [capFilter, setCapFilter] = useState<CapTierFilter>("all");
+  const [maxPriceFilter, setMaxPriceFilter] = useState<number | null>(null);
+  const [showCapFilterPicker, setShowCapFilterPicker] = useState<boolean>(false);
   const [ticketSize, setTicketSize] = useState<TicketSize>(5000);
   const [hideNoTrade, setHideNoTrade] = useState<boolean>(false);
 
@@ -483,6 +506,15 @@ function ScreenerWorkspaceComponent({
     try {
       const stored = localStorage.getItem("mil:screener-columns");
       if (stored) setColumns(JSON.parse(stored));
+      const storedCap = localStorage.getItem("mil:screener-cap-filter");
+      if (storedCap === "all" || storedCap === "large" || storedCap === "mid" || storedCap === "small") {
+        setCapFilter(storedCap);
+      }
+      const storedMaxPrice = localStorage.getItem("mil:screener-max-price");
+      if (storedMaxPrice) {
+        const parsed = parseInt(storedMaxPrice, 10);
+        if (!isNaN(parsed) && parsed > 0) setMaxPriceFilter(parsed);
+      }
       const storedTicket = localStorage.getItem("mil:screener-ticket-size");
       if (storedTicket) {
         const val = parseInt(storedTicket, 10);
@@ -636,6 +668,14 @@ function ScreenerWorkspaceComponent({
         if (!friction.isExecutable) return false;
       }
 
+      if (capFilter !== "all" && classifyCapTier(item) !== capFilter) {
+        return false;
+      }
+
+      if (maxPriceFilter !== null && (item.close === null || item.close >= maxPriceFilter)) {
+        return false;
+      }
+
       return true;
     });
 
@@ -663,7 +703,7 @@ function ScreenerWorkspaceComponent({
     });
 
     return list;
-  }, [candidates, viewMode, search, sectorFilter, sortField, sortAsc, minRoe, onlyAbove200Sma, onlyRebalanceTargets, hideNoTrade, ticketSize]);
+  }, [candidates, viewMode, search, sectorFilter, sortField, sortAsc, minRoe, onlyAbove200Sma, onlyRebalanceTargets, hideNoTrade, ticketSize, capFilter, maxPriceFilter]);
 
   // TanStack Virtualizers for continuous 60fps scrolling
   const desktopVirtualizer = useVirtualizer({
@@ -780,12 +820,48 @@ function ScreenerWorkspaceComponent({
     }
   };
 
+  const capTierStats = useMemo(() => {
+    const capCounts: Record<CapTierFilter, number> = { all: candidates.length, large: 0, mid: 0, small: 0 };
+    const scoped: ScreenerCandidate[] = [];
+    for (const c of candidates) {
+      const tier = classifyCapTier(c);
+      capCounts[tier] += 1;
+      if (capFilter === "all" || tier === capFilter) {
+        scoped.push(c);
+      }
+    }
+    const priceCounts: Record<string, number> = { All: scoped.length };
+    for (const opt of PRICE_CEILING_OPTIONS) {
+      if (opt.value !== null) {
+        priceCounts[opt.label] = scoped.filter((c) => c.close !== null && c.close < opt.value!).length;
+      }
+    }
+    return { capCounts, priceCounts };
+  }, [candidates, capFilter]);
+
+  const handleCapFilterChange = (nextCap: CapTierFilter) => {
+    setCapFilter(nextCap);
+    try {
+      localStorage.setItem("mil:screener-cap-filter", nextCap);
+    } catch {}
+  };
+
+  const handleMaxPriceChange = (nextPrice: number | null) => {
+    setMaxPriceFilter(nextPrice);
+    try {
+      if (nextPrice === null) localStorage.removeItem("mil:screener-max-price");
+      else localStorage.setItem("mil:screener-max-price", String(nextPrice));
+    } catch {}
+  };
+
   const clearAllFilters = () => {
     setSearch("");
     setSectorFilter("All");
     setMinRoe(null);
     setOnlyAbove200Sma(false);
     setOnlyRebalanceTargets(false);
+    handleCapFilterChange("all");
+    handleMaxPriceChange(null);
   };
 
   const renderEmptyState = (compact = false) => {
@@ -905,11 +981,123 @@ function ScreenerWorkspaceComponent({
             </div>
           )}
 
-          {/* Right: Column Picker, As of Date & Candidate Count */}
+          {/* Right: Cap/Price Filter, Column Picker, As of Date & Candidate Count */}
           <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-400 shrink-0">
             <div className="relative">
               <button
-                onClick={() => setShowColumnPicker((v) => !v)}
+                onClick={() => {
+                  setShowCapFilterPicker((v) => !v);
+                  setShowColumnPicker(false);
+                }}
+                className={cn(
+                  "flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-mono border transition-colors",
+                  showCapFilterPicker || capFilter !== "all" || maxPriceFilter !== null
+                    ? "bg-cyan-950/80 text-cyan-300 border-cyan-500/40"
+                    : "bg-slate-900 border-white/[0.08] text-slate-400 hover:text-slate-200 hover:border-white/[0.15]"
+                )}
+                title="Filter by Market Cap Tier & Share Price"
+              >
+                <Filter className="w-3 h-3 text-cyan-400" />
+                <span className="hidden sm:inline">
+                  {capFilter === "all" && maxPriceFilter === null
+                    ? "Filter"
+                    : [
+                        capFilter !== "all" ? `${capFilter[0].toUpperCase()}${capFilter.slice(1)}` : null,
+                        maxPriceFilter !== null
+                          ? PRICE_CEILING_OPTIONS.find((o) => o.value === maxPriceFilter)?.label
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                </span>
+              </button>
+              {showCapFilterPicker && (
+                <div className="absolute right-0 mt-1.5 w-72 bg-[#0a0e17] border border-white/[0.12] rounded-xl shadow-2xl p-3 z-40 space-y-3">
+                  <div className="text-[10px] font-mono text-slate-400 uppercase tracking-wider pb-1.5 border-b border-white/[0.06] flex justify-between items-center">
+                    <span>Cap Tier &amp; Price</span>
+                    <button
+                      onClick={() => {
+                        handleCapFilterChange("all");
+                        handleMaxPriceChange(null);
+                      }}
+                      className="text-cyan-400 hover:text-cyan-300 text-[10px]"
+                    >
+                      Reset
+                    </button>
+                  </div>
+
+                  {/* Step 1: Cap Tier (Small / Mid / Large Cap) */}
+                  <div className="space-y-1.5">
+                    <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider">
+                      Cap Tier (Liquidity Proxy)
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(
+                        [
+                          { id: "all", label: "All Caps" },
+                          { id: "large", label: "Large Cap" },
+                          { id: "mid", label: "Mid Cap" },
+                          { id: "small", label: "Small Cap" },
+                        ] as const
+                      ).map((tier) => (
+                        <button
+                          key={tier.id}
+                          onClick={() => handleCapFilterChange(tier.id)}
+                          className={cn(
+                            "flex items-center justify-between px-2 py-1.5 rounded-lg text-[11px] font-mono border transition-colors",
+                            capFilter === tier.id
+                              ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-200 font-semibold"
+                              : "bg-slate-900/80 border-white/[0.06] text-slate-300 hover:border-white/[0.15]"
+                          )}
+                        >
+                          <span>{tier.label}</span>
+                          <span className="text-[10px] text-slate-500">
+                            {capTierStats.capCounts[tier.id]}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Step 2: Price Ceiling inside selected Cap Tier */}
+                  <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                    <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider flex justify-between">
+                      <span>
+                        Price Ceiling{" "}
+                        {capFilter !== "all" ? `(${capFilter.toUpperCase()} CAP)` : "(ALL CAPS)"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {PRICE_CEILING_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.label}
+                          onClick={() => handleMaxPriceChange(opt.value)}
+                          className={cn(
+                            "flex flex-col items-center justify-center px-1.5 py-1 rounded-md text-[10px] font-mono border transition-colors",
+                            maxPriceFilter === opt.value
+                              ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300 font-semibold"
+                              : "bg-slate-900/70 border-white/[0.06] text-slate-300 hover:border-white/[0.15]"
+                          )}
+                          title={`${opt.label} (${capTierStats.priceCounts[opt.label] ?? 0} stocks)`}
+                        >
+                          <span>{opt.label}</span>
+                          <span className="text-[9px] text-slate-500">
+                            {capTierStats.priceCounts[opt.label] ?? 0}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="relative">
+              <button
+                onClick={() => {
+                  setShowColumnPicker((v) => !v);
+                  setShowCapFilterPicker(false);
+                }}
                 className={cn(
                   "flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-mono border transition-colors",
                   showColumnPicker
@@ -1116,7 +1304,7 @@ function ScreenerWorkspaceComponent({
         </button>
 
         {/* Filter Reset if Active */}
-        {(search || sectorFilter !== "All" || onlyAbove200Sma || onlyRebalanceTargets || minRoe !== null || hideNoTrade) && (
+        {(search || sectorFilter !== "All" || onlyAbove200Sma || onlyRebalanceTargets || minRoe !== null || hideNoTrade || capFilter !== "all" || maxPriceFilter !== null) && (
           <button
             onClick={() => {
               clearAllFilters();
