@@ -89,6 +89,16 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path?:
       cache: "no-store",
     });
 
+    if (backendRes.status === 401 && !serverApiKey) {
+      return NextResponse.json(
+        {
+          error: "Unauthorized",
+          detail: "Server proxy MIL_API_KEY not configured in Vercel environment",
+        },
+        { status: 401 }
+      );
+    }
+
     const responseBuffer = await backendRes.arrayBuffer();
     const resHeaders: Record<string, string> = {};
 

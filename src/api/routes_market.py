@@ -931,7 +931,15 @@ def get_stock_tearsheet(
     ohlcv_turnover = safe_float(ohlcv_row["turnover"]) if "turnover" in ohlcv_row.keys() else None
     ohlcv_deliv_qty = safe_int(ohlcv_row["delivery_qty"]) if "delivery_qty" in ohlcv_row.keys() else None
 
-    turnover_cr = round(ohlcv_turnover / 10000000.0, 2) if ohlcv_turnover else round(latest_close * ohlcv_vol / 10000000.0, 2)
+    turnover_cr = (
+        round(ohlcv_turnover / 10000000.0, 2)
+        if (ohlcv_turnover and ohlcv_turnover > 0)
+        else (
+            round(latest_close * ohlcv_vol / 10000000.0, 2)
+            if (latest_close is not None and latest_close > 0 and ohlcv_vol > 0)
+            else None
+        )
+    )
     delivery_pct = round(ohlcv_deliv_qty / ohlcv_vol * 100.0, 2) if (ohlcv_deliv_qty and ohlcv_vol > 0) else None
 
     # Fall back to latest valid delivery session if current bar has no delivery info
@@ -952,35 +960,58 @@ def get_stock_tearsheet(
         except Exception:
             pass
 
+    volume_ratio_20d = safe_float(factors_row["volume_ratio_20d"], 2) if factors_row else None
+    volume_zscore_50d = safe_float(factors_row["volume_zscore_50d"], 2) if factors_row else None
+    sessions_available: Optional[int] = None
+
     dist_52w_h = safe_float(factors_row["distance_52w_high"], 4) if factors_row and "distance_52w_high" in factors_row.keys() else None
     dist_52w_l = safe_float(factors_row["distance_52w_low"], 4) if factors_row and "distance_52w_low" in factors_row.keys() else None
+    pct_from_52w_h: Optional[float] = None
     if dist_52w_h is not None:
         val = dist_52w_h * 100.0 if abs(dist_52w_h) <= 1.0 else dist_52w_h
         pct_from_52w_h = max(-100.0, min(0.0, round(val, 2)))
-    elif latest_close is not None:
-        try:
-            cur.execute(
-                """
-                WITH recent_252 AS (
-                    SELECT high, low FROM ohlcv_daily
-                    WHERE symbol = ? AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0
-                    ORDER BY trading_date DESC LIMIT 252
-                )
-                SELECT MAX(high) as high_52w, MIN(low) as low_52w FROM recent_252
-                """,
-                (sym,)
-            )
-            h_row = cur.fetchone()
-            if h_row and h_row["high_52w"] and float(h_row["high_52w"]) > 0:
-                h52 = float(h_row["high_52w"])
-                pct_from_52w_h = max(-100.0, min(0.0, round(((latest_close - h52) / h52) * 100.0, 2)))
-                dist_52w_h = pct_from_52w_h
-            else:
-                pct_from_52w_h = None
-        except Exception:
-            pct_from_52w_h = None
-    else:
-        pct_from_52w_h = None
+
+    # Compute missing liquidity, 52W, and 200-SMA metrics directly from ohlcv_daily history
+    try:
+        cur.execute(
+            """
+            SELECT close, high, low, volume
+            FROM ohlcv_daily
+            WHERE symbol = ? AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0
+            ORDER BY trading_date DESC LIMIT 252
+            """,
+            (sym,)
+        )
+        hist_rows = cur.fetchall()
+        sessions_available = len(hist_rows)
+        if hist_rows:
+            if pct_from_52w_h is None and latest_close is not None:
+                highs = [float(r["high"]) for r in hist_rows if r["high"] is not None and float(r["high"]) > 0]
+                if highs:
+                    h52 = max(highs)
+                    pct_from_52w_h = max(-100.0, min(0.0, round(((latest_close - h52) / h52) * 100.0, 2)))
+                    dist_52w_h = pct_from_52w_h
+
+            vols = [float(r["volume"]) for r in hist_rows if r["volume"] is not None and float(r["volume"]) >= 0]
+            if volume_ratio_20d is None and len(vols) >= 20:
+                mean_20 = sum(vols[:20]) / 20.0
+                if mean_20 > 0:
+                    volume_ratio_20d = round(vols[0] / mean_20, 2)
+            if volume_zscore_50d is None and len(vols) >= 50:
+                v50 = vols[:50]
+                mean_50 = sum(v50) / 50.0
+                var_50 = sum((v - mean_50) ** 2 for v in v50) / 50.0
+                std_50 = var_50 ** 0.5
+                if std_50 > 1e-9:
+                    volume_zscore_50d = round((vols[0] - mean_50) / std_50, 2)
+
+            closes = [float(r["close"]) for r in hist_rows if r["close"] is not None and float(r["close"]) > 0]
+            if sma200 is None and len(closes) >= 200 and latest_close is not None:
+                sma200 = round(sum(closes[:200]) / 200.0, 2)
+                if sma200 > 0:
+                    dist_sma200 = round(((latest_close - sma200) / sma200) * 100.0, 2)
+    except Exception:
+        pass
 
     payload = {
         "symbol": sym,
@@ -1017,8 +1048,9 @@ def get_stock_tearsheet(
             "price_above_sma200": (latest_close > sma200) if (latest_close is not None and sma200 is not None) else False,
             "volatility_annualized": volatility_annualized,
             "beta_60d_nifty": beta_60d_nifty,
-            "volume_ratio_20d": safe_float(factors_row["volume_ratio_20d"], 2) if factors_row else None,
-            "volume_zscore_50d": safe_float(factors_row["volume_zscore_50d"], 2) if factors_row else None,
+            "volume_ratio_20d": volume_ratio_20d,
+            "volume_zscore_50d": volume_zscore_50d,
+            "sessions_available": sessions_available,
             "delivery_pct": delivery_pct,
             "turnover_cr": turnover_cr,
             "distance_52w_high": dist_52w_h,

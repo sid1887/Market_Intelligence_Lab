@@ -107,6 +107,7 @@ interface TearsheetData {
     beta_60d_nifty: number | null;
     volume_ratio_20d: number | null;
     volume_zscore_50d: number | null;
+    sessions_available?: number | null;
     delivery_pct?: number | null;
     turnover_cr?: number | null;
     distance_52w_high?: number | null;
@@ -1243,7 +1244,9 @@ export default function StockTearsheetPage() {
               }
               subLabel={
                 data.technicals.dist_sma200_pct === null
-                  ? "Awaiting Trend History"
+                  ? (data.technicals.sessions_available !== null && data.technicals.sessions_available !== undefined && data.technicals.sessions_available < 200
+                      ? `${data.technicals.sessions_available} / 200 sessions`
+                      : "Awaiting Trend History")
                   : isAboveSma200
                   ? "✓ Price > 200 SMA (Structural Uptrend)"
                   : "⚠️ Price < 200 SMA (Below Trend)"
@@ -1261,10 +1264,12 @@ export default function StockTearsheetPage() {
               <span className="text-cyan-200 font-bold font-mono text-base mt-0.5 block tabular-nums">
                 {data.technicals.delivery_pct !== null && data.technicals.delivery_pct !== undefined
                   ? `${data.technicals.delivery_pct.toFixed(1)}%`
-                  : "—"}
+                  : "N/A"}
               </span>
               <span className="text-[10px] text-slate-500 block mt-0.5">
-                {(data.technicals.delivery_pct ?? 0) >= 50
+                {data.technicals.delivery_pct === null || data.technicals.delivery_pct === undefined
+                  ? "Delivery Unavailable"
+                  : data.technicals.delivery_pct >= 50
                   ? "Institutional Accumulation"
                   : "Exchange Settled"}
               </span>
@@ -1275,7 +1280,7 @@ export default function StockTearsheetPage() {
               <span className="text-slate-100 font-bold font-mono text-base mt-0.5 block tabular-nums">
                 {data.technicals.turnover_cr !== null && data.technicals.turnover_cr !== undefined
                   ? `₹${data.technicals.turnover_cr.toFixed(2)} Cr`
-                  : "—"}
+                  : "N/A"}
               </span>
               <span className="text-[10px] text-slate-500 block mt-0.5">Daily Traded Liquidity</span>
             </div>
@@ -1285,21 +1290,27 @@ export default function StockTearsheetPage() {
               <span className="text-slate-100 font-bold font-mono text-base mt-0.5 block tabular-nums">
                 {data.technicals.volume_ratio_20d !== null && data.technicals.volume_ratio_20d !== undefined
                   ? `${data.technicals.volume_ratio_20d.toFixed(2)}x`
-                  : "1.00x"}
+                  : "N/A"}
               </span>
               <span className="text-[10px] text-slate-500 block mt-0.5">
-                {(data.technicals.volume_ratio_20d ?? 1) >= 2.0 ? "Volume Breakout Alert" : "Normal Baseline Flow"}
+                {data.technicals.volume_ratio_20d === null || data.technicals.volume_ratio_20d === undefined
+                  ? "Insufficient History (< 20D)"
+                  : data.technicals.volume_ratio_20d >= 2.0
+                  ? "Volume Breakout Alert"
+                  : "Normal Baseline Flow"}
               </span>
             </div>
 
             <div className="bg-[#050810]/80 p-3 rounded-xl border border-white/[0.08]">
               <span className="text-slate-400 block text-[11px] font-semibold tracking-wide uppercase">From 52W High</span>
               <span className={`font-bold font-mono text-base mt-0.5 block tabular-nums ${
-                (data.technicals.pct_from_52w_high ?? 0) >= -5 ? "text-emerald-400" : "text-amber-400"
+                data.technicals.pct_from_52w_high === null || data.technicals.pct_from_52w_high === undefined
+                  ? "text-slate-400"
+                  : data.technicals.pct_from_52w_high >= -5 ? "text-emerald-400" : "text-amber-400"
               }`}>
                 {data.technicals.pct_from_52w_high !== null && data.technicals.pct_from_52w_high !== undefined
                   ? `${data.technicals.pct_from_52w_high >= 0 ? "+" : ""}${data.technicals.pct_from_52w_high.toFixed(1)}%`
-                  : "—"}
+                  : "N/A"}
               </span>
               <span className="text-[10px] text-slate-500 block mt-0.5">52W Drawdown / Premium</span>
             </div>
@@ -1310,22 +1321,30 @@ export default function StockTearsheetPage() {
             <div className="bg-[#050810]/70 p-3 rounded-xl border border-white/[0.06]">
               <span className="text-slate-400 block text-[11px]">20-Day SMA</span>
               <span className="text-slate-100 font-semibold font-mono mt-0.5 block tabular-nums">
-                {data.technicals.sma_20 !== null ? `₹${data.technicals.sma_20.toFixed(2)}` : "—"}
+                {data.technicals.sma_20 !== null ? `₹${data.technicals.sma_20.toFixed(2)}` : "N/A"}
               </span>
             </div>
 
             <div className="bg-[#050810]/70 p-3 rounded-xl border border-white/[0.06]">
               <span className="text-slate-400 block text-[11px]">50-Day SMA</span>
               <span className="text-slate-100 font-semibold font-mono mt-0.5 block tabular-nums">
-                {data.technicals.sma_50 !== null ? `₹${data.technicals.sma_50.toFixed(2)}` : "—"}
+                {data.technicals.sma_50 !== null ? `₹${data.technicals.sma_50.toFixed(2)}` : "N/A"}
               </span>
             </div>
 
             <div className="bg-[#050810]/70 p-3 rounded-xl border border-white/[0.06]">
               <span className="text-slate-400 block text-[11px]">200-Day SMA</span>
               <span className="text-slate-100 font-semibold font-mono mt-0.5 block tabular-nums">
-                {data.technicals.sma_200 !== null ? `₹${data.technicals.sma_200.toFixed(2)}` : "—"}
+                {data.technicals.sma_200 !== null ? `₹${data.technicals.sma_200.toFixed(2)}` : "N/A"}
               </span>
+              {data.technicals.sma_200 === null &&
+                data.technicals.sessions_available !== null &&
+                data.technicals.sessions_available !== undefined &&
+                data.technicals.sessions_available < 200 && (
+                  <span className="text-[10px] text-slate-500 block mt-0.5">
+                    {data.technicals.sessions_available} / 200 sessions
+                  </span>
+                )}
             </div>
 
             <div className="bg-[#050810]/70 p-3 rounded-xl border border-white/[0.06]">
@@ -1333,7 +1352,7 @@ export default function StockTearsheetPage() {
               <span className="text-slate-100 font-semibold font-mono mt-0.5 block tabular-nums">
                 {data.technicals.volume_zscore_50d !== null && data.technicals.volume_zscore_50d !== undefined
                   ? `${data.technicals.volume_zscore_50d >= 0 ? "+" : ""}${data.technicals.volume_zscore_50d.toFixed(2)}σ`
-                  : "0.00σ"}
+                  : "N/A"}
               </span>
             </div>
 
