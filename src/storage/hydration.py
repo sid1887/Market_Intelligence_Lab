@@ -183,6 +183,9 @@ def repair_null_ret_20d(target: Any) -> int:
         return 0
 
     try:
+        has_null = conn.execute("SELECT 1 FROM quant_factors_daily WHERE ret_20d IS NULL LIMIT 1").fetchone()
+        if not has_null:
+            return 0
         conn.execute("""
             UPDATE quant_factors_daily
             SET ret_20d = (
@@ -233,6 +236,8 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
         with db.get_connection() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = OFF;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
+            conn.execute("PRAGMA cache_size = -8000;")
             ensure_core_tables_exist(conn)
             db.init_schema()
 
@@ -260,7 +265,7 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                 col_names_str = ",".join(valid_cols)
                 placeholders = ",".join("?" for _ in valid_cols)
                 sql = f"INSERT OR REPLACE INTO {table} ({col_names_str}) VALUES ({placeholders})"
-                conn.executemany(sql, [[r.get(c) for c in valid_cols] for r in batch_rows])
+                conn.executemany(sql, (tuple(r.get(c) for c in valid_cols) for r in batch_rows))
 
             # Check if file has line-formatted table arrays
             is_streamable = False
@@ -286,31 +291,30 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                             continue
                         if line_s.startswith('"') and line_s.endswith('": ['):
                             current_table = line_s.split('"')[1]
-                            batch = []
+                            batch.clear()
                             continue
                         if line_s in ("]", "],"):
                             if batch and current_table:
                                 insert_batch(current_table, batch)
-                                conn.commit()
-                                batch = []
+                                batch.clear()
                                 chunk_counter += 1
-                                time.sleep(0.005)
-                                if chunk_counter % 20 == 0:
+                            if current_table:
+                                conn.commit()
+                                if chunk_counter >= 10:
                                     gc.collect()
+                                    chunk_counter = 0
                             current_table = None
                             continue
                         if current_table and line_s.startswith("{"):
                             if line_s.endswith(","):
                                 line_s = line_s[:-1]
-                            row_dict = json.loads(line_s)
-                            batch.append(row_dict)
+                            batch.append(json.loads(line_s))
                             if len(batch) >= chunk_size:
                                 insert_batch(current_table, batch)
-                                conn.commit()
-                                batch = []
+                                batch.clear()
                                 chunk_counter += 1
-                                time.sleep(0.005)
-                                if chunk_counter % 20 == 0:
+                                if chunk_counter % 10 == 0:
+                                    conn.commit()
                                     gc.collect()
             else:
                 with gzip.open(snapshot_path, "rb") as f:
@@ -467,6 +471,10 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
                         stats["securities_seeded"] = conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0]
                         stats["watchlists_seeded"] = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
                         stats["catalysts_seeded"] = conn.execute("SELECT COUNT(*) FROM market_catalysts").fetchone()[0]
+
+                    # Mark READY immediately once core market snapshot is in SQLite so /screener
+                    # does not block with 503s while durable user state syncs from Azure/GitHub.
+                    set_hydration_status("READY")
 
                     # Phase 1: Restore durable user state from Azure Blob Storage if configured
                     try:

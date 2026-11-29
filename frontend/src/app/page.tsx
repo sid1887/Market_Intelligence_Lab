@@ -44,6 +44,7 @@ export default function CockpitPage() {
   const [asOfDate, setAsOfDate] = useState<string>("");
   const [watchlistSymbols, setWatchlistSymbols] = useState<string[]>([]);
   const [pageLoading, setPageLoading] = useState<boolean>(true);
+  const [isHydratingBackend, setIsHydratingBackend] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<"table" | "watchlist" | "heatmap" | "cards">("table");
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [isInspectorCollapsed, setIsInspectorCollapsed] = useState<boolean>(false);
@@ -116,6 +117,7 @@ export default function CockpitPage() {
     if (invalidateCache) {
       clearMemoryCache();
     }
+    let retryingHydration = false;
     try {
       const [scrRes, wlRes] = await Promise.allSettled([
         apiFetch<ScreenerResponse>("/screener?limit=1500", !invalidateCache),
@@ -124,25 +126,38 @@ export default function CockpitPage() {
 
       if (scrRes.status === "fulfilled") {
         const results = scrRes.value.results || [];
-        hasLoadedOnceRef.current = true;
+        if (results.length > 0) {
+          hasLoadedOnceRef.current = true;
+          hydrationRetryRef.current = 0;
+          setIsHydratingBackend(false);
+        }
         setCandidates(results);
         if (scrRes.value.as_of_date) {
           setAsOfDate(scrRes.value.as_of_date);
         }
         setSelectedSymbol((prev) => prev || (results.length > 0 ? results[0].symbol : null));
         if (results.length === 0 && hydrationRetryRef.current < 40) {
+          retryingHydration = true;
+          setIsHydratingBackend(true);
           hydrationRetryRef.current += 1;
           setTimeout(() => {
             void loadPageData(true);
-          }, 4000);
-        } else if (results.length > 0) {
-          hydrationRetryRef.current = 0;
+          }, 3000);
         }
       } else if (hydrationRetryRef.current < 40) {
+        retryingHydration = true;
+        setIsHydratingBackend(true);
         hydrationRetryRef.current += 1;
-        setTimeout(() => {
+        setTimeout(async () => {
+          try {
+            const h = await apiFetch<{ hydration_status?: string }>("/health", false);
+            if (h?.hydration_status === "READY") {
+              void loadPageData(true);
+              return;
+            }
+          } catch {}
           void loadPageData(true);
-        }, 4000);
+        }, 3000);
       }
 
       if (wlRes.status === "fulfilled") {
@@ -152,7 +167,9 @@ export default function CockpitPage() {
     } catch (err) {
       console.error("Cockpit initial load error:", err);
     } finally {
-      setPageLoading(false);
+      if (!retryingHydration || hasLoadedOnceRef.current) {
+        setPageLoading(false);
+      }
     }
   }, []);
 
@@ -238,6 +255,7 @@ export default function CockpitPage() {
         const payload = detail.data as ScreenerResponse;
         if (payload?.results && payload.results.length > 0) {
           setCandidates(payload.results);
+          setIsHydratingBackend(false);
         }
         if (payload?.as_of_date) {
           setAsOfDate(payload.as_of_date);
@@ -246,10 +264,17 @@ export default function CockpitPage() {
     };
     window.addEventListener("mil:swr-revalidated", handleSwrRevalidate);
 
+    const handleWaking = () => setIsHydratingBackend(true);
+    const handleReady = () => setIsHydratingBackend(false);
+    window.addEventListener("cloud-engine-waking", handleWaking);
+    window.addEventListener("cloud-engine-ready", handleReady);
+
     return () => {
       window.removeEventListener("mil:screener-refresh", handleRefresh);
       window.removeEventListener("mil:watchlist-change", handleWatchlistChange);
       window.removeEventListener("mil:swr-revalidated", handleSwrRevalidate);
+      window.removeEventListener("cloud-engine-waking", handleWaking);
+      window.removeEventListener("cloud-engine-ready", handleReady);
     };
   }, [loadPageData]);
 
@@ -454,6 +479,13 @@ export default function CockpitPage() {
 
       {/* ──────────────── 2. REAL-TIME INGESTION BANNER ──────────────── */}
       <IngestionProgressBanner activeJob={activeJob} onDismiss={dismissActiveJob} />
+
+      {isHydratingBackend && (
+        <div className="shrink-0 px-4 py-1.5 bg-cyan-950/70 border-b border-cyan-500/30 flex items-center justify-center gap-2 text-[11px] font-mono text-cyan-200 z-20">
+          <RefreshCw className="w-3 h-3 animate-spin text-cyan-400" />
+          <span>Cloud engine is waking up &amp; hydrating the market database — your cockpit will load automatically.</span>
+        </div>
+      )}
 
       {/* ──────────────── 3. RESPONSIVE MASTER-DETAIL SPLIT-PANE ──────────────── */}
       <div
