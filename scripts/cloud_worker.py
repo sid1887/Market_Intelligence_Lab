@@ -843,6 +843,19 @@ def run_eod_sync_pipeline(
         except Exception as f_err:
             logger.warning(f"[EOD-SYNC] Factor recompute warning: {f_err}")
 
+        try:
+            from src.quant.universe_maintenance import (
+                refresh_selectivity_metadata,
+                run_post_eod_integrity_audit,
+                materialize_screener_mv,
+            )
+            sel_res = refresh_selectivity_metadata(db)
+            mv_res = materialize_screener_mv(db)
+            audit_res = run_post_eod_integrity_audit(db)
+            logger.info(f"[EOD-SYNC] Selectivity: {sel_res} | MV: {mv_res} | Integrity audit: {audit_res}")
+        except Exception as m_err:
+            logger.warning(f"[EOD-SYNC] Maintenance/audit warning: {m_err}")
+
     delta = build_eod_delta_payload(db, lookback_days=lookback_days)
     ohlcv_bars = delta["ohlcv_bars"]
     factor_updates = delta["factor_updates"]

@@ -11,7 +11,7 @@ import re
 import hashlib
 import logging
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional, Union, Iterable
+from typing import Dict, Any, List, Optional, Union, Iterable, Tuple
 import pandas as pd
 import numpy as np
 
@@ -391,8 +391,19 @@ class CorporateActionsManager:
         if not date_list:
             return pd.Series(dtype=float, name="adj_multiplier")
 
-        # Sort actions by ex_date
-        action_events = [(a["ex_date"], float(a["split_multiplier"])) for a in actions]
+        # Deduplicate actions by (ex_date, category) so multiple sources (yfinance_pit, nse_corp_actions)
+        # never compound the same split/bonus/dividend multiple times on the same ex_date.
+        dedup_events: Dict[Tuple[str, str], float] = {}
+        for a in actions:
+            cat = "DIVIDEND" if a["action_type"] == "DIVIDEND" else "CAPITAL_ACTION"
+            key = (str(a["ex_date"]), cat)
+            if key not in dedup_events:
+                dedup_events[key] = float(a["split_multiplier"])
+
+        action_events = sorted(
+            [(ex_d, mult) for (ex_d, _), mult in dedup_events.items()],
+            key=lambda x: x[0],
+        )
 
         multipliers = []
         for d in date_list:
@@ -436,19 +447,52 @@ class CorporateActionsManager:
             for sym in symbols:
                 sym_mask = df_out["symbol"] == sym
                 sym_df = df_out[sym_mask]
-                dates = sym_df[date_col].tolist()
+                dates = sym_df[date_col].astype(str).tolist()
+                closes_arr = sym_df["close"].to_numpy(dtype=np.float64)
 
-                # Total-return multipliers for prices (splits + bonuses + dividends)
-                total_mult_series = self.get_adjustment_factors_series(
-                    str(sym), dates=dates, include_dividends=include_dividends
-                )
-                mults = total_mult_series.values
+                # Deduplicate actions by (ex_date, category) and skip split/bonus multipliers
+                # when close prices across ex_date are already split-adjusted (e.g. yfinance).
+                actions = self.get_actions_for_symbol(str(sym), active_only=True)
+                dedup_events: Dict[Tuple[str, str], float] = {}
+                for a in actions:
+                    cat = "DIVIDEND" if a["action_type"] == "DIVIDEND" else "CAPITAL_ACTION"
+                    if cat == "DIVIDEND" and not include_dividends:
+                        continue
+                    key = (str(a["ex_date"]), cat)
+                    if key not in dedup_events:
+                        dedup_events[key] = float(a["split_multiplier"])
 
-                # Share-count multipliers for volume (splits + bonuses + rights only)
-                split_mult_series = self.get_adjustment_factors_series(
-                    str(sym), dates=dates, include_dividends=False
-                )
-                split_mults = split_mult_series.values
+                dates_np = np.array(dates, dtype=str)
+                active_price_events: List[Tuple[str, float]] = []
+                active_split_events: List[Tuple[str, float]] = []
+
+                for (ex_d, cat), mult in dedup_events.items():
+                    if cat == "DIVIDEND":
+                        active_price_events.append((ex_d, mult))
+                    else:
+                        # Check if raw close already reflects the split/bonus across ex_d
+                        apply_split = True
+                        if len(dates_np) >= 2 and (mult < 0.9 or mult > 1.1):
+                            idx_curr = int(np.searchsorted(dates_np, ex_d, side="left"))
+                            if 0 < idx_curr < len(dates_np):
+                                p_prev = float(closes_arr[idx_curr - 1])
+                                p_curr = float(closes_arr[idx_curr])
+                                if p_prev > 0 and p_curr > 0:
+                                    obs_ratio = p_curr / p_prev
+                                    if abs(obs_ratio - 1.0) < abs(obs_ratio - mult):
+                                        apply_split = False
+                        if apply_split:
+                            active_price_events.append((ex_d, mult))
+                            active_split_events.append((ex_d, mult))
+
+                mults = np.ones(len(dates), dtype=np.float64)
+                split_mults = np.ones(len(dates), dtype=np.float64)
+                for ex_d, mult in active_price_events:
+                    mults[dates_np < ex_d] *= mult
+                for ex_d, mult in active_split_events:
+                    split_mults[dates_np < ex_d] *= mult
+                mults = np.round(mults, 6)
+                split_mults = np.round(split_mults, 6)
 
                 df_out.loc[sym_mask, "adj_multiplier"] = mults
                 df_out.loc[sym_mask, "adj_open"] = (sym_df["open"] * mults).round(2)

@@ -44,7 +44,11 @@ const PRICE_CEILING_OPTIONS: ReadonlyArray<{ label: string; value: number | null
 ];
 
 function classifyCapTier(item: ScreenerCandidate): "large" | "mid" | "small" {
-  const t = item.turnover_cr ?? 0;
+  const tier = (item.sebi_cap_tier || "").toUpperCase();
+  if (tier === "LARGE") return "large";
+  if (tier === "MID") return "mid";
+  if (tier === "SMALL") return "small";
+  const t = item.adv_20d_cr ?? item.turnover_cr ?? 0;
   if (t >= 100) return "large";
   if (t >= 15) return "mid";
   return "small";

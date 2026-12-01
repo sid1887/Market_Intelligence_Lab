@@ -362,6 +362,8 @@ class FactorScreener:
                 q.trading_date,
                 COALESCE(w.company_name, s.company_name, q.symbol) AS company_name,
                 COALESCE(w.sector, s.sector, 'Unclassified') AS sector,
+                s.sebi_cap_tier,
+                s.adv_20d_cr,
                 o.close,
                 {fd_sma20},
                 {fd_sma50},

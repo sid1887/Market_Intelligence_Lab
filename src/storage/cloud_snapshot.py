@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 EXPORTABLE_TABLES = [
     "securities_master",
+    "screener_latest_mv",
     "ohlcv_daily",
     "quant_factors_daily",
     "factors_daily",

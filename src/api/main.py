@@ -502,6 +502,8 @@ def _serialize_screener_dataframe(df: pd.DataFrame, start_rank: int = 1) -> List
             "symbol": sym,
             "company_name": str(row.get("company_name", sym)),
             "sector": str(row.get("sector", "Unclassified")),
+            "sebi_cap_tier": str(row["sebi_cap_tier"]) if row.get("sebi_cap_tier") else None,
+            "adv_20d_cr": safe_float(row.get("adv_20d_cr"), 2),
             "close": safe_float(row.get("close"), 2),
             "sma_200": safe_float(row.get("sma_200"), 2),
             "debt_to_equity": safe_float(row.get("debt_to_equity"), 4),
@@ -626,7 +628,6 @@ def get_screener(
 
                 # Cache miss or expired: Generate inside lock to prevent thundering-herd memory ballooning
                 db = DatabaseManager(DATABASE_PATH)
-                screener = FactorScreener(db)
                 with db.get_connection() as conn:
                     cur = conn.execute("SELECT MAX(trading_date) FROM quant_factors_daily")
                     latest_date = cur.fetchone()[0]
@@ -634,15 +635,31 @@ def get_screener(
                 if not latest_date:
                     return sanitize_for_json({"as_of_date": None, "total_count": 0, "results": []})
 
-                df = screener.screen(
-                    trading_date=latest_date,
-                    criteria={"sort_by": "composite_score"},
-                    include_watchlists=include_watchlists,
-                    limit=2500,
-                    offset=0
-                )
-                results = _serialize_screener_dataframe(df, start_rank=1)
+                # Fast read-only materialized view check (< 25ms) before full FactorScreener fallback
+                results = None
+                try:
+                    with db.get_connection() as conn:
+                        mv_rows = conn.execute(
+                            "SELECT payload_json FROM screener_latest_mv WHERE as_of_date = ? ORDER BY rank ASC",
+                            (latest_date,),
+                        ).fetchall()
+                        if mv_rows and len(mv_rows) >= 100:
+                            results = [json.loads(r[0]) for r in mv_rows]
+                except Exception:
+                    results = None
+
+                df = None
                 df_clean = None
+                if results is None:
+                    screener = FactorScreener(db)
+                    df = screener.screen(
+                        trading_date=latest_date,
+                        criteria={"sort_by": "composite_score"},
+                        include_watchlists=include_watchlists,
+                        limit=2500,
+                        offset=0
+                    )
+                    results = _serialize_screener_dataframe(df, start_rank=1)
 
                 payload = {
                     "trading_date": latest_date,

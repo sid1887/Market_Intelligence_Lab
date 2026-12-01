@@ -1230,6 +1230,46 @@ def _migration_0015(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_0016(conn: sqlite3.Connection) -> None:
+    """Adds selectivity metadata to securities_master and creates screener_latest_mv + data_integrity_audit_log."""
+    existing_sm = {r[1] for r in conn.execute("PRAGMA table_info('securities_master')").fetchall()}
+    if existing_sm:
+        for col_name, col_type in [
+            ("adv_20d_cr", "REAL"),
+            ("sebi_cap_tier", "TEXT"),
+            ("fundamental_completeness_pct", "REAL"),
+        ]:
+            if col_name not in existing_sm:
+                conn.execute(f"ALTER TABLE securities_master ADD COLUMN {col_name} {col_type};")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS screener_latest_mv (
+            symbol TEXT PRIMARY KEY,
+            as_of_date TEXT NOT NULL,
+            rank INTEGER NOT NULL,
+            blended_score REAL,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_screener_mv_rank ON screener_latest_mv(as_of_date, rank ASC);")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS data_integrity_audit_log (
+            audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            audit_date TEXT NOT NULL,
+            active_universe_count INTEGER NOT NULL,
+            eod_symbol_count INTEGER NOT NULL,
+            coverage_pct REAL NOT NULL,
+            tr_anomaly_count INTEGER NOT NULL DEFAULT 0,
+            unit_anomaly_count INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            details_json TEXT,
+            created_at TEXT NOT NULL
+        );
+    """)
+
+
 ALL_MIGRATIONS: List[Tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("0001_baseline_schema", _migration_0001),
     ("0002_truth_layer_invariants", _migration_0002),
@@ -1246,6 +1286,7 @@ ALL_MIGRATIONS: List[Tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("0013_index_optimization_and_covering_indexes", _migration_0013),
     ("0014_canonical_user_and_tr_schema", _migration_0014),
     ("0015_reconcile_canonical_user_tables", _migration_0015),
+    ("0016_screener_mv_and_selectivity_metadata", _migration_0016),
 ]
 
 

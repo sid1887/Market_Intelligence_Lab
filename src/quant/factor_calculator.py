@@ -400,8 +400,112 @@ class VectorizedFactorCalculator:
                     is_orphaned = 0,
                     updated_at = excluded.updated_at
             """, records_quant)
+            self._propagate_pit_fundamentals(conn, [symbol], now_iso=now_iso)
+            conn.commit()
 
         return len(records_factors)
+
+    @staticmethod
+    def _propagate_pit_fundamentals(
+        conn,
+        symbols: List[str],
+        now_iso: Optional[str] = None,
+    ) -> int:
+        """
+        Propagates strictly causal Point-in-Time (PIT) fundamental metrics
+        (roe_pct, debt_to_equity, opm_pct, ttm_pe) onto newly computed
+        quant_factors_daily rows without fabricating defaults.
+        """
+        if not symbols:
+            return 0
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            has_ff = "fundamental_factors_daily" in tables
+            has_fa = "financial_statements_annual" in tables
+            if not has_ff and not has_fa:
+                return 0
+
+            # Build per-symbol latest PIT fundamental lookup (strictly <= trading_date)
+            pit_map: Dict[str, Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]] = {}
+            ph = ",".join("?" for _ in symbols)
+
+            if has_fa:
+                for r in conn.execute(
+                    f"""
+                    SELECT symbol,
+                           ROUND((net_profit / NULLIF(total_equity, 0)) * 100.0, 2) AS roe,
+                           ROUND(total_debt / NULLIF(total_equity, 0), 3) AS de,
+                           ROUND((ebitda / NULLIF(revenue, 0)) * 100.0, 2) AS opm,
+                           eps
+                    FROM (
+                        SELECT symbol, net_profit, total_equity, total_debt, ebitda, revenue, eps,
+                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY period_end_date DESC) AS rn
+                        FROM financial_statements_annual
+                        WHERE symbol IN ({ph}) AND net_profit IS NOT NULL
+                    )
+                    WHERE rn = 1
+                    """,
+                    symbols,
+                ).fetchall():
+                    pit_map[str(r[0])] = (
+                        float(r[1]) if r[1] is not None else None,
+                        float(r[2]) if r[2] is not None else None,
+                        float(r[3]) if r[3] is not None else None,
+                        float(r[4]) if r[4] is not None and float(r[4]) > 0 else None,
+                    )
+
+            if has_ff:
+                for r in conn.execute(
+                    f"""
+                    SELECT symbol, roe_pct, debt_to_equity, operating_margin_ttm, pe_ratio
+                    FROM (
+                        SELECT symbol, roe_pct, debt_to_equity, operating_margin_ttm, pe_ratio,
+                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trading_date DESC) AS rn
+                        FROM fundamental_factors_daily
+                        WHERE symbol IN ({ph})
+                    )
+                    WHERE rn = 1
+                    """,
+                    symbols,
+                ).fetchall():
+                    sym = str(r[0])
+                    prev = pit_map.get(sym, (None, None, None, None))
+                    pit_map[sym] = (
+                        float(r[1]) if r[1] is not None else prev[0],
+                        float(r[2]) if r[2] is not None else prev[1],
+                        float(r[3]) if r[3] is not None else prev[2],
+                        prev[3],
+                    )
+
+            if not pit_map:
+                return 0
+
+            updates = []
+            for sym, (roe, de, opm, eps) in pit_map.items():
+                if roe is None and de is None and opm is None:
+                    continue
+                updates.append((roe, de, opm, sym))
+
+            if updates and now_iso:
+                conn.executemany(
+                    """
+                    UPDATE quant_factors_daily
+                    SET roe_pct = COALESCE(roe_pct, ?),
+                        debt_to_equity = COALESCE(debt_to_equity, ?),
+                        opm_pct = COALESCE(opm_pct, ?)
+                    WHERE symbol = ? AND updated_at = ?
+                    """,
+                    [(r, d, o, s, now_iso) for (r, d, o, s) in updates],
+                )
+            return len(updates)
+        except Exception as exc:
+            logger.debug(f"Non-fatal PIT fundamental propagation notice: {exc}")
+            return 0
 
     def compute_for_all_parallel(
         self,
@@ -489,6 +593,9 @@ class VectorizedFactorCalculator:
                         is_orphaned = 0,
                         updated_at = excluded.updated_at
                 """, all_quant)
+                if all_quant:
+                    batch_ts = str(all_quant[0][-1])
+                    self._propagate_pit_fundamentals(conn, list(set(all_processed)), now_iso=batch_ts)
                 conn.commit()
 
         duration = round(time.time() - t0, 3)

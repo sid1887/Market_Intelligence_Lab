@@ -430,6 +430,8 @@ export interface ScreenerCandidate {
   symbol: string;
   company_name: string;
   sector: string;
+  sebi_cap_tier?: "LARGE" | "MID" | "SMALL" | string | null;
+  adv_20d_cr?: number | null;
   close: number | null;
   sma_200: number | null;
   debt_to_equity: number | null;
@@ -498,6 +500,8 @@ export interface WatchlistItem {
   symbol: string;
   company_name: string;
   sector: string;
+  sebi_cap_tier?: "LARGE" | "MID" | "SMALL" | string | null;
+  adv_20d_cr?: number | null;
   close: number | null;
   ret_1d_pct: number | null;
   sma_200: number | null;
