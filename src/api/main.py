@@ -619,7 +619,10 @@ def get_screener(
                         "items": sliced_items,
                         "cached": True
                     }
-                    return Response(content=json.dumps(payload).encode("utf-8"), media_type="application/json")
+                    chunk_bytes = json.dumps(payload).encode("utf-8")
+                    if accepts_gzip:
+                        return Response(content=gzip.compress(chunk_bytes, compresslevel=4), media_type="application/json", headers={"Content-Encoding": "gzip"})
+                    return Response(content=chunk_bytes, media_type="application/json")
 
                 # Cache miss or expired: Generate inside lock to prevent thundering-herd memory ballooning
                 db = DatabaseManager(DATABASE_PATH)

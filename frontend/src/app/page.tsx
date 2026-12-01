@@ -18,6 +18,7 @@ import NotificationCenterPopover from "@/components/NotificationCenterPopover";
 import {
   apiFetch,
   peekCachedData,
+  primeScreenerCache,
   ScreenerCandidate,
   ScreenerResponse,
   WatchlistResponse,
@@ -41,10 +42,13 @@ import { cn } from "@/lib/utils";
 
 export default function CockpitPage() {
   const [candidates, setCandidates] = useState<ScreenerCandidate[]>([]);
+  const [totalCandidatesCount, setTotalCandidatesCount] = useState<number>(0);
+  const [isStreamingMore, setIsStreamingMore] = useState<boolean>(false);
   const [asOfDate, setAsOfDate] = useState<string>("");
   const [watchlistSymbols, setWatchlistSymbols] = useState<string[]>([]);
   const [pageLoading, setPageLoading] = useState<boolean>(true);
   const [isHydratingBackend, setIsHydratingBackend] = useState<boolean>(false);
+  const streamRunIdRef = useRef<number>(0);
   const [viewMode, setViewMode] = useState<"table" | "watchlist" | "heatmap" | "cards">("table");
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [isInspectorCollapsed, setIsInspectorCollapsed] = useState<boolean>(false);
@@ -109,8 +113,9 @@ export default function CockpitPage() {
   const hydrationRetryRef = useRef(0);
   const hasLoadedOnceRef = useRef(false);
 
-  // 2. Initial Screener & Watchlist Data Fetch
+  // 2. Initial Screener & Watchlist Data Fetch (100-row fast first paint + background chunk streaming)
   const loadPageData = useCallback(async (invalidateCache: boolean = false) => {
+    const runId = ++streamRunIdRef.current;
     if (invalidateCache || !hasLoadedOnceRef.current) {
       setPageLoading(true);
     }
@@ -119,36 +124,94 @@ export default function CockpitPage() {
     }
     let retryingHydration = false;
     try {
+      const CHUNK_SIZE = 100;
       const [scrRes, wlRes] = await Promise.allSettled([
-        apiFetch<ScreenerResponse>("/screener?limit=1500", !invalidateCache),
+        apiFetch<ScreenerResponse>(`/screener?offset=0&limit=${CHUNK_SIZE}`, !invalidateCache),
         apiFetch<WatchlistResponse>("/watchlist", !invalidateCache),
       ]);
 
+      if (wlRes.status === "fulfilled") {
+        const items = wlRes.value.watchlist || [];
+        setWatchlistSymbols(items.map((w) => w.symbol));
+      }
+
       if (scrRes.status === "fulfilled") {
-        const results = scrRes.value.results || [];
-        if (results.length > 0) {
+        const firstChunk = scrRes.value.results || [];
+        const total = scrRes.value.total_candidates || firstChunk.length;
+        if (firstChunk.length > 0) {
           hasLoadedOnceRef.current = true;
           hydrationRetryRef.current = 0;
           setIsHydratingBackend(false);
         }
-        setCandidates(results);
+        setCandidates(firstChunk);
+        setTotalCandidatesCount(total);
         if (scrRes.value.as_of_date) {
           setAsOfDate(scrRes.value.as_of_date);
         }
-        setSelectedSymbol((prev) => prev || (results.length > 0 ? results[0].symbol : null));
-        if (results.length === 0 && hydrationRetryRef.current < 40) {
+        setSelectedSymbol((prev) => prev || (firstChunk.length > 0 ? firstChunk[0].symbol : null));
+        setPageLoading(false);
+
+        if (firstChunk.length === 0 && hydrationRetryRef.current < 40) {
           retryingHydration = true;
           setIsHydratingBackend(true);
           hydrationRetryRef.current += 1;
           setTimeout(() => {
-            void loadPageData(true);
+            if (streamRunIdRef.current === runId) void loadPageData(true);
           }, 3000);
+        } else if (total > firstChunk.length && firstChunk.length > 0) {
+          // Stream remaining 100-stock chunks automatically in background
+          setIsStreamingMore(true);
+          void (async () => {
+            const bySymbol = new Map<string, ScreenerCandidate>();
+            for (const item of firstChunk) bySymbol.set(item.symbol, item);
+            let offset = firstChunk.length;
+            while (offset < total && streamRunIdRef.current === runId) {
+              await new Promise((r) => setTimeout(r, 35));
+              if (streamRunIdRef.current !== runId) return;
+              try {
+                const chunkRes = await apiFetch<ScreenerResponse>(
+                  `/screener?offset=${offset}&limit=${CHUNK_SIZE}`,
+                  !invalidateCache
+                );
+                const rows = chunkRes.results || [];
+                if (rows.length === 0) break;
+                for (const item of rows) bySymbol.set(item.symbol, item);
+                const merged = Array.from(bySymbol.values());
+                if (streamRunIdRef.current !== runId) return;
+                setCandidates(merged);
+                offset += rows.length;
+                if (rows.length < CHUNK_SIZE) break;
+              } catch {
+                break;
+              }
+            }
+            if (streamRunIdRef.current === runId) {
+              const finalMerged = Array.from(bySymbol.values());
+              setIsStreamingMore(false);
+              setTotalCandidatesCount(finalMerged.length);
+              primeScreenerCache({
+                as_of_date: scrRes.value.as_of_date,
+                total_candidates: finalMerged.length,
+                returned_count: finalMerged.length,
+                results: finalMerged,
+              });
+            }
+          })();
+        } else if (firstChunk.length > 0) {
+          setIsStreamingMore(false);
+          primeScreenerCache({
+            as_of_date: scrRes.value.as_of_date,
+            total_candidates: firstChunk.length,
+            returned_count: firstChunk.length,
+            results: firstChunk,
+          });
         }
       } else if (hydrationRetryRef.current < 40) {
         retryingHydration = true;
         setIsHydratingBackend(true);
         hydrationRetryRef.current += 1;
         setTimeout(async () => {
+          if (streamRunIdRef.current !== runId) return;
           try {
             const h = await apiFetch<{ hydration_status?: string }>("/health", false);
             if (h?.hydration_status === "READY") {
@@ -156,13 +219,8 @@ export default function CockpitPage() {
               return;
             }
           } catch {}
-          void loadPageData(true);
+          if (streamRunIdRef.current === runId) void loadPageData(true);
         }, 3000);
-      }
-
-      if (wlRes.status === "fulfilled") {
-        const items = wlRes.value.watchlist || [];
-        setWatchlistSymbols(items.map((w) => w.symbol));
       }
     } catch (err) {
       console.error("Cockpit initial load error:", err);
@@ -509,6 +567,8 @@ export default function CockpitPage() {
               onSelectSymbol={handleSelectSymbol}
               asOfDate={asOfDate}
               loading={pageLoading}
+              totalCandidatesCount={totalCandidatesCount}
+              isStreamingMore={isStreamingMore}
               viewMode={viewMode}
               onViewModeChange={setViewMode}
             />

@@ -223,6 +223,15 @@ export function peekCachedData<T>(endpoint: string): T | null {
   return null;
 }
 
+export function primeScreenerCache(payload: ScreenerResponse, endpoint: string = "/screener?limit=1500"): void {
+  if (typeof window === "undefined") return;
+  const normalizedEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const url = `${getApiBase()}${normalizedEndpoint}`;
+  const now = Date.now();
+  setMemoryCache(url, payload, now);
+  saveToL2Cache(url, payload, now);
+}
+
 // In-flight request deduplication (prevents redundant fetches on fast arrow scrubbing / concurrent mounts)
 const inFlightRequests = new Map<string, Promise<unknown>>();
 

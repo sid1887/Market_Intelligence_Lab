@@ -181,6 +181,8 @@ interface ScreenerWorkspaceProps {
   onSelectSymbol: (symbol: string) => void;
   asOfDate?: string;
   loading?: boolean;
+  totalCandidatesCount?: number;
+  isStreamingMore?: boolean;
   viewMode?: ScreenerViewMode;
   onViewModeChange?: (mode: ScreenerViewMode) => void;
 }
@@ -484,6 +486,8 @@ function ScreenerWorkspaceComponent({
   onSelectSymbol,
   asOfDate,
   loading = false,
+  totalCandidatesCount,
+  isStreamingMore = false,
   viewMode = "table",
   onViewModeChange,
 }: ScreenerWorkspaceProps) {
@@ -1928,8 +1932,19 @@ function ScreenerWorkspaceComponent({
 
           {/* Continuous Virtualization Footer Status Strip */}
           <div className="shrink-0 border-t border-white/[0.08] px-3.5 py-2 flex items-center justify-between text-xs font-mono bg-[#050811] text-slate-400">
-            <span className="text-[11px] truncate">
-              Virtual Grid: <strong className="text-cyan-400">{filteredCandidates.length}</strong> / {candidates.length} Equities loaded
+            <span className="text-[11px] truncate flex items-center gap-2">
+              <span>
+                Virtual Grid: <strong className="text-cyan-400">{filteredCandidates.length}</strong> /{" "}
+                {totalCandidatesCount && totalCandidatesCount > candidates.length
+                  ? `${candidates.length} (${totalCandidatesCount} total)`
+                  : `${candidates.length}`}{" "}
+                Equities loaded
+              </span>
+              {isStreamingMore && (
+                <span className="text-[10px] text-cyan-300 animate-pulse">
+                  • Streaming chunks...
+                </span>
+              )}
             </span>
             <span className="text-[10px] text-slate-500 hidden sm:inline">
               60 FPS TanStack Virtualization

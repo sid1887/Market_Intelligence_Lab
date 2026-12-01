@@ -435,14 +435,14 @@ class FactorScreener:
                     exact_params.extend(universe)
                 df = pd.read_sql_query(exact_sql, conn, params=exact_params)
 
-            # Determine Tier 1 completeness threshold (at least 80% of active universe)
+            # Determine Tier 1 completeness threshold (require >= 98% of active universe so partial EOD days fall back to full latest-per-symbol universe)
             if universe:
-                min_threshold = max(1, int(len(universe) * 0.80))
+                min_threshold = max(1, int(len(universe) * 0.98))
             else:
                 cur = conn.execute("SELECT COUNT(*) FROM securities_master WHERE is_active = 1")
                 row = cur.fetchone()
                 active_universe_count = row[0] if row and row[0] else 1153
-                min_threshold = max(200, int(active_universe_count * 0.80))
+                min_threshold = max(200, int(active_universe_count * 0.98))
 
             # Tier 2: Fall back to grouped max-date scan if session is empty or partial (< min_threshold)
             if df.empty or len(df) < min_threshold:
