@@ -136,12 +136,12 @@ class FrictionAwarePositionSizer:
         try:
             with self.db.get_connection() as conn:
                 df1 = pd.read_sql_query("""
-                    SELECT trading_date, close FROM ohlcv_daily 
-                    WHERE symbol = ? ORDER BY trading_date DESC LIMIT ?
+                    SELECT trading_date, COALESCE(adj_close, close) AS px FROM ohlcv_daily 
+                    WHERE symbol = ? AND series = 'EQ' ORDER BY trading_date DESC LIMIT ?
                 """, conn, params=(sym1, lookback_sessions + 5))
                 df2 = pd.read_sql_query("""
-                    SELECT trading_date, close FROM ohlcv_daily 
-                    WHERE symbol = ? ORDER BY trading_date DESC LIMIT ?
+                    SELECT trading_date, COALESCE(adj_close, close) AS px FROM ohlcv_daily 
+                    WHERE symbol = ? AND series = 'EQ' ORDER BY trading_date DESC LIMIT ?
                 """, conn, params=(sym2, lookback_sessions + 5))
 
             if df1.empty or df2.empty or len(df1) < 20 or len(df2) < 20:
@@ -149,8 +149,8 @@ class FrictionAwarePositionSizer:
 
             df1 = df1.sort_values("trading_date").copy()
             df2 = df2.sort_values("trading_date").copy()
-            df1["ret"] = df1["close"].pct_change()
-            df2["ret"] = df2["close"].pct_change()
+            df1["ret"] = df1["px"].pct_change()
+            df2["ret"] = df2["px"].pct_change()
 
             merged = pd.merge(df1[["trading_date", "ret"]], df2[["trading_date", "ret"]], on="trading_date", suffixes=("_1", "_2")).dropna()
             if len(merged) < 15:

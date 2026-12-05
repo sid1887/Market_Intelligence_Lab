@@ -59,18 +59,19 @@ def estimate_corwin_schultz_spread(
     h = high.astype(float)
     l = low.astype(float)
 
-    # 1-day log range squared
-    gamma = (np.log(np.maximum(h, 1e-4) / np.maximum(l, 1e-4))) ** 2
-    gamma_2d = gamma + gamma.shift(1)
+    # Corwin & Schultz (2012):
+    # beta = sum of squared 1-day log ranges over 2 consecutive days
+    # gamma = squared 2-day cumulative high/low log range
+    r1_sq = (np.log(np.maximum(h, 1e-4) / np.maximum(l, 1e-4))) ** 2
+    beta = r1_sq + r1_sq.shift(1)
 
-    # 2-day high/low range
     h_2d = pd.concat([h, h.shift(1)], axis=1).max(axis=1)
     l_2d = pd.concat([l, l.shift(1)], axis=1).min(axis=1)
-    beta = (np.log(np.maximum(h_2d, 1e-4) / np.maximum(l_2d, 1e-4))) ** 2
+    gamma = (np.log(np.maximum(h_2d, 1e-4) / np.maximum(l_2d, 1e-4))) ** 2
 
-    # Alpha estimation
-    k2 = math.sqrt(8.0 / math.pi)
-    alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / (3.0 - 2.0 * np.sqrt(2.0)) - np.sqrt(gamma_2d / (3.0 - 2.0 * np.sqrt(2.0)))
+    # Alpha estimation: ((sqrt(2) - 1) * sqrt(beta)) / (3 - 2*sqrt(2)) - sqrt(gamma / (3 - 2*sqrt(2)))
+    denom = 3.0 - 2.0 * math.sqrt(2.0)
+    alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / denom - np.sqrt(gamma / denom)
 
     # Spread: S = 2 * (exp(alpha) - 1) / (1 + exp(alpha))
     exp_alpha = np.exp(alpha.clip(lower=-2.0, upper=2.0))

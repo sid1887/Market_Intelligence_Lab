@@ -44,15 +44,49 @@ SECURE_SALT = b"MIL_SECURE_SALT_V1_2026"
 DEFAULT_ANGEL_ONE_DP_CHARGE = ANGEL_ONE_DP_CHARGE  # ₹3.50 CDSL + ₹16.50 Angel One + ₹3.60 GST
 
 
+def _get_or_create_local_dev_key() -> str:
+    """Loads or generates a restricted local key file (chmod 0600) outside git for non-cloud dev."""
+    config_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "config"))
+    key_file = os.path.join(config_dir, ".local_tradebook.key")
+    if os.path.exists(key_file):
+        with open(key_file, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+            if val:
+                return val
+    os.makedirs(config_dir, exist_ok=True)
+    generated = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(generated)
+    return generated
+
+
 def get_fernet_cipher(secret_key: Optional[str] = None) -> Fernet:
-    """Derives a deterministic 32-byte Fernet key via PBKDF2-HMAC-SHA256 from server secret."""
+    """
+    Derives a 32-byte Fernet key via PBKDF2-HMAC-SHA256 from server secret.
+    Fails closed in cloud production if no secret is configured (zero static fallback keys).
+    """
     raw_key = (
         secret_key
+        or os.getenv("MIL_TRADEBOOK_FERNET_KEY")
         or os.getenv("MIL_TRADEBOOK_KEY")
         or os.getenv("MIL_INTERNAL_SYNC_SECRET")
         or os.getenv("INTERNAL_SYNC_TOKEN")
-        or "MIL_DEFAULT_SECURE_TRADEBOOK_MASTER_SALT_2026"
+        or os.getenv("MIL_API_KEY")
+        or ""
     ).strip()
+
+    if not raw_key:
+        is_cloud = (
+            os.getenv("RENDER", "").strip().lower() in ("true", "1")
+            or os.getenv("CLOUD_LIGHTWEIGHT_MODE", "").strip().lower() in ("true", "1")
+        )
+        if is_cloud:
+            raise RuntimeError(
+                "Tradebook encryption secret (MIL_TRADEBOOK_FERNET_KEY / MIL_API_KEY) is required in cloud mode."
+            )
+        raw_key = _get_or_create_local_dev_key()
+
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
@@ -323,24 +357,28 @@ class EncryptedTradebookEngine:
         if not clean:
             return "UNKNOWN"
         # Often starts with ticker e.g. "SUZLON ENERGY LTD" -> "SUZLON"
-        tokens = clean.replace("-", " ").split()
-        first_token = tokens[0].upper()
-        # Direct common mappings
-        alias_map = {
+        tokens = [t.upper() for t in clean.replace("-", " ").split() if t.strip()]
+        first_token = tokens[0] if tokens else "UNKNOWN"
+        # Exact word/prefix resolution (never substring-match "TATA" across all Tata group stocks!)
+        exact_alias_map = {
             "M&MFIN": "M&MFIN",
             "M&M": "M&M",
-            "ASHOK": "ASHOKLEY",
             "ASHOKLEY": "ASHOKLEY",
             "SUZLON": "SUZLON",
             "RVNL": "RVNL",
             "GAIL": "GAIL",
             "RELIANCE": "RELIANCE",
             "INFOSYS": "INFY",
-            "TATA": "TATAPOWER" if "POWER" in clean.upper() else "TATAMOTORS" if "MOTORS" in clean.upper() else tokens[0].upper()
+            "INFY": "INFY",
         }
-        for k, v in alias_map.items():
-            if k in clean.upper():
-                return v
+        if first_token in exact_alias_map:
+            return exact_alias_map[first_token]
+        if len(tokens) >= 2 and tokens[0] == "TATA":
+            compound = f"TATA{tokens[1]}"
+            if compound in ("TATAPOWER", "TATAMOTORS", "TATASTEEL", "TATACONSUM", "TATACHEM", "TATACOMM", "TATAELXSI", "TATATECH"):
+                return compound
+        if len(tokens) >= 2 and tokens[0] == "ASHOK" and "LEYLAND" in tokens[1]:
+            return "ASHOKLEY"
         return first_token
 
     # -------------------------------------------------------------------------
@@ -548,9 +586,9 @@ class EncryptedTradebookEngine:
                     except ValueError:
                         pass
 
-                # Pre-apply default Angel One DP charge (₹23.60)
-                dp_charge = DEFAULT_ANGEL_ONE_DP_CHARGE
-                net_pnl = gross_pnl - trade_taxes - dp_charge
+                # Defer DP allocation to _reconcile_dp_charges_and_pnl so ₹23.60 is charged ONCE per (isin, sell_date)
+                dp_charge = 0.0
+                net_pnl = gross_pnl - trade_taxes
                 net_return_pct = (net_pnl / buy_val * 100.0) if buy_val > 0 else 0.0
                 outcome = "WIN" if net_pnl > 0 else "LOSS"
 
@@ -924,27 +962,52 @@ class EncryptedTradebookEngine:
 
     def _reconcile_dp_charges_and_pnl(self) -> None:
         """
-        Reconciles each closed delivery trade with exact DP fees.
-        Angel One deducts ₹23.60 on each delivery sell settlement.
-        Updates True Net Realized P&L = Gross P&L - Trade Taxes - DP Fee.
+        Reconciles closed delivery trades with exact CDSL/Angel One DP fees:
+        Charges ₹23.60 STRICTLY ONCE per unique (isin, sell_date) settlement debit
+        (assigned to the first lot of that (isin, sell_date) or matched from real_dp_charges),
+        never once per closed FIFO lot. Updates True Net Realized P&L = Gross - Taxes - DP.
         """
         with self.db.get_connection() as conn:
-            # Match DP charges by ISIN and sell_date where available
-            conn.execute("""
-                UPDATE real_closed_roundtrips
-                SET dp_charge = COALESCE(
-                    (SELECT total_charge FROM real_dp_charges WHERE real_dp_charges.isin = real_closed_roundtrips.isin LIMIT 1),
-                    ?
+            conn.execute("UPDATE real_closed_roundtrips SET dp_charge = 0.0;")
+
+            rows = conn.execute(
+                """
+                SELECT id, COALESCE(NULLIF(isin, ''), symbol) AS isin_key, COALESCE(sell_date, '') AS s_date
+                FROM real_closed_roundtrips
+                ORDER BY COALESCE(sell_date, '') ASC, id ASC
+                """
+            ).fetchall()
+
+            seen_settlements: set[tuple[str, str]] = set()
+            for row in rows:
+                rid = row[0]
+                isin_key = str(row[1] or "").strip().upper()
+                s_date = str(row[2] or "").strip()[:10]
+                settlement_key = (isin_key, s_date)
+                if settlement_key in seen_settlements:
+                    continue
+                seen_settlements.add(settlement_key)
+
+                dp_row = conn.execute(
+                    """
+                    SELECT total_charge FROM real_dp_charges
+                    WHERE UPPER(isin) = ? AND (charge_date = ? OR ? = '')
+                    LIMIT 1
+                    """,
+                    (isin_key, s_date, s_date),
+                ).fetchone()
+                fee = round(float(dp_row[0]), 2) if dp_row and dp_row[0] is not None else DEFAULT_ANGEL_ONE_DP_CHARGE
+                conn.execute(
+                    "UPDATE real_closed_roundtrips SET dp_charge = ? WHERE id = ?",
+                    (fee, rid),
                 )
-                WHERE dp_charge IS NULL OR dp_charge = 0.0
-            """, (DEFAULT_ANGEL_ONE_DP_CHARGE,))
 
             # Recompute Net P&L and Net Return %
             conn.execute("""
                 UPDATE real_closed_roundtrips
-                SET net_pnl = ROUND(COALESCE(gross_pnl, 0.0) - COALESCE(trade_charges, 0.0) - COALESCE(dp_charge, 23.60), 2),
-                    net_return_pct = CASE WHEN COALESCE(buy_value, 0.0) > 0 THEN ROUND(((COALESCE(gross_pnl, 0.0) - COALESCE(trade_charges, 0.0) - COALESCE(dp_charge, 23.60)) / buy_value) * 100.0, 2) ELSE 0.0 END,
-                    outcome = CASE WHEN (COALESCE(gross_pnl, 0.0) - COALESCE(trade_charges, 0.0) - COALESCE(dp_charge, 23.60)) > 0 THEN 'WIN' ELSE 'LOSS' END
+                SET net_pnl = ROUND(COALESCE(gross_pnl, 0.0) - COALESCE(trade_charges, 0.0) - COALESCE(dp_charge, 0.0), 2),
+                    net_return_pct = CASE WHEN COALESCE(buy_value, 0.0) > 0 THEN ROUND(((COALESCE(gross_pnl, 0.0) - COALESCE(trade_charges, 0.0) - COALESCE(dp_charge, 0.0)) / buy_value) * 100.0, 2) ELSE 0.0 END,
+                    outcome = CASE WHEN (COALESCE(gross_pnl, 0.0) - COALESCE(trade_charges, 0.0) - COALESCE(dp_charge, 0.0)) > 0 THEN 'WIN' ELSE 'LOSS' END
             """)
             conn.commit()
 

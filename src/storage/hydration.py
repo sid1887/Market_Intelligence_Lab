@@ -67,34 +67,38 @@ def is_cloud_lightweight_mode() -> bool:
 
 def ensure_core_tables_exist(conn: sqlite3.Connection):
     """Guarantees all essential relational tables and indexes exist prior to snapshot hydration."""
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS factors_daily (
-            symbol TEXT NOT NULL,
-            trading_date TEXT NOT NULL,
-            close REAL NOT NULL,
-            adj_close REAL NOT NULL,
-            volume INTEGER NOT NULL,
-            adj_volume INTEGER NOT NULL,
-            sessions_available INTEGER NOT NULL,
-            burn_in_complete INTEGER NOT NULL,
-            ret_1d REAL,
-            ret_5d REAL,
-            ret_20d REAL,
-            sma_20 REAL,
-            sma_50 REAL,
-            sma_200 REAL,
-            volatility_20d REAL,
-            volatility_annualized REAL,
-            rsi_14 REAL,
-            momentum_1y REAL,
-            trend_regime TEXT,
-            updated_at TEXT,
-            return_20d REAL DEFAULT NULL,
-            PRIMARY KEY (symbol, trading_date)
-        );
-    """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_factors_daily_date ON factors_daily(trading_date);")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_factors_daily_sym ON factors_daily(symbol);")
+    existing_fd = conn.execute(
+        "SELECT type FROM sqlite_master WHERE name='factors_daily'"
+    ).fetchone()
+    if not existing_fd:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS factors_daily (
+                symbol TEXT NOT NULL,
+                trading_date TEXT NOT NULL,
+                close REAL NOT NULL,
+                adj_close REAL NOT NULL,
+                volume INTEGER NOT NULL,
+                adj_volume INTEGER NOT NULL,
+                sessions_available INTEGER NOT NULL,
+                burn_in_complete INTEGER NOT NULL,
+                ret_1d REAL,
+                ret_5d REAL,
+                ret_20d REAL,
+                sma_20 REAL,
+                sma_50 REAL,
+                sma_200 REAL,
+                volatility_20d REAL,
+                volatility_annualized REAL,
+                rsi_14 REAL,
+                momentum_1y REAL,
+                trend_regime TEXT,
+                updated_at TEXT,
+                return_20d REAL DEFAULT NULL,
+                PRIMARY KEY (symbol, trading_date)
+            );
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_factors_daily_date ON factors_daily(trading_date);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_factors_daily_sym ON factors_daily(symbol);")
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS market_catalysts (
@@ -246,10 +250,11 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
             def insert_batch(table: str, batch_rows: list):
                 if not batch_rows:
                     return
+                all_keys = sorted({k for r in batch_rows for k in r.keys()})
                 if table not in table_cols_cache:
                     cur = conn.execute(f"PRAGMA table_info({table})")
                     dest_cols = {r["name"] for r in cur.fetchall()}
-                    for c in batch_rows[0].keys():
+                    for c in all_keys:
                         if c not in dest_cols:
                             try:
                                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {c};")
@@ -259,7 +264,7 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                     table_cols_cache[table] = dest_cols
 
                 dest_cols = table_cols_cache[table]
-                valid_cols = [c for c in batch_rows[0].keys() if c in dest_cols]
+                valid_cols = [c for c in all_keys if c in dest_cols]
                 if not valid_cols:
                     return
                 col_names_str = ",".join(valid_cols)
@@ -267,45 +272,98 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                 sql = f"INSERT OR REPLACE INTO {table} ({col_names_str}) VALUES ({placeholders})"
                 conn.executemany(sql, (tuple(r.get(c) for c in valid_cols) for r in batch_rows))
 
-            # Check if file has line-formatted table arrays
+            # Check if file has line-formatted table arrays or streamable columnar blocks
             is_streamable = False
             with gzip.open(snapshot_path, "rt", encoding="utf-8") as f:
-                for _ in range(5):
+                for _ in range(8):
                     l = f.readline()
                     if not l:
                         break
-                    if l.strip().startswith('"') and l.strip().endswith('": ['):
+                    ls = l.strip()
+                    if ls.startswith('"') and (ls.endswith('": [') or ls.endswith('": {')):
                         is_streamable = True
                         break
 
             chunk_size = 5000
             chunk_counter = 0
 
+            def insert_columnar_batch(table: str, cols: List[str], batch_tuples: list):
+                if not batch_tuples or not cols:
+                    return
+                if table not in table_cols_cache:
+                    cur = conn.execute(f"PRAGMA table_info({table})")
+                    table_cols_cache[table] = {r["name"] for r in cur.fetchall()}
+                dest_cols = table_cols_cache[table]
+                valid_idx = [idx for idx, c in enumerate(cols) if c in dest_cols]
+                valid_cols = [cols[idx] for idx in valid_idx]
+                if not valid_cols:
+                    return
+                col_names_str = ",".join(valid_cols)
+                placeholders = ",".join("?" for _ in valid_cols)
+                sql = f"INSERT OR REPLACE INTO {table} ({col_names_str}) VALUES ({placeholders})"
+                conn.executemany(sql, (tuple(row[idx] for idx in valid_idx) for row in batch_tuples))
+
             if is_streamable:
                 current_table = None
+                current_cols: Optional[List[str]] = None
+                in_columnar_rows = False
                 batch = []
                 with gzip.open(snapshot_path, "rt", encoding="utf-8") as f:
                     for line in f:
                         line_s = line.strip()
                         if not line_s or line_s in ("{", "}"):
                             continue
+                        if current_table and line_s.startswith('"__cols__":'):
+                            raw_list = line_s.split(":", 1)[1].strip().rstrip(",")
+                            current_cols = json.loads(raw_list)
+                            continue
+                        if current_table and line_s.startswith('"__rows__": ['):
+                            in_columnar_rows = True
+                            continue
                         if line_s.startswith('"') and line_s.endswith('": ['):
                             current_table = line_s.split('"')[1]
+                            current_cols = None
+                            in_columnar_rows = False
                             batch.clear()
                             continue
-                        if line_s in ("]", "],"):
+                        if line_s.startswith('"') and line_s.endswith('": {'):
+                            current_table = line_s.split('"')[1]
+                            current_cols = None
+                            in_columnar_rows = False
+                            batch.clear()
+                            continue
+                        if line_s in ("]", "],", "}", "},"):
                             if batch and current_table:
-                                insert_batch(current_table, batch)
+                                if in_columnar_rows and current_cols:
+                                    insert_columnar_batch(current_table, current_cols, batch)
+                                else:
+                                    insert_batch(current_table, batch)
                                 batch.clear()
                                 chunk_counter += 1
-                            if current_table:
+                            if current_table and line_s in ("]", "],", "}", "},"):
                                 conn.commit()
                                 if chunk_counter >= 10:
                                     gc.collect()
                                     chunk_counter = 0
-                            current_table = None
+                            if line_s in ("}", "},") or not in_columnar_rows:
+                                current_table = None
+                                current_cols = None
+                                in_columnar_rows = False
+                            else:
+                                in_columnar_rows = False
                             continue
-                        if current_table and line_s.startswith("{"):
+                        if current_table and in_columnar_rows and line_s.startswith("["):
+                            if line_s.endswith(","):
+                                line_s = line_s[:-1]
+                            batch.append(json.loads(line_s))
+                            if len(batch) >= chunk_size and current_cols:
+                                insert_columnar_batch(current_table, current_cols, batch)
+                                batch.clear()
+                                chunk_counter += 1
+                                if chunk_counter % 10 == 0:
+                                    conn.commit()
+                                    gc.collect()
+                        elif current_table and line_s.startswith("{"):
                             if line_s.endswith(","):
                                 line_s = line_s[:-1]
                             batch.append(json.loads(line_s))
@@ -320,7 +378,13 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                 with gzip.open(snapshot_path, "rb") as f:
                     snap = json.loads(f.read().decode("utf-8"))
                 for tbl, rows in snap.items():
-                    if rows and isinstance(rows, list):
+                    if isinstance(rows, dict) and "__cols__" in rows and "__rows__" in rows:
+                        cols = rows["__cols__"]
+                        r_list = rows["__rows__"]
+                        for i in range(0, len(r_list), chunk_size):
+                            insert_columnar_batch(tbl, cols, r_list[i:i + chunk_size])
+                            conn.commit()
+                    elif rows and isinstance(rows, list):
                         for i in range(0, len(rows), chunk_size):
                             insert_batch(tbl, rows[i:i + chunk_size])
                             conn.commit()

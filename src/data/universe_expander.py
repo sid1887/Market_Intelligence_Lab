@@ -517,7 +517,7 @@ class UniverseExpander:
                             records.append({
                                 "symbol": sym,
                                 "company_name": comp or sym,
-                                "isin": isin or f"INE{abs(hash(sym)) % 10000000000:010d}",
+                                "isin": isin or None,
                                 "sector": "Equities",
                                 "tier": "LARGE" if len(records) < 100 else ("MID" if len(records) < 300 else "SMALL"),
                                 "listing_date": list_d
@@ -533,7 +533,7 @@ class UniverseExpander:
                 records.append({
                     "symbol": item["symbol"],
                     "company_name": item["company_name"],
-                    "isin": f"INE{abs(hash(item['symbol'])) % 10000000000:010d}",
+                    "isin": None,
                     "sector": item["sector"],
                     "tier": item["tier"],
                     "listing_date": NSE_LISTING_DATES.get(item["symbol"], "2011-01-01")
@@ -1099,16 +1099,24 @@ class UniverseExpander:
             ))
 
         with self.db.get_connection() as conn:
+            q_records = [
+                (
+                    r[0], r[1], r[2], r[3], r[6], r[7],
+                    r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], r[19],
+                )
+                for r in records
+            ]
             conn.executemany("""
-                INSERT INTO factors_daily (
-                    symbol, trading_date, close, adj_close, volume, adj_volume,
+                INSERT INTO quant_factors_daily (
+                    symbol, trading_date, close_cache, adj_close_cache,
                     sessions_available, burn_in_complete,
                     ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200,
-                    volatility_20d, volatility_annualized, rsi_14, momentum_1y,
-                    trend_regime, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    vol_20d_annualized, volatility_annualized, rsi_14, momentum_1y,
+                    trend_regime, is_orphaned, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                    close = excluded.close,
+                    close_cache = excluded.close_cache,
+                    adj_close_cache = excluded.adj_close_cache,
                     sessions_available = excluded.sessions_available,
                     burn_in_complete = excluded.burn_in_complete,
                     sma_20 = excluded.sma_20,
@@ -1117,33 +1125,11 @@ class UniverseExpander:
                     ret_1d = excluded.ret_1d,
                     ret_5d = excluded.ret_5d,
                     ret_20d = excluded.ret_20d,
-                    volatility_20d = excluded.volatility_20d,
+                    vol_20d_annualized = excluded.vol_20d_annualized,
                     volatility_annualized = excluded.volatility_annualized,
                     rsi_14 = excluded.rsi_14,
                     momentum_1y = excluded.momentum_1y,
                     trend_regime = excluded.trend_regime,
-                    updated_at = excluded.updated_at
-            """, records)
-
-            q_records = [
-                (
-                    r[0], r[1], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[19]
-                )
-                for r in records
-            ]
-            conn.executemany("""
-                INSERT INTO quant_factors_daily (
-                    symbol, trading_date, ret_1d, ret_5d, ret_20d,
-                    sma_20, sma_50, sma_200, volatility_annualized, is_orphaned, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                    ret_1d = excluded.ret_1d,
-                    ret_5d = excluded.ret_5d,
-                    ret_20d = excluded.ret_20d,
-                    sma_20 = excluded.sma_20,
-                    sma_50 = excluded.sma_50,
-                    sma_200 = excluded.sma_200,
-                    volatility_annualized = excluded.volatility_annualized,
                     is_orphaned = 0,
                     updated_at = excluded.updated_at
             """, q_records)

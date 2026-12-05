@@ -35,6 +35,28 @@ class DatabaseManager:
                 self.init_schema()
                 DatabaseManager._initialized_paths.add(abs_p)
 
+    @staticmethod
+    def _default_cache_size_kb() -> int:
+        is_cloud = (
+            os.getenv("CLOUD_LIGHTWEIGHT_MODE", "").strip().lower() in ("true", "1")
+            or os.getenv("RENDER", "").strip().lower() in ("true", "1")
+        )
+        env_kb = os.getenv("MIL_SQLITE_CACHE_KB", "").strip()
+        if env_kb:
+            return -abs(int(env_kb))
+        return -8000 if is_cloud else -16000  # 8 MB on 512MB Render, 16 MB local
+
+    @staticmethod
+    def _default_mmap_bytes() -> int:
+        is_cloud = (
+            os.getenv("CLOUD_LIGHTWEIGHT_MODE", "").strip().lower() in ("true", "1")
+            or os.getenv("RENDER", "").strip().lower() in ("true", "1")
+        )
+        env_mb = os.getenv("MIL_SQLITE_MMAP_MB", "").strip()
+        if env_mb:
+            return max(0, int(env_mb)) * 1024 * 1024
+        return 0 if is_cloud else 67108864  # Disable mmap on 512MB Render; 64 MB local
+
     def get_connection(self) -> sqlite3.Connection:
         if self._mem_conn is not None:
             return self._mem_conn
@@ -47,10 +69,10 @@ class DatabaseManager:
         except Exception:
             pass
         conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA cache_size = -64000;")
+        conn.execute(f"PRAGMA cache_size = {self._default_cache_size_kb()};")
         conn.execute("PRAGMA temp_store = MEMORY;")
         try:
-            conn.execute("PRAGMA mmap_size = 268435456;")
+            conn.execute(f"PRAGMA mmap_size = {self._default_mmap_bytes()};")
             conn.execute("PRAGMA wal_autocheckpoint = 1000;")
             conn.execute("PRAGMA threads = 4;")
         except Exception:
@@ -66,14 +88,30 @@ class DatabaseManager:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 10000;")
         conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA cache_size = -64000;")
-        conn.execute("PRAGMA mmap_size = 268435456;")
+        conn.execute(f"PRAGMA cache_size = {self._default_cache_size_kb()};")
+        conn.execute(f"PRAGMA mmap_size = {self._default_mmap_bytes()};")
         conn.execute("PRAGMA query_only = ON;")
         try:
             conn.execute("PRAGMA threads = 4;")
         except Exception:
             pass
         return conn
+
+    @contextmanager
+    def connection_scope(self, read_only: bool = False):
+        """Deterministic connection cleanup contextmanager avoiding CPython sqlite3 __exit__ FD/cache leaks."""
+        conn = self.get_readonly_connection() if read_only else self.get_connection()
+        try:
+            yield conn
+            if not read_only and self._mem_conn is None and conn.in_transaction:
+                conn.commit()
+        except Exception:
+            if not read_only and self._mem_conn is None and conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            if self._mem_conn is None:
+                conn.close()
 
     @contextmanager
     def write_transaction(self):
@@ -370,22 +408,17 @@ class DatabaseManager:
                 except Exception as norm_e:
                     logger.debug(f"ohlcv_daily series normalization warning: {norm_e}")
 
-            # 11e. Performance Covering Indexes on Hot Paths
+            # 11e. Lean Minimal Indexes (redundant 500+ MB indexes removed in Migration 0017)
             try:
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_sym_date_retrieval ON ohlcv_daily(symbol, trading_date DESC, retrieval_timestamp DESC);")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_date_turnover ON ohlcv_daily(trading_date DESC, turnover DESC) WHERE series = 'EQ';")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_delivery ON ohlcv_daily(symbol, trading_date DESC) WHERE delivery_qty > 0 AND volume > 0;")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_eq_date_turnover ON ohlcv_daily(trading_date DESC, turnover DESC) WHERE series = 'EQ';")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_eq_delivery ON ohlcv_daily(symbol, trading_date DESC) WHERE delivery_qty > 0;")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_news_sym_pub ON equity_news_feed(symbol, published_at DESC);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_market_catalysts_sym_date ON market_catalysts(symbol, triggered_at DESC);")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_sym_date_desc ON ohlcv_daily(symbol, trading_date DESC);")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_qf_sym_date_desc ON quant_factors_daily(symbol, trading_date DESC);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_ffd_sym_date_desc ON fundamental_factors_daily(symbol, trading_date DESC, is_sector_imputed);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_fsq_sym_ped_desc ON financial_statements_quarterly(symbol, period_end_date DESC);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_cfs_sym_ped_desc ON company_financial_statements(symbol, period_end_date DESC);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_cd_sym_broadcast_desc ON corporate_disclosures(symbol, broadcast_timestamp DESC);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_sm_active_sym ON securities_master(is_active, symbol);")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_status_date ON ohlcv_daily(data_status, trading_date DESC);")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_synthetic ON ohlcv_daily(is_synthetic, provenance_class) WHERE is_synthetic = 1;")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_ingestion_audit_created ON ingestion_audit_log(created_at DESC);")
                 conn.commit()
             except Exception as idx_e:
@@ -1049,8 +1082,6 @@ class DatabaseManager:
             row.setdefault("volume_ratio_20d", None)
             row.setdefault("volume_zscore_50d", None)
             row.setdefault("volume_log_zscore_50d", None)
-            row.setdefault("is_volume_spike_ratio", 0)
-            row.setdefault("is_volume_spike_zscore", 0)
             row.setdefault("distance_52w_high", None)
             row.setdefault("distance_52w_low", None)
             row.setdefault("ttm_pe", None)
@@ -1061,47 +1092,38 @@ class DatabaseManager:
             row.setdefault("updated_at", now_ts)
             sanitized.append(row)
 
-        sql = """
-        INSERT INTO quant_factors_daily (
-            symbol, trading_date, ret_1d, ret_5d, ret_20d, vol_20d_annualized,
-            volatility_annualized, sma_20, sma_50, sma_200, beta_60d_nifty,
-            volume_ratio_20d, volume_zscore_50d, volume_log_zscore_50d,
-            is_volume_spike_ratio, is_volume_spike_zscore,
-            distance_52w_high, distance_52w_low,
-            ttm_pe, roe_pct, debt_to_equity, opm_pct, is_orphaned, updated_at
-        ) VALUES (
-            :symbol, :trading_date, :ret_1d, :ret_5d, :ret_20d, :vol_20d_annualized,
-            :volatility_annualized, :sma_20, :sma_50, :sma_200, :beta_60d_nifty,
-            :volume_ratio_20d, :volume_zscore_50d, :volume_log_zscore_50d,
-            :is_volume_spike_ratio, :is_volume_spike_zscore,
-            :distance_52w_high, :distance_52w_low,
-            :ttm_pe, :roe_pct, :debt_to_equity, :opm_pct, :is_orphaned, :updated_at
-        )
-        ON CONFLICT(symbol, trading_date) DO UPDATE SET
-            ret_1d = excluded.ret_1d,
-            ret_5d = excluded.ret_5d,
-            ret_20d = excluded.ret_20d,
-            vol_20d_annualized = excluded.vol_20d_annualized,
-            volatility_annualized = excluded.volatility_annualized,
-            sma_20 = excluded.sma_20,
-            sma_50 = excluded.sma_50,
-            sma_200 = excluded.sma_200,
-            beta_60d_nifty = excluded.beta_60d_nifty,
-            volume_ratio_20d = excluded.volume_ratio_20d,
-            volume_zscore_50d = excluded.volume_zscore_50d,
-            volume_log_zscore_50d = excluded.volume_log_zscore_50d,
-            is_volume_spike_ratio = excluded.is_volume_spike_ratio,
-            is_volume_spike_zscore = excluded.is_volume_spike_zscore,
-            distance_52w_high = excluded.distance_52w_high,
-            distance_52w_low = excluded.distance_52w_low,
-            ttm_pe = excluded.ttm_pe,
-            roe_pct = excluded.roe_pct,
-            debt_to_equity = excluded.debt_to_equity,
-            opm_pct = excluded.opm_pct,
-            is_orphaned = excluded.is_orphaned,
-            updated_at = excluded.updated_at;
-        """
+        candidate_cols = [
+            "symbol", "trading_date", "close_cache", "adj_close_cache",
+            "sessions_available", "burn_in_complete", "ret_1d", "ret_5d",
+            "ret_20d", "ret_60d", "momentum_1y", "vol_20d_annualized",
+            "volatility_annualized", "sma_20", "sma_50", "sma_200",
+            "rsi_14", "trend_regime", "beta_60d_nifty", "volume_ratio_20d",
+            "volume_zscore_50d", "volume_log_zscore_50d",
+            "is_volume_spike_ratio", "is_volume_spike_zscore",
+            "distance_52w_high", "distance_52w_low",
+            "amihud_illiq_20d", "corwin_schultz_spread", "clv_vol_impulse_5d",
+            "ttm_pe", "roe_pct", "debt_to_equity", "opm_pct",
+            "is_orphaned", "updated_at",
+        ]
+
         with self.get_connection() as conn:
+            existing_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(quant_factors_daily)").fetchall()
+            }
+            cols = [c for c in candidate_cols if c in existing_cols]
+            for row in sanitized:
+                for c in cols:
+                    row.setdefault(c, None)
+
+            col_list = ", ".join(cols)
+            val_list = ", ".join(f":{c}" for c in cols)
+            upd_list = ", ".join(
+                f"{c} = excluded.{c}" for c in cols if c not in ("symbol", "trading_date")
+            )
+            sql = (
+                f"INSERT INTO quant_factors_daily ({col_list}) VALUES ({val_list}) "
+                f"ON CONFLICT(symbol, trading_date) DO UPDATE SET {upd_list};"
+            )
             cursor = conn.executemany(sql, sanitized)
             return cursor.rowcount
 

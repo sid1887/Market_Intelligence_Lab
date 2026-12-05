@@ -9,7 +9,7 @@ Specifications (Indian Cash Delivery Equity — NSE):
    - 'angel_one_delivery_2026_standard': min(20.0, max(5.0, 0.001 * turnover)) per executed delivery order.
 2. Statutory & Regulatory Taxes:
    - Securities Transaction Tax (STT): 0.1% (0.001) on Buy and 0.1% on Sell, rounded to nearest rupee.
-   - NSE Exchange Transaction Charge: 0.0030699% (0.000030699) on both Buy and Sell turnover.
+   - NSE Exchange Transaction Charge: 0.00297% (0.0000297) on both Buy and Sell turnover (post-Oct 2024 SEBI true-to-label uniform tariff).
    - SEBI Turnover Fee: 0.0001% (0.000001 = ₹10/crore) on both Buy and Sell turnover.
    - Stamp Duty: 0.015% (0.00015) on Buy turnover only, rounded to nearest rupee.
    - Goods & Services Tax (GST): 18% strictly on (Brokerage + Exchange Txn + SEBI Fee).
@@ -30,9 +30,9 @@ PROFILE_ZERO = "angel_one_delivery_2026_zero"
 PROFILE_STANDARD = "angel_one_delivery_2026_standard"
 DEFAULT_PROFILE = PROFILE_ZERO
 
-# Exact Statutory Rates (NSE Cash Delivery)
+# Exact Statutory Rates (NSE Cash Delivery — post-Oct 2024 SEBI True-to-Label Tariff)
 STT_RATE = 0.001                  # 0.1% on Buy & Sell
-NSE_TXN_RATE = 0.000030699        # 0.0030699% on Buy & Sell
+NSE_TXN_RATE = 0.0000297          # 0.00297% on Buy & Sell
 SEBI_RATE = 0.000001              # ₹10 per crore (0.0001%)
 STAMP_DUTY_BUY_RATE = 0.00015     # 0.015% on Buy only
 GST_RATE = 0.18                   # 18% on Brokerage + Txn + SEBI

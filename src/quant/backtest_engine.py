@@ -220,63 +220,22 @@ class BacktestEngine:
         total_slippage_cost = 0.0
 
         prev_rebalance_value = initial_capital
+        pending_rebalance: Optional[Tuple[str, List[str], Dict[str, float]]] = None
 
         # 4. Simulation Day-by-Day Loop
         for idx, date in enumerate(trading_dates):
-            is_rebalance_day = (date in rebalance_dates)
+            # Execute previously queued rebalance strictly at TODAY'S (T+1) open prices
+            if pending_rebalance is not None:
+                decision_date, target_symbols, target_weights = pending_rebalance
+                pending_rebalance = None
+                exec_date = date
 
-            # Rebalance execution on decision day
-            if is_rebalance_day:
-                # 4a. Point-in-time screener selection as of `date`
-                screen_criteria = {
-                    "max_debt_to_equity": 0.5,
-                    "min_roe_pct": 15.0,
-                    "price_above_sma200": True,
-                    "exclude_sectors": ["Financial Services"]
-                }
-                screen_df = self.screener.screen(
-                    as_of_date=date,
-                    criteria=screen_criteria,
-                    include_watchlists=True
-                )
+                prev_stt = total_stt_paid
+                prev_dp = total_dp_paid
+                prev_t_fees = total_turnover_fees
+                prev_slip = total_slippage_cost
 
-                # Phase 2: Survivorship-aware Point-in-Time universe filtering
-                active_pit_symbols = set(self.db.get_pit_active_symbols(date))
-                if active_pit_symbols and not screen_df.empty:
-                    screen_df = screen_df[screen_df["symbol"].isin(active_pit_symbols)]
-
-                # Filter top_n securities by composite score
-                if not screen_df.empty:
-                    top_candidates = screen_df.head(top_n).copy()
-                    target_symbols = top_candidates["symbol"].tolist()
-                else:
-                    top_candidates = pd.DataFrame()
-                    target_symbols = []
-
-                # Compute target weights
-                target_weights: Dict[str, float] = {}
-                if not top_candidates.empty:
-                    k = len(top_candidates)
-                    if weighting_mode == "INVERSE_VOLATILITY":
-                        inv_vols = []
-                        for _, row in top_candidates.iterrows():
-                            vol = row.get("volatility_annualized")
-                            vol_val = float(vol) if (vol is not None and not np.isnan(vol)) else 0.30
-                            inv_vols.append(1.0 / max(vol_val, 0.05))
-                        total_inv = sum(inv_vols)
-                        for sym, iv in zip(target_symbols, inv_vols):
-                            target_weights[sym] = iv / total_inv if total_inv > 0 else (1.0 / k)
-                    else:  # EQUAL_WEIGHT
-                        for sym in target_symbols:
-                            target_weights[sym] = 1.0 / k
-
-                # Determine execution price point: Next session open (P0-02, ADR-0009)
-                if idx + 1 >= len(trading_dates):
-                    continue  # Last session of backtest, rebalance order cannot execute forward
-
-                exec_date = trading_dates[idx + 1]
-
-                # Current portfolio valuation at next-session execution prices
+                # Current portfolio valuation at T+1 execution prices
                 current_stock_value = 0.0
                 current_prices: Dict[str, float] = {}
                 for sym, qty in holdings.items():
@@ -292,7 +251,7 @@ class BacktestEngine:
 
                 total_nav = cash + current_stock_value
 
-                # 4b. Execute SELLS first to generate cash
+                # Execute SELLS first to generate cash
                 sells_log: List[Dict[str, Any]] = []
                 buys_log: List[Dict[str, Any]] = []
                 reb_friction = 0.0
@@ -304,7 +263,6 @@ class BacktestEngine:
                     if p <= 0:
                         continue
 
-                    # If not in target universe or needs reduction
                     target_alloc = total_nav * target_weights.get(sym, 0.0)
                     target_qty = math.floor(target_alloc / p) if p > 0 else 0
 
@@ -314,10 +272,9 @@ class BacktestEngine:
                         exec_sell_price = p * (1.0 - slippage_pct)
                         net_sell_val = shares_to_sell * exec_sell_price
 
-                        # Friction
                         stt = gross_sell_val * self.STT_SELL_RATE
                         turnover_chg = gross_sell_val * self.EXCHANGE_TURNOVER_RATE
-                        dp = self.DP_CHARGE_PER_SELL  # Flat CDSL DP charge on liquidated stock
+                        dp = self.DP_CHARGE_PER_SELL
                         slip = gross_sell_val * slippage_pct
 
                         friction_total = stt + turnover_chg + dp + slip
@@ -328,7 +285,6 @@ class BacktestEngine:
                         total_turnover_fees += turnover_chg
                         total_slippage_cost += slip
 
-                        # Cash credit
                         cash += (net_sell_val - stt - turnover_chg - dp)
                         if target_qty == 0:
                             del holdings[sym]
@@ -344,7 +300,7 @@ class BacktestEngine:
                             "dp_charge": round(dp, 2)
                         })
 
-                # 4c. Execute BUYS with available cash at next session open
+                # Execute BUYS with available cash at T+1 open
                 for sym in target_symbols:
                     price_info = price_map.get((sym, exec_date))
                     if price_info and price_info.get("open") is not None and float(price_info["open"]) > 0:
@@ -366,7 +322,6 @@ class BacktestEngine:
                         cost_per_share = exec_buy_price * (1.0 + self.STT_BUY_RATE + self.EXCHANGE_TURNOVER_RATE)
                         shares_to_buy = math.floor(alloc_diff / cost_per_share) if cost_per_share > 0 else 0
 
-                        # Ensure cash covers
                         while shares_to_buy > 0 and (shares_to_buy * cost_per_share) > cash:
                             shares_to_buy -= 1
 
@@ -396,38 +351,82 @@ class BacktestEngine:
                                 "stt": round(stt, 2)
                             })
 
-                # Log rebalance audit
                 period_ret = ((total_nav / prev_rebalance_value) - 1.0) * 100.0 if prev_rebalance_value > 0 else 0.0
                 prev_rebalance_value = total_nav
 
                 stocks_held_summary = []
                 for s, q in holdings.items():
-                    c_price = (price_map.get((s, date)) or {}).get("close", 0.0)
-                    pos_val = q * c_price
+                    c_price = (price_map.get((s, exec_date)) or {}).get("open") or (price_map.get((s, exec_date)) or {}).get("close", 0.0)
+                    pos_val = q * float(c_price)
                     stocks_held_summary.append({
                         "symbol": s,
                         "shares": q,
-                        "price": round(c_price, 2),
+                        "price": round(float(c_price), 2),
                         "position_value": round(pos_val, 2),
                         "weight_pct": round((pos_val / total_nav) * 100.0, 2) if total_nav > 0 else 0.0
                     })
 
                 rebalance_records.append({
-                    "rebalance_date": date,
+                    "rebalance_date": decision_date,
                     "execution_date": exec_date,
                     "portfolio_value": round(total_nav, 2),
                     "cash_balance": round(cash, 2),
                     "friction_inr": round(reb_friction, 2),
-                    "stt_inr": round(total_stt_paid, 2),
-                    "dp_charges_inr": round(total_dp_paid, 2),
-                    "turnover_charges_inr": round(total_turnover_fees, 2),
-                    "slippage_drag_inr": round(total_slippage_cost, 2),
+                    "stt_inr": round(total_stt_paid - prev_stt, 2),
+                    "dp_charges_inr": round(total_dp_paid - prev_dp, 2),
+                    "turnover_charges_inr": round(total_turnover_fees - prev_t_fees, 2),
+                    "slippage_drag_inr": round(total_slippage_cost - prev_slip, 2),
                     "turnover_traded_inr": round(reb_turnover, 2),
                     "period_net_return_pct": round(period_ret, 2),
                     "stocks_held": stocks_held_summary,
                     "buys": buys_log,
                     "sells": sells_log
                 })
+
+            is_rebalance_day = (date in rebalance_dates)
+
+            # Rebalance decision on `date`, queued for T+1 open execution
+            if is_rebalance_day and idx + 1 < len(trading_dates):
+                screen_criteria = {
+                    "max_debt_to_equity": 0.5,
+                    "min_roe_pct": 15.0,
+                    "price_above_sma200": True,
+                    "exclude_sectors": ["Financial Services"]
+                }
+                screen_df = self.screener.screen(
+                    as_of_date=date,
+                    criteria=screen_criteria,
+                    include_watchlists=True
+                )
+
+                active_pit_symbols = set(self.db.get_pit_active_symbols(date))
+                if active_pit_symbols and not screen_df.empty:
+                    screen_df = screen_df[screen_df["symbol"].isin(active_pit_symbols)]
+
+                if not screen_df.empty:
+                    top_candidates = screen_df.head(top_n).copy()
+                    target_symbols = top_candidates["symbol"].tolist()
+                else:
+                    top_candidates = pd.DataFrame()
+                    target_symbols = []
+
+                target_weights: Dict[str, float] = {}
+                if not top_candidates.empty:
+                    k = len(top_candidates)
+                    if weighting_mode == "INVERSE_VOLATILITY":
+                        inv_vols = []
+                        for _, row in top_candidates.iterrows():
+                            vol = row.get("volatility_annualized")
+                            vol_val = float(vol) if (vol is not None and not np.isnan(vol)) else 0.30
+                            inv_vols.append(1.0 / max(vol_val, 0.05))
+                        total_inv = sum(inv_vols)
+                        for sym, iv in zip(target_symbols, inv_vols):
+                            target_weights[sym] = iv / total_inv if total_inv > 0 else (1.0 / k)
+                    else:
+                        for sym in target_symbols:
+                            target_weights[sym] = 1.0 / k
+
+                pending_rebalance = (date, target_symbols, target_weights)
 
             # 4d. End-of-Day Valuation (P0-02: Never value held stock at 0.0 on missing bar)
             daily_stock_val = 0.0

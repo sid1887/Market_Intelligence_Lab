@@ -345,7 +345,7 @@ class WalkForwardMLTrainer:
             base_sent = df["symbol"].map(sent_map).fillna(50.0)
         except Exception as e:
             logger.debug(f"Sentiment daemon fallback: {e}")
-            base_sent = 50.0 + ((df["symbol"].apply(lambda s: abs(hash(s)) % 100) - 50) / 5.0)
+            base_sent = 50.0
 
         # Dynamic sentiment combining sector baseline with 5D return momentum
         df["news_sentiment_7d"] = base_sent + (df["ret_5d"].fillna(0.0) * 45.0)
@@ -492,10 +492,10 @@ class WalkForwardMLTrainer:
                     y_pred = model_inst.predict(X_test)
                     total_samples += len(test_df)
 
-                    # Accumulate feature weights/importances
+                    # Accumulate signed feature weights (preserve negative protective weights!)
                     if hasattr(model_inst, "coef_"):
-                        coefs = np.abs(model_inst.coef_)
-                        s = coefs.sum()
+                        coefs = np.asarray(model_inst.coef_, dtype=np.float64).ravel()
+                        s = float(np.sum(np.abs(coefs)))
                         if s > 0:
                             feature_importances_accum += (coefs / s)
                     elif hasattr(model_inst, "feature_importances_"):
@@ -874,7 +874,7 @@ class WalkForwardMLTrainer:
             "tactical_20d": ret_20d / vol,
             "trend_60d": ret_60d / vol,
             "structural_200d": (close - sma200) / max(sma200, 1.0),
-            "rsi_regime": (100.0 - abs(rsi_14 - 62.0) * 2.0) / 100.0,
+            "rsi_regime": 100.0 - abs(rsi_14 - 62.0) * 2.0,
             "low_vol_quality": min(1.0 / vol, 10.0) / 5.0,
             "volume_accumulation": ret_5d * np.sign(ret_5d),
             "relative_strength_nifty": ret_20d - nifty_20d,
@@ -1543,23 +1543,30 @@ class TwoStageTournamentRunner:
 
         try:
             with self.db.get_connection() as conn:
-                # Registry validation_ic: use candidate rank IC / DSR proxy rather than hardcoded 0.035
+                if status == "CHAMPION":
+                    conn.execute(
+                        "UPDATE model_registry SET status = 'RETIRED' WHERE status = 'CHAMPION' AND COALESCE(target_horizon_days, 20) = ?",
+                        (self.horizon_days,),
+                    )
                 reg_ic = float(champ.get("rank_ic", champ.get("dsr_metrics", {}).get("estimated_sharpe", 0.0)))
+                art_path = str(champ.get("artifact_path") or self.summary_path)
+                train_start = str(summary.get("train_start") or "")
+                train_end = str(summary.get("train_end") or "")
                 conn.execute("""
                     INSERT OR REPLACE INTO model_registry (
                         model_id, model_name, model_version, task_type, status,
                         artifact_path, artifact_hash, train_start, train_end,
                         metrics_json, approved_by, rollback_model_id, created_at,
                         metric_validity, validation_ic, validation_sharpe, target_horizon_days
-                    ) VALUES (?, ?, 'v2.0', 'RANKING_AND_CLASSIFICATION', ?, ?, ?, ?, ?, ?, 'MIL_AUTO_TOURNAMENT', NULL, ?, 'VALID', ?, ?, ?)
+                    ) VALUES (?, ?, 'v3.0', 'RANKING_AND_CLASSIFICATION', ?, ?, ?, ?, ?, ?, 'MIL_AUTO_TOURNAMENT', NULL, ?, 'VALID', ?, ?, ?)
                 """, (
                     run_id,
                     champ["candidate_name"],
                     status,
-                    str(self.summary_path),
+                    art_path,
                     f"hash_{run_id[:8]}",
-                    "2020-01-01",
-                    "2026-11-20",
+                    train_start,
+                    train_end,
                     json.dumps(summary, default=str),
                     now_iso,
                     round(reg_ic, 4),

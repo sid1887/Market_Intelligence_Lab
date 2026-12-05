@@ -684,6 +684,7 @@ export default function CopilotDrawer({
   }, []);
 
   const runDeliberationRef = useRef<(customPrompt?: string) => Promise<void>>();
+  const pendingInitialPromptRef = useRef<string | null>(null);
 
   // Subscribe to mil:open-copilot event
   useEffect(() => {
@@ -693,7 +694,11 @@ export default function CopilotDrawer({
         setInternalSymbol(payload.symbol);
       }
       if (payload?.initialPrompt) {
-        void runDeliberationRef.current?.(payload.initialPrompt);
+        if (runDeliberationRef.current) {
+          void runDeliberationRef.current(payload.initialPrompt);
+        } else {
+          pendingInitialPromptRef.current = payload.initialPrompt;
+        }
       }
     });
     return unsub;
@@ -1074,13 +1079,13 @@ export default function CopilotDrawer({
           stage: "complete",
           statusText: "Analysis complete."
         }));
-      } else if (streamJudge.trim() || state.bullText || state.bearText) {
-        // 3-Agent committee debate: kept in active accordion cards, not duplicated into chatHistory
-        setState(prev => ({
-          ...prev,
-          stage: "complete",
-          statusText: "Deliberation complete."
-        }));
+      } else {
+        // 3-Agent committee debate: check live prev state cleanly (avoid stale async closure!)
+        setState(prev =>
+          streamJudge.trim() || prev.bullText || prev.bearText
+            ? { ...prev, stage: "complete", statusText: "Deliberation complete." }
+            : prev
+        );
       }
     } catch (err: unknown) {
       if ((err as Error)?.name === "AbortError") {
@@ -1170,6 +1175,15 @@ export default function CopilotDrawer({
       abortControllerRef.current = null;
     }
   };
+
+  useEffect(() => {
+    runDeliberationRef.current = runDeliberation;
+    if (pendingInitialPromptRef.current) {
+      const queued = pendingInitialPromptRef.current;
+      pendingInitialPromptRef.current = null;
+      void runDeliberation(queued);
+    }
+  });
 
   const toggleSection = (section: "bull" | "bear" | "judge") => {
     setExpandedSections(prev => ({ ...prev, [section]: !prev[section] }));

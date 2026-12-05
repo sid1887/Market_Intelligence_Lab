@@ -249,18 +249,28 @@ class DatabaseScrubber:
                 try:
                     import yfinance as yf
                     ticker = sym + ".NS"
-                    df = yf.download(ticker, period="1mo", progress=False, auto_adjust=True)
+                    df = yf.download(ticker, period="1mo", progress=False, auto_adjust=False)
                     if df is not None and not df.empty:
                         inserted = 0
                         for idx_date, row in df.iterrows():
                             d_str = idx_date.strftime("%Y-%m-%d")
                             if d_str > last_d:
                                 conn.execute("""
-                                    INSERT OR REPLACE INTO ohlcv_daily (
+                                    INSERT INTO ohlcv_daily (
                                         symbol, trading_date, open, high, low, close, volume,
                                         series, source, provenance_class, is_synthetic,
                                         is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'EQ', 'YFINANCE_BACKFILL', 'EXCHANGE_OFFICIAL', 0, 1, 1, 1)
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'EQ', 'YFINANCE_BACKFILL', 'VERIFIED', 0, 1, 1, 1)
+                                    ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
+                                        open = excluded.open,
+                                        high = excluded.high,
+                                        low = excluded.low,
+                                        close = excluded.close,
+                                        volume = excluded.volume,
+                                        adj_close = COALESCE(ohlcv_daily.adj_close, excluded.adj_close),
+                                        delivery_qty = COALESCE(ohlcv_daily.delivery_qty, excluded.delivery_qty),
+                                        source = excluded.source,
+                                        provenance_class = excluded.provenance_class
                                 """, (
                                     sym, d_str,
                                     round(float(row["Open"]), 2),

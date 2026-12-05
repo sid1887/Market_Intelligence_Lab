@@ -65,20 +65,20 @@ def purge_and_embargo(
     test_mask = (df["trading_date"] >= test_start_date) & (df["trading_date"] <= test_end_date)
     test_df = df[test_mask].copy()
 
-    # Training candidates: strictly before test_start_date (expanding window)
-    train_candidate_mask = df["trading_date"] < test_start_date
+    # Training candidates: strictly outside test window, enforcing BOTH purge (before test_start) and embargo (after test_end)
+    train_candidate_mask = (df["trading_date"] < test_start_date)
     train_df = df[train_candidate_mask].copy()
 
-    if calendar and horizon_sessions > 0:
+    if calendar and (horizon_sessions > 0 or embargo_sessions > 0):
         date_to_idx = {d: i for i, d in enumerate(calendar)}
         if test_start_date in date_to_idx:
             test_start_idx = date_to_idx[test_start_date]
-            # Drop any train date where idx + horizon_sessions >= test_start_idx
+            test_end_idx = date_to_idx.get(test_end_date, test_start_idx)
             valid_train_dates = set()
             for d in train_df["trading_date"].unique():
                 if d in date_to_idx:
                     d_idx = date_to_idx[d]
-                    if (d_idx + horizon_sessions) < test_start_idx:
+                    if (d_idx + horizon_sessions) < test_start_idx or d_idx > (test_end_idx + embargo_sessions):
                         valid_train_dates.add(d)
             train_df = train_df[train_df["trading_date"].isin(valid_train_dates)].copy()
 

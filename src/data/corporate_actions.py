@@ -232,18 +232,27 @@ class CorporateActionsManager:
             raise ValueError(f"ratio_to must be strictly positive, got {ratio_to}")
 
         split_multiplier = r_to / r_from
+        act_cat = "CAPITAL_ACTION" if act_type in ("SPLIT", "BONUS") else "DIVIDEND"
         act_id = action_id or f"ca_{sym}_{ex_date.replace('-', '')}_{act_type.lower()}_{uuid.uuid4().hex[:6]}"
         now_iso = datetime.now(timezone.utc).isoformat()
 
         with self.db.get_connection() as conn:
             conn.execute("""
-                INSERT OR REPLACE INTO corporate_action_adjustments (
-                    action_id, symbol, ex_date, record_date, action_type,
+                INSERT INTO corporate_action_adjustments (
+                    action_id, symbol, ex_date, record_date, action_type, action_category,
                     ratio_from, ratio_to, split_multiplier, is_applied,
                     source, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol, ex_date, action_category) DO UPDATE SET
+                    record_date = excluded.record_date,
+                    action_type = excluded.action_type,
+                    ratio_from = excluded.ratio_from,
+                    ratio_to = excluded.ratio_to,
+                    split_multiplier = excluded.split_multiplier,
+                    is_applied = excluded.is_applied,
+                    source = excluded.source
             """, (
-                act_id, sym, ex_date, record_date, act_type,
+                act_id, sym, ex_date, record_date, act_type, act_cat,
                 r_from, r_to, split_multiplier, is_applied,
                 source, now_iso
             ))
@@ -543,7 +552,7 @@ class CorporateActionsManager:
                 updates.append((adj_close, sym, dt))
 
             conn.executemany(
-                "UPDATE factors_daily SET adj_close = ? WHERE symbol = ? AND trading_date = ?",
+                "UPDATE quant_factors_daily SET adj_close_cache = ? WHERE symbol = ? AND trading_date = ?",
                 updates
             )
             conn.commit()

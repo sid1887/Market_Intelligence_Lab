@@ -12,8 +12,11 @@ env/
 
 # Environment & Secrets
 .env
-.env.*
-!.env.example
+config/.local_tradebook.key
+.env
+config/.local_tradebook.key.*
+!.env
+config/.local_tradebook.key.example
 
 # VAPID Keys & Push Secrets & PEM/ENC
 data/vapid.json
@@ -65,3 +68,7 @@ mil_context_bundle.txt
 # Encrypted Tradebook Records (PII-free, server encrypted)
 data/secure/
 data/secure/*.enc
+
+# Local environment secrets & 15Y local archive
+.env
+data/archive/*.milz

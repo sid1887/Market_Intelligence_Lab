@@ -24,10 +24,10 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: "pip"
 
       - name: Install Fast Worker Dependencies
@@ -42,8 +42,7 @@ jobs:
           INTERNAL_SYNC_TOKEN: ${{ secrets.MIL_INTERNAL_SYNC_SECRET || secrets.INTERNAL_SYNC_TOKEN }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python scripts/run_phase3_tournament.py --horizon 20 --n-splits 6 --n-test-splits 2 --feature-set alpha_v3_multimodal
-          python scripts/cloud_worker.py --mode ml
+          python scripts/run_alpha_v3_tournament.py
           python -c '
           import json
           with open("data/models/tournament_summary.json") as f:

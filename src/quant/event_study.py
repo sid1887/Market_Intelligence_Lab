@@ -225,16 +225,17 @@ class EventStudyEngine:
             ar = r_s - expected_ret
             ar_by_offset[offset] = ar
 
-        # Cumulative Abnormal Returns
+        # Cumulative Abnormal Returns with Campbell-Lo-MacKinlay estimation-window variance
+        l1_est = max(len(est_s_rets), 30)
         car_short = sum(ar_by_offset.get(k, 0.0) for k in range(event_window_short[0], event_window_short[1] + 1))
         len_short = event_window_short[1] - event_window_short[0] + 1
-        var_car_short = len_short * (s_e ** 2)
+        var_car_short = (len_short * (s_e ** 2)) * (1.0 + (len_short / float(l1_est)))
         se_car_short = math.sqrt(var_car_short) if var_car_short > 0 else 1e-6
         t_stat_short = car_short / se_car_short
 
         car_drift = sum(ar_by_offset.get(k, 0.0) for k in range(event_window_drift[0], event_window_drift[1] + 1))
         len_drift = event_window_drift[1] - event_window_drift[0] + 1
-        var_car_drift = len_drift * (s_e ** 2)
+        var_car_drift = (len_drift * (s_e ** 2)) * (1.0 + (len_drift / float(l1_est)))
         se_car_drift = math.sqrt(var_car_drift) if var_car_drift > 0 else 1e-6
         t_stat_drift = car_drift / se_car_drift
 

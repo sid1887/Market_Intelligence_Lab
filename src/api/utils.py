@@ -38,18 +38,9 @@ def get_db_connection():
     Applies WAL performance PRAGMAs (busy_timeout, cache_size, mmap, query_only).
     Does not block concurrent writes or reader transactions.
     """
-    abs_path = os.path.abspath(DATABASE_PATH)
-    conn = sqlite3.connect(f"file:{abs_path}?mode=ro", uri=True, timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000;")
-    conn.execute("PRAGMA cache_size = -32000;")
-    conn.execute("PRAGMA mmap_size = 134217728;")
-    conn.execute("PRAGMA temp_store = MEMORY;")
-    conn.execute("PRAGMA query_only = ON;")
-    try:
+    from src.storage.database import DatabaseManager
+    with DatabaseManager(DATABASE_PATH).get_readonly_connection() as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 def get_write_db_connection():

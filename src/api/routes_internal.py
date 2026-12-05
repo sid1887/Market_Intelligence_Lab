@@ -42,7 +42,20 @@ router = APIRouter(prefix="/internal", tags=["Internal Sync Bridge"])
 
 _internal_attempt_counts: Dict[str, List[float]] = defaultdict(list)
 INTERNAL_RATE_LIMIT_WINDOW: float = 60.0   # seconds
-INTERNAL_RATE_LIMIT_MAX: int = 30         # attempts per window
+INTERNAL_RATE_LIMIT_MAX: int = 30          # failed auth attempts per window
+INTERNAL_MAX_TRACKED_IPS: int = 1024
+
+
+def _prune_rate_limit_map(now: float) -> None:
+    stale_ips = [
+        ip for ip, ts_list in _internal_attempt_counts.items()
+        if not ts_list or (now - ts_list[-1] >= INTERNAL_RATE_LIMIT_WINDOW)
+    ]
+    for ip in stale_ips:
+        _internal_attempt_counts.pop(ip, None)
+    if len(_internal_attempt_counts) > INTERNAL_MAX_TRACKED_IPS:
+        for ip in list(_internal_attempt_counts.keys())[: len(_internal_attempt_counts) - INTERNAL_MAX_TRACKED_IPS]:
+            _internal_attempt_counts.pop(ip, None)
 
 
 def verify_internal_token(
@@ -51,24 +64,25 @@ def verify_internal_token(
     x_internal_sync_secret: Optional[str] = Header(None, alias="X-Internal-Sync-Secret"),
 ) -> bool:
     """
-    Constant-time token validation for internal bridge endpoints with IP rate-limiting.
+    Constant-time token validation for internal bridge endpoints with IP failure rate-limiting.
     Reads MIL_INTERNAL_SYNC_SECRET or INTERNAL_SYNC_TOKEN from environment.
     Accepts X-Internal-Token or X-Internal-Sync-Secret headers.
     """
     client_ip = request.client.host if (request and request.client) else "unknown"
     now = time.time()
-    attempts = _internal_attempt_counts[client_ip]
-    _internal_attempt_counts[client_ip] = [t for t in attempts if now - t < INTERNAL_RATE_LIMIT_WINDOW]
-    if len(_internal_attempt_counts[client_ip]) >= INTERNAL_RATE_LIMIT_MAX:
-        logger.warning(f"[INTERNAL-SYNC] Rate limited client {client_ip}: too many auth attempts.")
+    _prune_rate_limit_map(now)
+    attempts = [t for t in _internal_attempt_counts.get(client_ip, []) if now - t < INTERNAL_RATE_LIMIT_WINDOW]
+    _internal_attempt_counts[client_ip] = attempts
+    if len(attempts) >= INTERNAL_RATE_LIMIT_MAX:
+        logger.warning(f"[INTERNAL-SYNC] Rate limited client {client_ip}: too many failed auth attempts.")
         raise HTTPException(
             status_code=429,
             detail="Too many authentication attempts on internal sync endpoints."
         )
-    _internal_attempt_counts[client_ip].append(now)
 
     expected_token = (os.getenv("MIL_INTERNAL_SYNC_SECRET") or os.getenv("INTERNAL_SYNC_TOKEN", "")).strip()
     if not expected_token:
+        _internal_attempt_counts[client_ip].append(now)
         logger.warning("[INTERNAL-SYNC] Rejected: Neither MIL_INTERNAL_SYNC_SECRET nor INTERNAL_SYNC_TOKEN is configured on this server.")
         raise HTTPException(
             status_code=401,
@@ -76,15 +90,9 @@ def verify_internal_token(
         )
 
     provided_token = (x_internal_sync_secret or x_internal_token or "").strip()
-    if not provided_token:
-        logger.warning("[INTERNAL-SYNC] Rejected: Missing X-Internal-Token / X-Internal-Sync-Secret header.")
-        raise HTTPException(
-            status_code=401,
-            detail="Unauthorized: Missing X-Internal-Token / X-Internal-Sync-Secret header."
-        )
-
-    if not hmac.compare_digest(provided_token, expected_token):
-        logger.warning("[INTERNAL-SYNC] Rejected: Invalid internal sync token value.")
+    if not provided_token or not hmac.compare_digest(provided_token.encode("utf-8"), expected_token.encode("utf-8")):
+        _internal_attempt_counts[client_ip].append(now)
+        logger.warning("[INTERNAL-SYNC] Rejected: Invalid or missing X-Internal-Token / X-Internal-Sync-Secret header.")
         raise HTTPException(
             status_code=401,
             detail="Unauthorized: Invalid internal sync token."

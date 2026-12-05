@@ -328,8 +328,9 @@ class NewsSentimentDaemon:
         for sym, _, sec in sec_rows:
             resolved_sec = self._curated_sector_map.get(sym) or (sec if sec not in ("Equities", "Unclassified", None) else None)
             if not resolved_sec:
-                # Deterministic sector hash assignment for non-curated small-caps
-                resolved_sec = SECTOR_FALLBACK_LIST[abs(hash(sym)) % len(SECTOR_FALLBACK_LIST)]
+                import zlib
+                # Deterministic sector assignment for non-curated small-caps
+                resolved_sec = SECTOR_FALLBACK_LIST[zlib.crc32(sym.encode("utf-8")) % len(SECTOR_FALLBACK_LIST)]
             symbol_sector_map[sym] = resolved_sec
 
             if sym in symbol_scores:
@@ -365,8 +366,9 @@ class NewsSentimentDaemon:
             else:
                 # Hierarchical Sector Imputation
                 sec_base = sector_imputed_scores.get(sec, 50.0)
-                # Apply small deterministic micro-dispersion (-4 to +4) to reflect cross-sectional idiosyncrasy
-                micro_dispersion = round(((abs(hash(sym)) % 100) - 50) / 12.5, 2)
+                # Apply small deterministic dispersion (-4 to +4) without Python hash()
+                import zlib
+                micro_dispersion = round(((zlib.crc32(sym.encode("utf-8")) % 100) - 50) / 12.5, 2)
                 imputed_score = round(np.clip(sec_base + micro_dispersion, 10.0, 95.0), 2)
                 universe_sentiment[sym] = {
                     "symbol": sym,

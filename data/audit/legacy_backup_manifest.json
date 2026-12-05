@@ -1,0 +1,49 @@
+{
+  "archived_deleted_backups": [
+    {
+      "path": "data/market_lab_audit_snapshot.db",
+      "size_bytes": 228786176,
+      "sha256": "cd7df7884f47a9e42a9cbfaace8157876f8ecb61653c85f1cdc92c3e99eae453"
+    },
+    {
+      "path": "data/market_lab_backup_20261106_181940.db",
+      "size_bytes": 228786176,
+      "sha256": "de9b3c3a65a46746e1118bc75e1848aa06eebb2b914e2705840bc3775bdb622b"
+    },
+    {
+      "path": "data/market_lab_backup_p0_hardening_20261106_193903.db",
+      "size_bytes": 228786176,
+      "sha256": "d1862acedadf8e2a80947f759f45720f6e23895be370d1064110d136cc68a95c"
+    },
+    {
+      "path": "data/market_lab_backup_round3_20261106_215909.db",
+      "size_bytes": 228786176,
+      "sha256": "4adad2e0b51f6de5324c487846088d342aed5195503188915de2df39a983c275"
+    },
+    {
+      "path": "data/market_lab_post_p0_snapshot.db",
+      "size_bytes": 228786176,
+      "sha256": "6fab9b8ee184dd4275ce81f1ae20f9846804046031b25a60519e758808267b31"
+    },
+    {
+      "path": "data/market_lab_post_remediation_snapshot.db",
+      "size_bytes": 228786176,
+      "sha256": "f834087ee19fb022a73218c1f43d0425c261d353377d2873943e738c3795000d"
+    },
+    {
+      "path": "data/backups/market_lab_pre_truth_audit.db",
+      "size_bytes": 228585472,
+      "sha256": "3c439c8cdf6359f285d520119818e79417d676aafc9c1e7df1ca57a320a6647f"
+    },
+    {
+      "path": "data/market_lab_pre_b3_backup.db",
+      "size_bytes": 3026944,
+      "sha256": "b4a08e480369f13aafaa76bd0da881ba5fcdd6168e87b9cd291873867ec04991"
+    },
+    {
+      "path": "data/market_lab_pre_b3_backup_20261025_220344.db",
+      "size_bytes": 3026944,
+      "sha256": "b4a08e480369f13aafaa76bd0da881ba5fcdd6168e87b9cd291873867ec04991"
+    }
+  ]
+}

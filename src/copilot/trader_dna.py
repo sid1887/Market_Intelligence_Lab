@@ -48,54 +48,8 @@ class TraderDNAEngine:
         self.memory_store = CopilotMemoryStore(db)
 
     def _ensure_tradebook_tables(self, conn) -> None:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS real_capital_ledger (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                posting_date TEXT NOT NULL,
-                credit REAL DEFAULT 0.0,
-                debit REAL DEFAULT 0.0,
-                balance REAL DEFAULT 0.0,
-                particulars TEXT,
-                voucher_no TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS real_closed_roundtrips (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                symbol TEXT NOT NULL,
-                isin TEXT,
-                scrip_name TEXT,
-                qty INTEGER NOT NULL,
-                buy_date TEXT,
-                sell_date TEXT,
-                hold_days INTEGER DEFAULT 0,
-                avg_buy_price REAL,
-                buy_value REAL,
-                avg_sell_price REAL,
-                sell_value REAL,
-                gross_pnl REAL,
-                trade_charges REAL DEFAULT 0.0,
-                dp_charge REAL DEFAULT 23.60,
-                net_pnl REAL,
-                net_return_pct REAL,
-                outcome TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS real_open_holdings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                symbol TEXT NOT NULL,
-                isin TEXT,
-                scrip_name TEXT,
-                qty INTEGER NOT NULL,
-                avg_buy_price REAL,
-                buy_value REAL,
-                closing_rate REAL,
-                current_value REAL,
-                unrealized_pnl REAL,
-                unrealized_pnl_pct REAL
-            )
-        """)
+        """Defer to canonical DatabaseManager schema migrations (0014/0019) instead of conflicting DDL."""
+        self.db.init_schema()
 
     def get_live_execution_profile(self) -> Dict[str, Any]:
         """
@@ -131,7 +85,7 @@ class TraderDNAEngine:
             loss_count = len(losers)
             win_rate_pct = round((win_count / total_trades * 100.0), 2) if total_trades > 0 else 0.0
 
-            avg_ticket = round(total_buy_val / total_trades, 2) if total_trades > 0 else 1600.0
+            avg_ticket = round(total_buy_val / total_trades, 2) if total_trades > 0 else round(max(0.0, total_capital * 0.10), 2)
             avg_breakeven_pct = round(((realized_taxes + realized_dp) / (total_buy_val + 1e-6) * 100.0), 2) if total_buy_val > 0 else 1.65
 
             # Holding period & Behavioral Telemetry metrics
@@ -282,13 +236,13 @@ class TraderDNAEngine:
         entry_price: Optional[float] = None,
         target_price: Optional[float] = None,
         stop_price: Optional[float] = None,
-        budget: float = 1600.0,
+        budget: Optional[float] = None,
         price: Optional[float] = None,
         stop_loss: Optional[float] = None,
         holding_horizon_days: Optional[int] = None
     ) -> Dict[str, Any]:
         """
-        Evaluates a proposed trade ticket against the user's micro-capital constraints
+        Evaluates a proposed trade ticket against the user's capital constraints
         and strict coaching rules:
         1. Exact integer share count.
         2. Exact round-trip friction (STT + GST + ₹23.60 DP).
@@ -301,7 +255,8 @@ class TraderDNAEngine:
         stop_p = float(stop_price if stop_price is not None else (stop_loss or 0.0))
 
         profile = self.get_live_execution_profile()
-        effective_budget = min(budget, profile["max_ticket_allowed"])
+        req_budget = float(budget) if budget is not None else float(profile.get("max_ticket_allowed") or profile.get("avg_ticket_size") or 0.0)
+        effective_budget = min(req_budget, float(profile["max_ticket_allowed"])) if profile.get("max_ticket_allowed", 0.0) > 0 else req_budget
 
         shares = int(effective_budget // entry_p) if entry_p > 0 else 0
         invested = round(shares * entry_p, 2)

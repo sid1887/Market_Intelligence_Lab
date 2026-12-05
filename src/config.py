@@ -28,11 +28,17 @@ def get_settings(path: str = _DEFAULT_SETTINGS_PATH) -> Dict[str, Any]:
         "database_path": "data/market_lab.db"
     }
 
-def is_network_allowed(path: str = _DEFAULT_SETTINGS_PATH) -> bool:
+def is_network_allowed(path: str = _DEFAULT_SETTINGS_PATH, allow_worker_env: bool = True) -> bool:
     """
-    Enforces strict fail-closed network access check.
-    Both offline_mode must be False AND network_access_enabled must be True.
+    Enforces strict fail-closed network access policy:
+      1. If MIL_OFFLINE_TEST_MODE=1 -> ALWAYS False (hermetic pytest guarantee).
+      2. If allow_worker_env and MIL_ALLOW_LIVE_INGEST=1 -> True (explicit worker/CLI override).
+      3. Otherwise fails closed if offline_mode=True or network_access_enabled!=True.
     """
+    if os.getenv("MIL_OFFLINE_TEST_MODE", "").strip() == "1":
+        return False
+    if allow_worker_env and os.getenv("MIL_ALLOW_LIVE_INGEST", "").strip() == "1":
+        return True
     cfg = get_settings(path)
     if cfg.get("offline_mode", True) is True:
         return False

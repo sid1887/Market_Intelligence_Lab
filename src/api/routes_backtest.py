@@ -9,11 +9,12 @@ import logging
 from typing import Dict, Any, List, Optional
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, HTTPException, Query, Body
+from fastapi import APIRouter, HTTPException, Query, Body, Depends
 from pydantic import BaseModel, Field
 
 from src.storage.database import DatabaseManager
 from src.api.utils import DATABASE_PATH, sanitize_for_json
+from src.api.security import verify_ui_session_or_api_key
 from src.quant.portfolio_backtester import PortfolioBacktester
 
 logger = logging.getLogger("MIL.BacktestAPI")
@@ -92,7 +93,10 @@ def get_backtest_presets():
 
 @router.post("/run")
 @router.post("/portfolio")
-def run_portfolio_backtest(req: PortfolioBacktestRequest = Body(...)):
+def run_portfolio_backtest(
+    req: PortfolioBacktestRequest = Body(...),
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
     """
     Executes walk-forward systematic portfolio simulation and returns
     full tearsheet risk metrics, dual equity curves, underwater drawdown series,
@@ -124,7 +128,10 @@ def run_portfolio_backtest(req: PortfolioBacktestRequest = Body(...)):
 
 
 @router.post("/compare")
-def compare_multi_stock(req: MultiStockCompareRequest = Body(...)):
+def compare_multi_stock(
+    req: MultiStockCompareRequest = Body(...),
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
     """
     Executes institutional cross-sectional comparison across multiple equities:
     - Total-Return (adj_close) Base-100 normalized equity curves + Underwater Drawdown %

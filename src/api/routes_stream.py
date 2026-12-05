@@ -180,3 +180,23 @@ async def stream_platform_events(
             "X-Accel-Buffering": "no"
         }
     )
+
+
+@router.get("/poll")
+async def poll_events(
+    since_id: int = Query(0, ge=0),
+    job_id: Optional[str] = Query(None),
+) -> Dict[str, Any]:
+    """
+    Hybrid cursor-poll endpoint for Vercel edge / restricted SSE proxies.
+    Returns durable events with event_id > since_id plus latest telemetry snapshot.
+    """
+    db = get_db()
+    events = await asyncio.to_thread(fetch_events_slice, db, since_id, job_id)
+    next_cursor = max((int(ev.get("event_id", 0)) for ev in events), default=since_id)
+    telemetry = await asyncio.to_thread(fetch_macro_telemetry_snapshot, db) if job_id is None else None
+    return {
+        "events": events,
+        "next_cursor": next_cursor,
+        "telemetry": telemetry,
+    }

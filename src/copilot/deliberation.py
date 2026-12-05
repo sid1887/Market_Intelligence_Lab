@@ -1275,12 +1275,19 @@ class MultiAgentDeliberationEngine:
             if avail_cap <= 0:
                 avail_cap = 5000.0
 
+            ml_fc = context.get("ml_forecast") or {}
+            try:
+                live_meta_prob = float(ml_fc.get("prob_outperform") or ml_fc.get("calibrated_meta_prob") or 0.55)
+            except (TypeError, ValueError):
+                live_meta_prob = 0.55
+            live_meta_prob = max(0.05, min(0.95, live_meta_prob))
+
             sizer_res = self.position_sizer.solve_position_size(
                 capital=avail_cap,
                 entry_price=price,
                 stop_loss=stop,
                 target_price=target,
-                meta_prob=0.60,
+                meta_prob=live_meta_prob,
                 candidate_symbol=sym,
                 open_positions=open_holdings,
                 custom_size_multiplier=profile.get("size_multiplier", 1.0)
@@ -1300,6 +1307,7 @@ class MultiAgentDeliberationEngine:
         except Exception as gate_err:
             logger.debug(f"[LLM_JUDGE] Hard veto evaluation non-fatal error: {gate_err}")
 
+        can_trade_final = len(hard_vetoes) == 0
         if hard_vetoes:
             verdict = "ABSTAIN"
             conviction = min(conviction, 25)
@@ -1315,9 +1323,13 @@ class MultiAgentDeliberationEngine:
             "conviction_score": conviction,
             "target_price": target,
             "stop_loss": stop,
+            "can_trade": can_trade_final,
+            "hard_veto_reasons": hard_vetoes,
             "hard_vetoes": hard_vetoes,
             "position_sizing": sizer_res.__dict__ if sizer_res else None,
-            "coaching": eval_res
+            "trader_dna_eval": eval_res or {},
+            "coaching": eval_res,
+            "calibrated_meta_prob": live_meta_prob if "live_meta_prob" in locals() else None,
         }
 
     def _generate_deterministic_bull(self, ctx: Dict[str, Any]) -> str:

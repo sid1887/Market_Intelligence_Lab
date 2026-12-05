@@ -1270,6 +1270,549 @@ def _migration_0016(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _migration_0017(conn: sqlite3.Connection) -> None:
+    """
+    Phase 1 Consolidation & Compaction:
+      1. Tags ETFs via instrument_type='ETF', removes offline_multi_regime_generator synthetic rows.
+      2. Deduplicates corporate_action_adjustments on (symbol, ex_date, action_category).
+      3. Rebuilds ohlcv_daily & quant_factors_daily as clustered WITHOUT ROWID tables.
+      4. Consolidates physical factors_daily into quant_factors_daily + read-only SQL VIEW.
+      5. Drops redundant/duplicate indexes & sets PRAGMA user_version = 17.
+    """
+    def _table_exists(name: str) -> bool:
+        return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    def _cols(name: str) -> set[str]:
+        return {r[1] for r in conn.execute(f"PRAGMA table_info('{name}')").fetchall()}
+
+    # 1. securities_master taxonomy
+    if _table_exists("securities_master"):
+        sm_cols = _cols("securities_master")
+        for col_name, col_type in [
+            ("instrument_type", "TEXT NOT NULL DEFAULT 'EQ'"),
+            ("basic_industry", "TEXT"),
+            ("face_value", "REAL"),
+            ("paid_up_shares", "REAL"),
+        ]:
+            if col_name not in sm_cols:
+                conn.execute(f"ALTER TABLE securities_master ADD COLUMN {col_name} {col_type};")
+        conn.execute(
+            """
+            UPDATE securities_master
+            SET instrument_type = 'ETF', is_active = 0
+            WHERE UPPER(symbol) LIKE '%BEES'
+               OR UPPER(symbol) LIKE 'NIFTY%ETF%'
+               OR UPPER(symbol) LIKE 'GOLD%ETF%'
+               OR UPPER(symbol) LIKE 'LIQUID%'
+               OR UPPER(company_name) LIKE '%EXCHANGE TRADED FUND%';
+            """
+        )
+
+    # 2. Deduplicate corporate_action_adjustments cleanly
+    if _table_exists("corporate_action_adjustments"):
+        ca_cols = _cols("corporate_action_adjustments")
+        if "action_category" not in ca_cols:
+            conn.execute("ALTER TABLE corporate_action_adjustments ADD COLUMN action_category TEXT NOT NULL DEFAULT 'CAPITAL_ACTION';")
+        conn.execute(
+            """
+            UPDATE corporate_action_adjustments
+            SET action_category = CASE WHEN UPPER(action_type) = 'DIVIDEND' THEN 'DIVIDEND' ELSE 'CAPITAL_ACTION' END;
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM corporate_action_adjustments
+            WHERE rowid NOT IN (
+                SELECT MIN(rowid) FROM corporate_action_adjustments
+                GROUP BY symbol, ex_date, action_category
+            );
+            """
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_corp_action_adj_canon "
+            "ON corporate_action_adjustments(symbol, ex_date, action_category);"
+        )
+
+    # 3. Normalize FY26-03-31 string dates & quarterly metadata columns
+    if _table_exists("financial_statements_annual"):
+        fa_cols = _cols("financial_statements_annual")
+        if "fiscal_year" not in fa_cols:
+            conn.execute("ALTER TABLE financial_statements_annual ADD COLUMN fiscal_year TEXT;")
+        conn.execute(
+            """
+            UPDATE financial_statements_annual
+            SET fiscal_year = substr(period_end_date, 1, 4),
+                period_end_date = '20' || substr(period_end_date, 3, 2) || substr(period_end_date, 5)
+            WHERE period_end_date LIKE 'FY__-__-__';
+            """
+        )
+
+    if _table_exists("financial_statements_quarterly"):
+        fq_cols = _cols("financial_statements_quarterly")
+        for c_name, c_type in [
+            ("pit_provenance", "TEXT DEFAULT 'LEGACY_IMPORT'"),
+            ("reporting_basis", "TEXT DEFAULT 'CONSOLIDATED'"),
+            ("is_carry_forward_duplicate", "INTEGER NOT NULL DEFAULT 0"),
+            ("shares_outstanding", "REAL"),
+            ("cash_and_equivalents", "REAL"),
+        ]:
+            if c_name not in fq_cols:
+                conn.execute(f"ALTER TABLE financial_statements_quarterly ADD COLUMN {c_name} {c_type};")
+
+    # 4. Rebuild ohlcv_daily as WITHOUT ROWID with lean partial indexes
+    if _table_exists("ohlcv_daily"):
+        conn.execute("DELETE FROM ohlcv_daily WHERE source = 'offline_multi_regime_generator';")
+        o_cols = _cols("ohlcv_daily")
+        if "price_basis" not in o_cols:
+            conn.execute("ALTER TABLE ohlcv_daily ADD COLUMN price_basis TEXT NOT NULL DEFAULT 'RAW_EXCHANGE';")
+        if "adj_factor_cum" not in o_cols:
+            conn.execute("ALTER TABLE ohlcv_daily ADD COLUMN adj_factor_cum REAL DEFAULT 1.0;")
+
+        conn.execute("DROP TABLE IF EXISTS ohlcv_daily_v2;")
+        conn.execute(
+            """
+            CREATE TABLE ohlcv_daily_v2 (
+                symbol TEXT NOT NULL,
+                trading_date TEXT NOT NULL,
+                series TEXT NOT NULL DEFAULT 'EQ',
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                adj_close REAL,
+                adj_factor_cum REAL DEFAULT 1.0,
+                volume INTEGER NOT NULL DEFAULT 0,
+                turnover REAL,
+                delivery_qty INTEGER,
+                trades_count INTEGER,
+                ltp REAL,
+                prev_close REAL,
+                price_basis TEXT NOT NULL DEFAULT 'RAW_EXCHANGE',
+                source TEXT NOT NULL DEFAULT 'yfinance',
+                provenance_class TEXT NOT NULL DEFAULT 'DELAYED_VENDOR',
+                data_status TEXT NOT NULL DEFAULT 'final_settled',
+                is_synthetic INTEGER NOT NULL DEFAULT 0,
+                is_eligible_for_live_analytics INTEGER NOT NULL DEFAULT 1,
+                is_eligible_for_backtest INTEGER NOT NULL DEFAULT 1,
+                is_eligible_for_training INTEGER NOT NULL DEFAULT 1,
+                retrieval_timestamp TEXT,
+                created_at TEXT,
+                PRIMARY KEY (symbol, trading_date, series)
+            ) WITHOUT ROWID;
+            """
+        )
+        o_cols = _cols("ohlcv_daily")
+        def _ocol(col: str, default: str = "NULL") -> str:
+            return f"o.{col}" if col in o_cols else default
+
+        # Preserve only EQ/BE/SM rows belonging to non-ETF securities
+        conn.execute(
+            f"""
+            INSERT INTO ohlcv_daily_v2 (
+                symbol, trading_date, series, open, high, low, close, adj_close, adj_factor_cum,
+                volume, turnover, delivery_qty, trades_count, ltp, prev_close, price_basis,
+                source, provenance_class, data_status, is_synthetic, is_eligible_for_live_analytics,
+                is_eligible_for_backtest, is_eligible_for_training,
+                retrieval_timestamp, created_at
+            )
+            SELECT
+                o.symbol, o.trading_date, COALESCE({_ocol('series', "'EQ'")}, 'EQ'),
+                o.open, o.high, o.low, o.close, {_ocol('adj_close', 'o.close')},
+                COALESCE({_ocol('adj_factor_cum', '1.0')}, 1.0),
+                COALESCE(o.volume, 0), {_ocol('turnover')}, {_ocol('delivery_qty')}, {_ocol('trades_count')},
+                {_ocol('ltp')}, {_ocol('prev_close')},
+                CASE WHEN COALESCE({_ocol('provenance_class', "''")}, '') = 'EXCHANGE_OFFICIAL' AND COALESCE({_ocol('delivery_qty', '0')}, 0) = 0
+                     THEN 'VENDOR_ADJUSTED' ELSE COALESCE({_ocol('price_basis', "'RAW_EXCHANGE'")}, 'RAW_EXCHANGE') END,
+                COALESCE({_ocol('source', "'yfinance'")}, 'yfinance'),
+                CASE WHEN COALESCE({_ocol('provenance_class', "''")}, '') = 'EXCHANGE_OFFICIAL' AND COALESCE({_ocol('delivery_qty', '0')}, 0) = 0 AND COALESCE({_ocol('trades_count', '0')}, 0) = 0
+                     THEN 'VENDOR_ADJUSTED' ELSE COALESCE({_ocol('provenance_class', "'DELAYED_VENDOR'")}, 'DELAYED_VENDOR') END,
+                COALESCE({_ocol('data_status', "'final_settled'")}, 'final_settled'),
+                COALESCE({_ocol('is_synthetic', '0')}, 0),
+                COALESCE({_ocol('is_eligible_for_live_analytics', '1')}, 1),
+                COALESCE({_ocol('is_eligible_for_backtest', '1')}, 1),
+                COALESCE({_ocol('is_eligible_for_training', '1')}, 1),
+                {_ocol('retrieval_timestamp')},
+                {_ocol('created_at')}
+            FROM ohlcv_daily o
+            LEFT JOIN securities_master s ON o.symbol = s.symbol
+            WHERE COALESCE({_ocol('is_synthetic', '0')}, 0) = 0
+              AND (s.symbol IS NULL OR COALESCE(s.instrument_type, 'EQ') IN ('EQ', 'BE', 'SM'));
+            """
+        )
+        conn.execute("DROP TABLE ohlcv_daily;")
+        conn.execute("ALTER TABLE ohlcv_daily_v2 RENAME TO ohlcv_daily;")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_eq_date_turnover ON ohlcv_daily(trading_date DESC, turnover DESC) WHERE series = 'EQ';")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ohlcv_eq_delivery ON ohlcv_daily(symbol, trading_date DESC) WHERE delivery_qty > 0;")
+
+    # 5. Merge factors_daily into WITHOUT ROWID quant_factors_daily + read-only compatibility VIEW
+    if _table_exists("quant_factors_daily"):
+        has_fd_table = _table_exists("factors_daily")
+        conn.execute("DROP TABLE IF EXISTS quant_factors_daily_v2;")
+        conn.execute(
+            """
+            CREATE TABLE quant_factors_daily_v2 (
+                symbol TEXT NOT NULL,
+                trading_date TEXT NOT NULL,
+                close_cache REAL,
+                adj_close_cache REAL,
+                sessions_available INTEGER,
+                burn_in_complete INTEGER DEFAULT 1,
+                ret_1d REAL,
+                ret_5d REAL,
+                ret_20d REAL,
+                ret_60d REAL,
+                momentum_1y REAL,
+                sma_20 REAL,
+                sma_50 REAL,
+                sma_200 REAL,
+                vol_20d_annualized REAL,
+                volatility_annualized REAL,
+                rsi_14 REAL,
+                trend_regime TEXT,
+                beta_60d_nifty REAL,
+                volume_ratio_20d REAL,
+                volume_zscore_50d REAL,
+                volume_log_zscore_50d REAL,
+                distance_52w_high REAL,
+                distance_52w_low REAL,
+                amihud_illiq_20d REAL,
+                corwin_schultz_spread REAL,
+                clv_vol_impulse_5d REAL,
+                ttm_pe REAL,
+                roe_pct REAL,
+                debt_to_equity REAL,
+                opm_pct REAL,
+                is_orphaned INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT,
+                PRIMARY KEY (symbol, trading_date)
+            ) WITHOUT ROWID;
+            """
+        )
+        qf_cols = _cols("quant_factors_daily")
+        def _qcol(col: str, fallback: str = "NULL") -> str:
+            return f"q.{col}" if col in qf_cols else fallback
+
+        if has_fd_table:
+            conn.execute(
+                f"""
+                INSERT INTO quant_factors_daily_v2 (
+                    symbol, trading_date, close_cache, adj_close_cache, sessions_available, burn_in_complete,
+                    ret_1d, ret_5d, ret_20d, momentum_1y, sma_20, sma_50, sma_200,
+                    vol_20d_annualized, volatility_annualized, rsi_14, trend_regime, beta_60d_nifty,
+                    volume_ratio_20d, volume_zscore_50d, volume_log_zscore_50d, distance_52w_high, distance_52w_low,
+                    ttm_pe, roe_pct, debt_to_equity, opm_pct, is_orphaned, updated_at
+                )
+                SELECT
+                    q.symbol, q.trading_date,
+                    COALESCE({_qcol('close_cache')}, o.close, f.close),
+                    COALESCE({_qcol('adj_close_cache')}, o.adj_close, o.close),
+                    COALESCE({_qcol('sessions_available')}, f.sessions_available),
+                    COALESCE({_qcol('burn_in_complete')}, f.burn_in_complete, 1),
+                    q.ret_1d, q.ret_5d, q.ret_20d,
+                    CASE WHEN COALESCE({_qcol('momentum_1y')}, f.momentum_1y) IS NOT NULL
+                              AND ABS(COALESCE({_qcol('momentum_1y')}, f.momentum_1y)) > 5.0
+                         THEN COALESCE({_qcol('momentum_1y')}, f.momentum_1y) / 100.0
+                         ELSE COALESCE({_qcol('momentum_1y')}, f.momentum_1y) END,
+                    q.sma_20, q.sma_50, q.sma_200,
+                    COALESCE({_qcol('vol_20d_annualized')}, q.volatility_annualized),
+                    q.volatility_annualized,
+                    COALESCE({_qcol('rsi_14')}, f.rsi_14),
+                    COALESCE({_qcol('trend_regime')}, f.trend_regime),
+                    {_qcol('beta_60d_nifty')},
+                    {_qcol('volume_ratio_20d')},
+                    {_qcol('volume_zscore_50d')},
+                    {_qcol('volume_log_zscore_50d')},
+                    {_qcol('distance_52w_high')},
+                    {_qcol('distance_52w_low')},
+                    q.ttm_pe, q.roe_pct, q.debt_to_equity, q.opm_pct,
+                    COALESCE(q.is_orphaned, 0), q.updated_at
+                FROM quant_factors_daily q
+                LEFT JOIN securities_master s ON q.symbol = s.symbol
+                LEFT JOIN ohlcv_daily o ON q.symbol = o.symbol AND q.trading_date = o.trading_date AND o.series = 'EQ'
+                LEFT JOIN factors_daily f ON q.symbol = f.symbol AND q.trading_date = f.trading_date
+                WHERE COALESCE(q.is_orphaned, 0) = 0
+                  AND (s.symbol IS NULL OR COALESCE(s.instrument_type, 'EQ') IN ('EQ', 'BE', 'SM'));
+                """
+            )
+            conn.execute("DROP TABLE factors_daily;")
+        else:
+            conn.execute(
+                f"""
+                INSERT INTO quant_factors_daily_v2 (
+                    symbol, trading_date, close_cache, adj_close_cache, sessions_available, burn_in_complete,
+                    ret_1d, ret_5d, ret_20d, momentum_1y, sma_20, sma_50, sma_200,
+                    vol_20d_annualized, volatility_annualized, rsi_14, trend_regime, beta_60d_nifty,
+                    volume_ratio_20d, volume_zscore_50d, volume_log_zscore_50d, distance_52w_high, distance_52w_low,
+                    ttm_pe, roe_pct, debt_to_equity, opm_pct, is_orphaned, updated_at
+                )
+                SELECT
+                    q.symbol, q.trading_date,
+                    {_qcol('close_cache')}, {_qcol('adj_close_cache')},
+                    {_qcol('sessions_available')}, COALESCE({_qcol('burn_in_complete')}, 1),
+                    q.ret_1d, q.ret_5d, q.ret_20d, {_qcol('momentum_1y')},
+                    q.sma_20, q.sma_50, q.sma_200,
+                    COALESCE({_qcol('vol_20d_annualized')}, q.volatility_annualized),
+                    q.volatility_annualized, {_qcol('rsi_14')}, {_qcol('trend_regime')},
+                    {_qcol('beta_60d_nifty')}, {_qcol('volume_ratio_20d')}, {_qcol('volume_zscore_50d')},
+                    {_qcol('volume_log_zscore_50d')}, {_qcol('distance_52w_high')}, {_qcol('distance_52w_low')},
+                    q.ttm_pe, q.roe_pct, q.debt_to_equity, q.opm_pct,
+                    COALESCE(q.is_orphaned, 0), q.updated_at
+                FROM quant_factors_daily q
+                WHERE COALESCE(q.is_orphaned, 0) = 0;
+                """
+            )
+
+        conn.execute("DROP TABLE quant_factors_daily;")
+        conn.execute("ALTER TABLE quant_factors_daily_v2 RENAME TO quant_factors_daily;")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_qf_pit_active ON quant_factors_daily(trading_date DESC, symbol) WHERE is_orphaned = 0;")
+
+        conn.execute("DROP VIEW IF EXISTS factors_daily;")
+        conn.execute(
+            """
+            CREATE VIEW factors_daily AS
+            SELECT
+                q.symbol, q.trading_date,
+                COALESCE(q.close_cache, o.close) AS close,
+                COALESCE(q.adj_close_cache, o.adj_close, o.close) AS adj_close,
+                o.volume, o.volume AS adj_volume,
+                q.sessions_available, q.burn_in_complete,
+                q.ret_1d, q.ret_5d, q.ret_20d, q.ret_20d AS return_20d,
+                q.sma_20, q.sma_50, q.sma_200,
+                COALESCE(q.vol_20d_annualized, q.volatility_annualized) AS volatility_20d,
+                q.volatility_annualized, q.rsi_14, q.momentum_1y, q.trend_regime, q.updated_at
+            FROM quant_factors_daily q
+            LEFT JOIN ohlcv_daily o ON q.symbol = o.symbol AND q.trading_date = o.trading_date AND o.series = 'EQ';
+            """
+        )
+
+    # 6. Drop redundant secondary-table indexes
+    for stale_idx in (
+        "idx_backtest_curve_run_date",
+        "idx_fsa_symbol_period",
+        "idx_fsq_symbol_period",
+        "idx_ca_symbol_exdate",
+        "idx_index_daily_date",
+        "idx_index_daily_name_type_date",
+        "idx_catalysts_symbol",
+        "idx_market_catalysts_sym",
+        "idx_catalysts_triggered_at",
+        "idx_real_trade_exec_uniq",
+        "idx_real_roundtrips_uniq",
+        "idx_real_dp_uniq",
+        "idx_real_cap_ledger_uniq",
+    ):
+        conn.execute(f"DROP INDEX IF EXISTS {stale_idx};")
+
+    if _table_exists("evidence_records"):
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_evidence_sym_date ON evidence_records(symbol, effective_session_date DESC);")
+
+    conn.execute("PRAGMA user_version = 17;")
+
+
+def _migration_0018(conn: sqlite3.Connection) -> None:
+    """Restore is_volume_spike_ratio and is_volume_spike_zscore on quant_factors_daily."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(quant_factors_daily)").fetchall()}
+    if "is_volume_spike_ratio" not in cols:
+        conn.execute(
+            "ALTER TABLE quant_factors_daily ADD COLUMN is_volume_spike_ratio INTEGER NOT NULL DEFAULT 0;"
+        )
+        conn.execute(
+            "UPDATE quant_factors_daily SET is_volume_spike_ratio = "
+            "CASE WHEN COALESCE(volume_ratio_20d, 0) >= 2.5 THEN 1 ELSE 0 END;"
+        )
+    if "is_volume_spike_zscore" not in cols:
+        conn.execute(
+            "ALTER TABLE quant_factors_daily ADD COLUMN is_volume_spike_zscore INTEGER NOT NULL DEFAULT 0;"
+        )
+        conn.execute(
+            "UPDATE quant_factors_daily SET is_volume_spike_zscore = "
+            "CASE WHEN COALESCE(volume_zscore_50d, 0) >= 2.5 THEN 1 ELSE 0 END;"
+        )
+    conn.execute("PRAGMA user_version = 18;")
+
+
+def _migration_0019(conn: sqlite3.Connection) -> None:
+    """Unify real_capital_ledger canonical schema & ensure unique dedup indexes exist when autoindex is absent."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS real_capital_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            transaction_type TEXT,
+            tx_date TEXT NOT NULL,
+            voucher TEXT,
+            debit REAL DEFAULT 0.0,
+            credit REAL DEFAULT 0.0,
+            running_balance REAL DEFAULT 0.0,
+            created_at TEXT DEFAULT (datetime('now'))
+        );
+        """
+    )
+    existing_idx = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+    }
+    if "sqlite_autoindex_real_trade_executions_1" not in existing_idx:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_real_trade_exec_uniq "
+            "ON real_trade_executions(order_id, trade_id, symbol, side, trade_date, qty, price);"
+        )
+    if "sqlite_autoindex_real_closed_roundtrips_1" not in existing_idx:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_real_roundtrips_uniq "
+            "ON real_closed_roundtrips(isin, symbol, buy_date, sell_date, qty, avg_buy_price, avg_sell_price);"
+        )
+    if "sqlite_autoindex_real_dp_charges_1" not in existing_idx:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_real_dp_uniq "
+            "ON real_dp_charges(isin, charge_date, qty_sold, total_charge);"
+        )
+    if "sqlite_autoindex_real_capital_ledger_1" not in existing_idx:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_real_cap_ledger_uniq "
+            "ON real_capital_ledger(transaction_type, tx_date, voucher, credit, debit);"
+        )
+    conn.execute("PRAGMA user_version = 19;")
+
+
+def _migration_0020(conn: sqlite3.Connection) -> None:
+    """Create Indian Income Tax Act FIFO Tax-Lot & Corporate Action Lot Ledger tables."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS real_tax_lots (
+            lot_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL DEFAULT 'default',
+            symbol TEXT NOT NULL,
+            isin TEXT NOT NULL,
+            acquired_date TEXT NOT NULL,
+            original_qty REAL NOT NULL,
+            remaining_qty REAL NOT NULL,
+            cost_per_share_inr REAL NOT NULL,
+            acquisition_source TEXT NOT NULL DEFAULT 'BUY',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_real_tax_lots_sym_dt ON real_tax_lots(symbol, acquired_date);"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS real_closed_lot_matches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL DEFAULT 'default',
+            buy_lot_id TEXT NOT NULL,
+            sell_exec_id TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            isin TEXT NOT NULL,
+            buy_date TEXT NOT NULL,
+            sell_date TEXT NOT NULL,
+            financial_year TEXT NOT NULL,
+            matched_qty REAL NOT NULL,
+            buy_price_inr REAL NOT NULL,
+            sell_price_inr REAL NOT NULL,
+            holding_days INTEGER NOT NULL,
+            tax_bucket TEXT NOT NULL,
+            gross_gain_inr REAL NOT NULL,
+            allocated_charges_inr REAL NOT NULL DEFAULT 0.0,
+            dp_charge_inr REAL NOT NULL DEFAULT 0.0,
+            net_gain_inr REAL NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_real_closed_lot_fy ON real_closed_lot_matches(financial_year, symbol);"
+    )
+    conn.execute("PRAGMA user_version = 20;")
+
+
+def _migration_0021(conn: sqlite3.Connection) -> None:
+    """Enforce at most ONE CHAMPION model per target_horizon_days in model_registry."""
+    # Demote fake .json / /tmp/ champion entries created by legacy TwoStageTournamentRunner
+    conn.execute(
+        """
+        UPDATE model_registry
+        SET status = 'RETIRED'
+        WHERE status = 'CHAMPION'
+          AND (artifact_path IS NULL OR artifact_path LIKE '%.json' OR artifact_path LIKE '/tmp/%')
+        """
+    )
+    # Keep only the newest CHAMPION per COALESCE(target_horizon_days, 20)
+    conn.execute(
+        """
+        UPDATE model_registry
+        SET status = 'RETIRED'
+        WHERE status = 'CHAMPION'
+          AND model_id NOT IN (
+              SELECT model_id FROM (
+                  SELECT model_id,
+                         ROW_NUMBER() OVER (
+                             PARTITION BY COALESCE(target_horizon_days, 20)
+                             ORDER BY created_at DESC, model_id DESC
+                         ) AS rn
+                  FROM model_registry
+                  WHERE status = 'CHAMPION'
+              ) WHERE rn = 1
+          )
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_model_registry_one_champion_per_horizon
+        ON model_registry(COALESCE(target_horizon_days, 20))
+        WHERE status = 'CHAMPION';
+        """
+    )
+    conn.execute("PRAGMA user_version = 21;")
+
+
+def _migration_0022(conn: sqlite3.Connection) -> None:
+    """Create Feature 1 (Alert Rules + Notification Outbox) and Feature 2 (Saved Screener Presets) tables."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alert_rules (
+            rule_id TEXT PRIMARY KEY,
+            symbol TEXT,
+            rule_name TEXT NOT NULL,
+            condition_json TEXT NOT NULL,
+            cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            last_triggered_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notification_outbox (
+            event_id TEXT PRIMARY KEY,
+            rule_id TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            channel TEXT NOT NULL DEFAULT 'IN_APP',
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            dedupe_key TEXT UNIQUE NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            dispatched_at TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS saved_screener_presets (
+            preset_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT,
+            predicate_ast_json TEXT NOT NULL,
+            sorts_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+    conn.execute("PRAGMA user_version = 22;")
+
+
 ALL_MIGRATIONS: List[Tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("0001_baseline_schema", _migration_0001),
     ("0002_truth_layer_invariants", _migration_0002),
@@ -1287,6 +1830,12 @@ ALL_MIGRATIONS: List[Tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("0014_canonical_user_and_tr_schema", _migration_0014),
     ("0015_reconcile_canonical_user_tables", _migration_0015),
     ("0016_screener_mv_and_selectivity_metadata", _migration_0016),
+    ("0017_consolidate_factors_and_without_rowid", _migration_0017),
+    ("0018_restore_volume_spike_flags", _migration_0018),
+    ("0019_unify_real_capital_ledger", _migration_0019),
+    ("0020_real_tax_lots_and_ca", _migration_0020),
+    ("0021_one_champion_per_horizon", _migration_0021),
+    ("0022_features_alerts_and_presets", _migration_0022),
 ]
 
 

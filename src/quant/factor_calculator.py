@@ -356,50 +356,42 @@ class VectorizedFactorCalculator:
             ))
 
         with self.db.get_connection() as conn:
+            # Canonical single-table upsert into quant_factors_daily (factors_daily is a SQL VIEW in 0017+)
+            merged_records = [
+                (
+                    rf[0], rf[1], rf[2], rf[3], rf[6], rf[7],
+                    rf[8], rf[9], rf[10], rf[12], rf[13], rf[14],
+                    rf[15], rf[16], rf[17], rf[18], rf[19], rf[20],
+                )
+                for rf in records_factors
+            ]
             conn.executemany("""
-                INSERT INTO factors_daily (
-                    symbol, trading_date, close, adj_close, volume, adj_volume,
+                INSERT INTO quant_factors_daily (
+                    symbol, trading_date, close_cache, adj_close_cache,
                     sessions_available, burn_in_complete,
-                    ret_1d, ret_5d, ret_20d, return_20d, sma_20, sma_50, sma_200,
-                    volatility_20d, volatility_annualized, rsi_14, momentum_1y,
-                    trend_regime, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200,
+                    vol_20d_annualized, volatility_annualized, rsi_14, momentum_1y,
+                    trend_regime, is_orphaned, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                    close = excluded.close,
-                    adj_close = excluded.adj_close,
+                    close_cache = excluded.close_cache,
+                    adj_close_cache = excluded.adj_close_cache,
                     sessions_available = excluded.sessions_available,
                     burn_in_complete = excluded.burn_in_complete,
                     ret_1d = excluded.ret_1d,
                     ret_5d = excluded.ret_5d,
                     ret_20d = excluded.ret_20d,
-                    return_20d = excluded.return_20d,
                     sma_20 = excluded.sma_20,
                     sma_50 = excluded.sma_50,
                     sma_200 = excluded.sma_200,
-                    volatility_20d = excluded.volatility_20d,
+                    vol_20d_annualized = excluded.vol_20d_annualized,
                     volatility_annualized = excluded.volatility_annualized,
                     rsi_14 = excluded.rsi_14,
                     momentum_1y = excluded.momentum_1y,
                     trend_regime = excluded.trend_regime,
-                    updated_at = excluded.updated_at
-            """, records_factors)
-
-            conn.executemany("""
-                INSERT INTO quant_factors_daily (
-                    symbol, trading_date, ret_1d, ret_5d, ret_20d,
-                    sma_20, sma_50, sma_200, volatility_annualized, is_orphaned, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                    ret_1d = excluded.ret_1d,
-                    ret_5d = excluded.ret_5d,
-                    ret_20d = excluded.ret_20d,
-                    sma_20 = excluded.sma_20,
-                    sma_50 = excluded.sma_50,
-                    sma_200 = excluded.sma_200,
-                    volatility_annualized = excluded.volatility_annualized,
                     is_orphaned = 0,
                     updated_at = excluded.updated_at
-            """, records_quant)
+            """, merged_records)
             self._propagate_pit_fundamentals(conn, [symbol], now_iso=now_iso)
             conn.commit()
 
@@ -545,54 +537,46 @@ class VectorizedFactorCalculator:
                 all_quant.extend(quant_recs)
                 all_processed.extend(syms)
 
-        # Single bulk-upsert in parent process under WAL mode
+        # Single bulk-upsert into canonical quant_factors_daily under WAL mode
         if all_factors:
+            merged_all = [
+                (
+                    rf[0], rf[1], rf[2], rf[3], rf[6], rf[7],
+                    rf[8], rf[9], rf[10], rf[12], rf[13], rf[14],
+                    rf[15], rf[16], rf[17], rf[18], rf[19], rf[20],
+                )
+                for rf in all_factors
+            ]
             with self.db.get_connection() as conn:
                 conn.execute("PRAGMA journal_mode = WAL;")
                 conn.execute("PRAGMA synchronous = NORMAL;")
                 conn.executemany("""
-                    INSERT INTO factors_daily (
-                        symbol, trading_date, close, adj_close, volume, adj_volume,
+                    INSERT INTO quant_factors_daily (
+                        symbol, trading_date, close_cache, adj_close_cache,
                         sessions_available, burn_in_complete,
-                        ret_1d, ret_5d, ret_20d, return_20d, sma_20, sma_50, sma_200,
-                        volatility_20d, volatility_annualized, rsi_14, momentum_1y,
-                        trend_regime, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200,
+                        vol_20d_annualized, volatility_annualized, rsi_14, momentum_1y,
+                        trend_regime, is_orphaned, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                     ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                        close = excluded.close,
+                        close_cache = excluded.close_cache,
+                        adj_close_cache = excluded.adj_close_cache,
                         sessions_available = excluded.sessions_available,
                         burn_in_complete = excluded.burn_in_complete,
                         ret_1d = excluded.ret_1d,
                         ret_5d = excluded.ret_5d,
                         ret_20d = excluded.ret_20d,
-                        return_20d = excluded.return_20d,
                         sma_20 = excluded.sma_20,
                         sma_50 = excluded.sma_50,
                         sma_200 = excluded.sma_200,
-                        volatility_20d = excluded.volatility_20d,
+                        vol_20d_annualized = excluded.vol_20d_annualized,
                         volatility_annualized = excluded.volatility_annualized,
                         rsi_14 = excluded.rsi_14,
                         momentum_1y = excluded.momentum_1y,
                         trend_regime = excluded.trend_regime,
-                        updated_at = excluded.updated_at
-                """, all_factors)
-
-                conn.executemany("""
-                    INSERT INTO quant_factors_daily (
-                        symbol, trading_date, ret_1d, ret_5d, ret_20d,
-                        sma_20, sma_50, sma_200, volatility_annualized, is_orphaned, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                    ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                        ret_1d = excluded.ret_1d,
-                        ret_5d = excluded.ret_5d,
-                        ret_20d = excluded.ret_20d,
-                        sma_20 = excluded.sma_20,
-                        sma_50 = excluded.sma_50,
-                        sma_200 = excluded.sma_200,
-                        volatility_annualized = excluded.volatility_annualized,
                         is_orphaned = 0,
                         updated_at = excluded.updated_at
-                """, all_quant)
+                """, merged_all)
                 if all_quant:
                     batch_ts = str(all_quant[0][-1])
                     self._propagate_pit_fundamentals(conn, list(set(all_processed)), now_iso=batch_ts)

@@ -494,11 +494,9 @@ def run_purged_walk_forward_tournament(
         logger.error("Failed to construct walk-forward cross validation folds.")
         return None
 
-    # Feature selection: Select roe_pct and debt_to_equity
-    idx1 = features.index("factor_roe_pct") if "factor_roe_pct" in features else FEATURE_COLUMNS.index("roe_pct")
-    idx2 = features.index("factor_debt_to_equity") if "factor_debt_to_equity" in features else FEATURE_COLUMNS.index("debt_to_equity")
+    # Retain ALL verified factor features (never drop 11/13 features!)
     selector = ColumnTransformer(
-        transformers=[("select", "passthrough", [idx1, idx2])],
+        transformers=[("select", "passthrough", list(range(len(features))))],
         remainder="drop"
     )
 

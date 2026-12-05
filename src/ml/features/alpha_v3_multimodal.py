@@ -103,14 +103,24 @@ def causal_fracdiff_series(
     if n == 0:
         return out
 
-    # Causal convolution: out[t] = sum_{k=0}^{min(t, width-1)} w[k] * arr[t-k]
-    # Forward-fill NaNs before convolution using causal ffill
-    s = pd.Series(arr).ffill().bfill().to_numpy(dtype=np.float64)
-    for t in range(n):
-        k_end = min(t + 1, width)
-        # Dot product of w[:k_end] with s[t], s[t-1], ..., s[t-k_end+1]
-        window_slice = s[t - k_end + 1: t + 1][::-1]
-        out[t] = float(np.dot(w[:k_end], window_slice))
+    # Strictly causal ffill ONLY (never bfill() which leaks future prices backward!).
+    # Emits NaN for the initial (width - 1) burn-in bars and computes dot products via sliding_window_view.
+    s = pd.Series(arr).ffill().to_numpy(dtype=np.float64)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n >= width:
+        windows = np.lib.stride_tricks.sliding_window_view(s, window_shape=width)
+        # w[0] multiplies t (newest), w[width-1] multiplies t-width+1 (oldest)
+        conv = windows @ w[::-1]
+        out[width - 1 :] = conv
+    elif n > 0:
+        # Short series fallback without bfill
+        for t in range(n):
+            if np.isnan(s[t]):
+                continue
+            k_end = t + 1
+            window_slice = s[:k_end][::-1]
+            if not np.any(np.isnan(window_slice)):
+                out[t] = float(np.dot(w[:k_end], window_slice))
     return out
 
 
@@ -185,29 +195,20 @@ def build_alpha_v3_multimodal_features(
     out["fracdiff_close_050"] = np.clip(fd_050, -5.0, 5.0)
     out["fracdiff_vol_050"] = np.clip(fd_vol, -5.0, 5.0)
 
-    # Ensure base & PIT columns exist cleanly
-    defaults = {
-        "ret_20d": 0.0,
-        "volatility_20d": 0.22,
-        "rsi_14": 50.0,
-        "deliv_zscore_60d": 0.0,
-        "clv_1d": 0.5,
-        "deliv_clv_impulse": 0.0,
-        "atpt_zscore_60d": 0.0,
-        "fii_dii_delta_qoq": 0.0,
-        "sue_eps": 0.0,
-        "opm_surprise_bps": 0.0,
-        "pead_reaction_score": 0.0,
-        "roce_ttm": 15.0,
-        "debt_to_equity": 0.3,
-    }
-    for col, val in defaults.items():
+    # Preserve NaN natively for tree learners (HistGradientBoosting/LightGBM handle NaN splits!)
+    # instead of distorting distributions with static constant imputes.
+    numeric_cols = [
+        "ret_20d", "volatility_20d", "rsi_14", "deliv_zscore_60d", "clv_1d",
+        "deliv_clv_impulse", "atpt_zscore_60d", "fii_dii_delta_qoq",
+        "sue_eps", "opm_surprise_bps", "pead_reaction_score", "roce_ttm", "debt_to_equity",
+    ]
+    for col in numeric_cols:
         if col not in out.columns:
-            out[col] = val
+            out[col] = np.nan
         else:
-            out[col] = pd.to_numeric(out[col], errors="coerce").fillna(val)
+            out[col] = pd.to_numeric(out[col], errors="coerce")
 
-    # Interaction terms
+    # Interaction terms (NaN-preserving)
     out["quality_x_pead"] = np.clip((out["roce_ttm"] / 25.0) * out["pead_reaction_score"], -10.0, 10.0)
     out["inst_flow_x_clv"] = np.clip(out["fii_dii_delta_qoq"] * (2.0 * out["clv_1d"] - 1.0), -10.0, 10.0)
 
@@ -232,11 +233,10 @@ def build_alpha_v3_multimodal_features(
         for d in out["trading_date"]
     ]
 
-    # Causal Phase 9 Sector Granger Spillover Penalty (apply live snapshot only in live/single-session scoring)
-    is_live_scoring = out["trading_date"].nunique() <= 5
+    # Causal Phase 9 Sector Granger Spillover Penalty (applied consistently across training & scoring)
     if spillover_penalty_map is None:
         spillover_penalty_map = {}
-        if is_live_scoring and "sector" in out.columns:
+        if "sector" in out.columns:
             try:
                 from src.quant.spillover_graph import get_sector_spillover_penalty
                 for sec in out["sector"].dropna().unique():

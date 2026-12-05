@@ -182,14 +182,15 @@ class CompanyTearsheetBuilder:
         for p_sym in peers:
             p_hist = self.db.get_stock_history(p_sym, end_date=as_of_date)
             if len(p_hist) >= 64:
-                p_today = float(p_hist[-1]["close"])
-                p_1m = float(p_hist[-22]["close"])
-                p_3m = float(p_hist[-64]["close"])
-                p_ret_1m = ((p_today / p_1m) - 1.0) * 100.0
-                p_ret_3m = ((p_today / p_3m) - 1.0) * 100.0
+                p_today_raw = float(p_hist[-1]["close"])
+                p_today = float(p_hist[-1].get("adj_close") or p_today_raw)
+                p_1m = float(p_hist[-22].get("adj_close") or p_hist[-22]["close"])
+                p_3m = float(p_hist[-64].get("adj_close") or p_hist[-64]["close"])
+                p_ret_1m = ((p_today / p_1m) - 1.0) * 100.0 if p_1m > 0 else 0.0
+                p_ret_3m = ((p_today / p_3m) - 1.0) * 100.0 if p_3m > 0 else 0.0
                 peer_metrics.append({
                     "symbol": p_sym,
-                    "close": p_today,
+                    "close": p_today_raw,
                     "ret_1m": p_ret_1m,
                     "ret_3m": p_ret_3m
                 })
@@ -391,15 +392,23 @@ class CompanyTearsheetBuilder:
                 lines.append(f"| `{sid}` | `{ev_date}` | `[-252, -21]` | `N/A` | `N/A` | `N/A` | ⏳ **`AWAITING_POST_EVENT_DATA`** |")
             elif status_st == "INSUFFICIENT_ESTIMATION_HISTORY":
                 lines.append(f"| `{sid}` | `{ev_date}` | `[-252, -21]` | `N/A` | `N/A` | `N/A` | ⚠️ `INSUFFICIENT_HISTORY` |")
-            elif "ar_t0" in s and s.get("ar_t0") is not None:
-                est_win = f"`{s.get('estimation_window_start')}` to `{s.get('estimation_window_end')}`"
-                ar_str = f"{s['ar_t0']*100:+.2f}%"
-                car_str = f"{s['car_minus1_plus1']*100:+.2f}%" if s.get("car_minus1_plus1") is not None else "N/A"
-                t_val = s.get("t_stat", 0.0)
-                p_val = s.get("p_value", 1.0)
-                t_p_str = f"t={t_val:.2f} (p={p_val:.4f})"
-                sig_badge = "✅ Statistically Significant" if p_val < 0.05 else "❌ Not Significant (p>0.05)"
-                lines.append(f"| `{sid}` | `{ev_date}` | {est_win} | `{ar_str}` | **`{car_str}`** | `{t_p_str}` | {sig_badge} |")
+            else:
+                ew = s.get("event_window") or {}
+                car_short_obj = ew.get("car_short") or {}
+                ar0 = s.get("ar_t0") if s.get("ar_t0") is not None else ew.get("ar_t0")
+                car_val = s.get("car_minus1_plus1") if s.get("car_minus1_plus1") is not None else car_short_obj.get("car_value")
+                if ar0 is not None:
+                    est_meta = s.get("estimation_window") or {}
+                    est_start = s.get("estimation_window_start") or est_meta.get("start_date", "[-252")
+                    est_end = s.get("estimation_window_end") or est_meta.get("end_date", "-21]")
+                    est_win = f"`{est_start}` to `{est_end}`"
+                    ar_str = f"{ar0*100:+.2f}%"
+                    car_str = f"{car_val*100:+.2f}%" if car_val is not None else "N/A"
+                    t_val = s.get("t_stat") if s.get("t_stat") is not None else car_short_obj.get("t_stat", 0.0)
+                    p_val = s.get("p_value") if s.get("p_value") is not None else car_short_obj.get("p_value", 1.0)
+                    t_p_str = f"t={t_val:.2f} (p={p_val:.4f})"
+                    sig_badge = "✅ Statistically Significant" if p_val < 0.05 else "❌ Not Significant (p>0.05)"
+                    lines.append(f"| `{sid}` | `{ev_date}` | {est_win} | `{ar_str}` | **`{car_str}`** | `{t_p_str}` | {sig_badge} |")
 
         # Specific post-event gate for INFY Oct 23 if not already in studies
         if symbol == "INFY" and as_of_date == "2026-10-23":

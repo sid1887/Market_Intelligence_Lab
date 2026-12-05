@@ -25,6 +25,7 @@ from src.storage.database import DatabaseManager
 from src.client.symbol_resolver import SymbolResolver
 from src.pipeline.dynamic_ingestion import DynamicIngestionManager, _INGESTION_STATE
 from src.api.utils import get_db_connection, sanitize_for_json, safe_float, safe_int, DATABASE_PATH
+from src.api.security import verify_admin_or_sync_auth
 
 logger = logging.getLogger(__name__)
 
@@ -1442,18 +1443,10 @@ class BacktestRequest(BaseModel):
     slippage_bps: float = Field(5.0, ge=0.0, le=100.0, description="Slippage in basis points")
 
 
-@router.post("/backtest/run")
-@router.post("/api/v1/backtest/run")
-def run_backtest_endpoint(raw_body: Dict[str, Any] = Body(...)):
-    """
-    Executes backtest:
-    - If payload specifies 'strategy_mode' or 'rebalance_cadence', routes to Phase 9.0 systematic PortfolioBacktester.
-    - Otherwise, routes to legacy single-strategy BacktestEngine.
-    """
-    if "strategy_mode" in raw_body or "rebalance_cadence" in raw_body:
-        from src.api.routes_backtest import run_portfolio_backtest, PortfolioBacktestRequest
-        return run_portfolio_backtest(PortfolioBacktestRequest(**raw_body))
-
+@router.post("/backtest/legacy")
+@router.post("/api/v1/backtest/legacy")
+def run_legacy_backtest_endpoint(raw_body: Dict[str, Any] = Body(...)):
+    """Legacy single-strategy backtest endpoint (unshadowed canonical /backtest/run lives in routes_backtest.py)."""
     request = BacktestRequest(**raw_body)
     try:
         from src.quant.backtest_engine import BacktestEngine
@@ -1473,6 +1466,9 @@ def run_backtest_endpoint(raw_body: Dict[str, Any] = Body(...)):
     except Exception as e:
         logger.error(f"Backtest execution error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Backtest execution failed: {str(e)}")
+
+
+run_backtest_endpoint = run_legacy_backtest_endpoint
 
 
 @router.get("/backtest/latest")
@@ -1813,6 +1809,7 @@ def trigger_system_ingest(
     background_tasks: BackgroundTasks,
     payload: Optional[IngestRequestBody] = None,
     background: bool = Query(True, description="Run ingestion in background asynchronously"),
+    _auth: str = Depends(verify_admin_or_sync_auth),
 ):
     """
     Executes dynamic market ingestion.

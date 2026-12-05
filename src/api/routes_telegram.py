@@ -5,7 +5,9 @@ Provides interactive webhook handling and auto-pairing for @sidraj_1887.
 
 import os
 import re
+import hmac
 import html
+import asyncio
 import logging
 from typing import Dict, Any, Optional
 
@@ -15,11 +17,12 @@ import httpx
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-from fastapi import APIRouter, Request, Header, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Request, Header, HTTPException, BackgroundTasks, Depends
 from pydantic import BaseModel
 
 from src.storage.database import DatabaseManager
 from src.api.utils import DATABASE_PATH
+from src.api.security import verify_admin_or_sync_auth, is_cloud_production
 from src.notifications.telegram_bot import (
     get_bot_token,
     get_authorized_chat_id,
@@ -66,7 +69,10 @@ def telegram_status():
 
 
 @router.post("/register-webhook")
-async def register_webhook_endpoint(request: Request):
+async def register_webhook_endpoint(
+    request: Request,
+    _auth: str = Depends(verify_admin_or_sync_auth),
+):
     """Registers the Telegram bot webhook with Telegram API."""
     token = get_bot_token()
     if not token:
@@ -101,7 +107,13 @@ async def telegram_webhook_endpoint(
     Locks execution strictly to authorized user @sidraj_1887.
     """
     secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
-    if secret and x_telegram_bot_api_secret_token != secret:
+    if is_cloud_production() and not secret:
+        logger.error("[TELEGRAM] Webhook rejected: TELEGRAM_WEBHOOK_SECRET is required in cloud production.")
+        raise HTTPException(status_code=503, detail="Telegram webhook secret not configured.")
+    if secret and not hmac.compare_digest(
+        (x_telegram_bot_api_secret_token or "").strip().encode("utf-8"),
+        secret.encode("utf-8"),
+    ):
         logger.warning("[TELEGRAM] Rejected webhook: secret token mismatch.")
         raise HTTPException(status_code=403, detail="Forbidden")
 
@@ -133,7 +145,7 @@ async def telegram_webhook_endpoint(
             "🔒 <b>Unauthorized Access</b>\n\n"
             f"This pocket quantitative terminal is private and locked strictly to @{allowed_user}."
         )
-        send_telegram_message(unauth_msg, chat_id=str(chat_id))
+        await asyncio.to_thread(send_telegram_message, unauth_msg, chat_id=str(chat_id))
         return {"ok": True, "status": "unauthorized"}
 
     if is_pairing and username:

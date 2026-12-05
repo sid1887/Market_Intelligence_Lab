@@ -1,6 +1,6 @@
 "use client";
 
-import { apiFetch } from "./api";
+import { apiFetch, getApiBase } from "./api";
 
 /**
  * Converts a base64url encoded VAPID public key string into a Uint8Array
@@ -224,19 +224,28 @@ export async function sendTestPushAlert(): Promise<{
   sent?: number;
 }> {
   try {
-    const res = await apiFetch<{
-      status: string;
-      message?: string;
-      result?: { sent?: number; total?: number; failed?: number; errors?: string[] };
-    }>("/push/test", {
+    const endpoint = typeof window !== "undefined" ? "/api/push/test" : `${getApiBase()}/push/test`;
+    const uiTok = typeof window !== "undefined" ? (process.env.NEXT_PUBLIC_MIL_UI_ACCESS_TOKEN || window.localStorage.getItem("mil_ui_access_token") || "") : "";
+    const resp = await fetch(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(uiTok ? { "x-mil-access-token": uiTok } : {}),
+      },
       body: JSON.stringify({
         title: "MIL Quant · Push Verified",
         body: "Real-time causal catalyst notifications active. Institutional market radar connected.",
         url: "/",
       }),
     });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const res = (await resp.json()) as {
+      status: string;
+      message?: string;
+      result?: { sent?: number; total?: number; failed?: number; errors?: string[] };
+    };
 
     const total = res.result?.total ?? 0;
     const sent = res.result?.sent ?? 0;

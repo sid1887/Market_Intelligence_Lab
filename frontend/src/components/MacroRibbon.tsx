@@ -189,7 +189,7 @@ function MacroRibbonComponent({
   const supervisorInfo = getSupervisorBadge();
 
   return (
-    <div className="h-full w-full flex items-center overflow-hidden px-2 font-mono text-[11px] select-none relative">
+    <div className="h-full w-full flex items-center overflow-visible px-2 font-mono text-[11px] select-none relative">
       {/* Live SSE Pulse Pill */}
       <div
         className="h-full flex items-center gap-1.5 px-3 text-slate-300 whitespace-nowrap shrink-0 border-r border-white/[0.06] bg-[#020306] z-10"

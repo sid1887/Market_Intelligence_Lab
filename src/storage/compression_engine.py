@@ -234,19 +234,11 @@ class MilzArchiveEngine:
                 "end_day": int(days[-1]),
             }
 
-        # Determine exact relative offsets for each compressed block
+        # Determine exact relative offsets cleanly in O(S) without re-filtering work_df (O(N^2) fix)
         current_data_offset = 0
         for sym in symbols:
             comp_block = compressed_blocks[sym]
-            n_rows = len(work_df[work_df["symbol"] == sym])
-            sym_days = work_df[work_df["symbol"] == sym]["day_offset"].values
-            symbol_index[sym] = {
-                "offset": current_data_offset,
-                "length": len(comp_block),
-                "count": n_rows,
-                "start_day": int(sym_days[0]),
-                "end_day": int(sym_days[-1]),
-            }
+            symbol_index[sym]["offset"] = current_data_offset
             current_data_offset += len(comp_block)
 
         # Build header

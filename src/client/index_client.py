@@ -234,7 +234,7 @@ class IndexClient:
             })
 
         records.sort(key=lambda r: r["trading_date"])
-        return records, raw_backup_path
+        return records, raw_backup_path, raw_item_count
 
     def sync_index_history(
         self,

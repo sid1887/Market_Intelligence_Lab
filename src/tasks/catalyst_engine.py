@@ -50,7 +50,7 @@ def clean_notification_headline(text: str) -> str:
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DATA_DIR = os.path.join(ROOT_DIR, "data")
-DB_PATH = os.path.join(DATA_DIR, "market_lab.db")
+DB_PATH = os.getenv("MIL_DATABASE_PATH") or os.getenv("DATABASE_PATH") or os.path.join(DATA_DIR, "market_lab.db")
 IST = timezone(timedelta(hours=5, minutes=30))
 
 

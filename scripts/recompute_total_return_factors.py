@@ -181,7 +181,7 @@ def run_total_return_recompute(
         )
         with db.get_connection() as conn:
             conn.executemany(
-                "UPDATE ohlcv_daily SET adj_close = ?, adj_factor_cum = ? WHERE symbol = ? AND trading_date = ?",
+                "UPDATE ohlcv_daily SET adj_close = ?, adj_factor_cum = ? WHERE symbol = ? AND trading_date = ? AND series = 'EQ'",
                 updates,
             )
             conn.commit()

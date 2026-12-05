@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useRef } from "react";
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
 import { AnimatedNumber } from "@/lib/AnimatedNumber";
@@ -68,16 +68,13 @@ export function BentoCard({
   onClick,
 }: BentoCardProps) {
   const cardRef = useRef<HTMLDivElement>(null);
-  const [mousePos, setMousePos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [isHovered, setIsHovered] = useState(false);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!cardRef.current) return;
-    const rect = cardRef.current.getBoundingClientRect();
-    setMousePos({
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-    });
+    const el = cardRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    el.style.setProperty("--mx", `${e.clientX - rect.left}px`);
+    el.style.setProperty("--my", `${e.clientY - rect.top}px`);
   };
 
   // Semantic color scheme based on isPositive
@@ -119,8 +116,6 @@ export function BentoCard({
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.35, delay, ease: "easeOut" }}
       onMouseMove={handleMouseMove}
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
       onClick={onClick}
       className={cn(
         "relative group overflow-hidden rounded-2xl border border-white/[0.08] bg-[#080c14] p-5 sm:p-6 transition-all duration-300 hover:-translate-y-1",
@@ -138,12 +133,11 @@ export function BentoCard({
         )}
       />
 
-      {/* Masked 1px Interactive Border Highlight */}
+      {/* Masked 1px Interactive Border Highlight (0-render CSS var spotlight) */}
       <div
-        className="pointer-events-none absolute -inset-[1px] rounded-2xl transition-opacity duration-300 z-10"
+        className="pointer-events-none absolute -inset-[1px] rounded-2xl opacity-0 group-hover:opacity-100 transition-opacity duration-300 z-10"
         style={{
-          opacity: isHovered ? 1 : 0,
-          background: `radial-gradient(280px circle at ${mousePos.x}px ${mousePos.y}px, ${semanticTheme.spotlightBorder}, transparent 70%)`,
+          background: `radial-gradient(280px circle at var(--mx, -999px) var(--my, -999px), ${semanticTheme.spotlightBorder}, transparent 70%)`,
           mask: "linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0)",
           maskComposite: "exclude",
           WebkitMask: "linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0)",
@@ -154,10 +148,9 @@ export function BentoCard({
 
       {/* Dynamic Cursor Spotlight Radial Glow */}
       <div
-        className="pointer-events-none absolute -inset-px rounded-2xl transition-opacity duration-300"
+        className="pointer-events-none absolute -inset-px rounded-2xl opacity-0 group-hover:opacity-100 transition-opacity duration-300"
         style={{
-          opacity: isHovered ? 1 : 0,
-          background: `radial-gradient(400px circle at ${mousePos.x}px ${mousePos.y}px, ${semanticTheme.spotlightBg}, transparent 70%)`,
+          background: `radial-gradient(400px circle at var(--mx, -999px) var(--my, -999px), ${semanticTheme.spotlightBg}, transparent 70%)`,
         }}
       />
 

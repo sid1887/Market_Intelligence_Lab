@@ -74,14 +74,14 @@ class PerformanceMetricsCalculator:
         p_sharpe = ((cagr - rf) / p_vol) if p_vol > 0 else 0.0
         b_sharpe = ((b_cagr - rf) / b_vol) if b_vol > 0 else 0.0
 
-        # 5. Sortino Ratio
+        # 5. Sortino Ratio (downside semi-deviation over ALL N sessions, not conditional mean on negative days only)
         daily_rf = rf / float(periods_per_year)
-        p_downside = p_returns[p_returns < daily_rf] - daily_rf
-        p_downside_dev = float(math.sqrt((p_downside ** 2).mean() * periods_per_year)) if len(p_downside) > 0 else 0.0
+        p_downside_all = np.minimum(p_returns - daily_rf, 0.0)
+        p_downside_dev = float(math.sqrt(float((p_downside_all ** 2).mean()) * periods_per_year)) if len(p_returns) > 0 else 0.0
         p_sortino = ((cagr - rf) / p_downside_dev) if p_downside_dev > 0 else 0.0
 
-        b_downside = b_returns[b_returns < daily_rf] - daily_rf
-        b_downside_dev = float(math.sqrt((b_downside ** 2).mean() * periods_per_year)) if len(b_downside) > 0 else 0.0
+        b_downside_all = np.minimum(b_returns - daily_rf, 0.0)
+        b_downside_dev = float(math.sqrt(float((b_downside_all ** 2).mean()) * periods_per_year)) if len(b_returns) > 0 else 0.0
         b_sortino = ((b_cagr - rf) / b_downside_dev) if b_downside_dev > 0 else 0.0
 
         # 6. Drawdown & Duration

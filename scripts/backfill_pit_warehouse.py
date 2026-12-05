@@ -175,7 +175,7 @@ def backfill_symbol_yfinance(
         if mh is not None and not mh.empty:
             today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             # Conservative quarter end & SEBI 21-day submission lag
-            q_end = pd.Timestamp(today_str).to_period("Q").start_time.strftime("%Y-%m-%d")
+            q_end = pd.Timestamp(today_str).to_period("Q").end_time.strftime("%Y-%m-%d")
             elig = (pd.to_datetime(q_end) + timedelta(days=21)).strftime("%Y-%m-%d")
             inst_pct = 0.0
             prom_pct = 0.0

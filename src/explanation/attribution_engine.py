@@ -268,8 +268,8 @@ class MovementAttributionEngine:
                 for p in cand_peers:
                     cur = conn.execute(
                         """
-                        SELECT close FROM ohlcv_daily 
-                        WHERE symbol = ? AND trading_date <= ? 
+                        SELECT COALESCE(adj_close, close) FROM ohlcv_daily 
+                        WHERE symbol = ? AND series = 'EQ' AND trading_date <= ? 
                         ORDER BY trading_date DESC LIMIT 2
                         """,
                         (p, trading_date)
@@ -284,9 +284,9 @@ class MovementAttributionEngine:
         else:
             sector_return = market_return
 
-        # Sector Component: Beta_Sector * (Sector_Return - Market_Return) or Beta_Sector * Sector_Return
-        # In multi-factor decomposition, Sector Component captures sector effect: Beta_Sector * Sector_Return
-        sector_component = round(beta_sector * sector_return, 6)
+        # Orthogonalize Sector Return against Market Return so Market Beta is not double-counted
+        sector_perp_return = sector_return - market_return
+        sector_component = round(beta_sector * sector_perp_return, 6)
 
         # 4. Expected Return & Idiosyncratic Residual
         # Expected Return = Market Component + Sector Component
@@ -372,8 +372,10 @@ class MovementAttributionEngine:
                 effective_event_date=eff_date,
                 verification_status=best_disc.get("verification_status", "PENDING_VERIFICATION")
             )
-            if study.get("status") == "COMPLETED":
-                car_val = study.get("car_minus1_plus1")
+            if study.get("status") in ("SUCCESS", "COMPLETED"):
+                ew = study.get("event_window") or {}
+                car_short_obj = ew.get("car_short") or {}
+                car_val = study.get("car_minus1_plus1") if study.get("car_minus1_plus1") is not None else car_short_obj.get("car_value")
             event_study_details = study
         except Exception:
             event_study_details = None

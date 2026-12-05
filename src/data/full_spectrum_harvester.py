@@ -347,7 +347,7 @@ class FullSpectrumHarvester:
                         insert_rows.append((
                             disc_id, symbol, broadcast_ts, effective_session,
                             category, subject, summary, url, now_ts,
-                            "EXCHANGE_OFFICIAL", "VERIFIED", None, None
+                            "VERIFIED", "EXCHANGE_OFFICIAL"
                         ))
 
                     if insert_rows:
@@ -355,8 +355,8 @@ class FullSpectrumHarvester:
                             INSERT OR IGNORE INTO corporate_disclosures (
                                 disclosure_id, symbol, broadcast_timestamp, effective_session_date,
                                 category, subject, details_summary, source_url, retrieval_timestamp,
-                                verification_status, audit_status, dividend_declared, operating_margin_pct
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                verification_status, audit_status
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """, insert_rows)
                         conn.commit()
                         inserted_count += len(insert_rows)
@@ -556,12 +556,27 @@ class FullSpectrumHarvester:
                         s, rows = f.result()
                         if rows:
                             conn.executemany("""
-                                INSERT OR REPLACE INTO ohlcv_daily (
+                                INSERT INTO ohlcv_daily (
                                     symbol, trading_date, series, open, high, low, close, ltp, prev_close,
                                     volume, turnover, delivery_qty, source, retrieval_timestamp,
                                     trades_count, data_status, provenance_class, is_synthetic,
                                     is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training
                                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
+                                    open = excluded.open,
+                                    high = excluded.high,
+                                    low = excluded.low,
+                                    close = excluded.close,
+                                    ltp = COALESCE(excluded.ltp, ohlcv_daily.ltp),
+                                    prev_close = COALESCE(excluded.prev_close, ohlcv_daily.prev_close),
+                                    volume = excluded.volume,
+                                    turnover = COALESCE(excluded.turnover, ohlcv_daily.turnover),
+                                    delivery_qty = COALESCE(excluded.delivery_qty, ohlcv_daily.delivery_qty),
+                                    trades_count = COALESCE(excluded.trades_count, ohlcv_daily.trades_count),
+                                    source = excluded.source,
+                                    retrieval_timestamp = excluded.retrieval_timestamp,
+                                    data_status = excluded.data_status,
+                                    provenance_class = excluded.provenance_class
                             """, rows)
                             conn.commit()
                             total_bars_inserted += len(rows)

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { motion } from "framer-motion";
 import {
   Activity,
@@ -25,20 +26,28 @@ import {
   clearMemoryCache,
 } from "@/lib/api";
 import { milEvents } from "@/lib/store";
+import { registerServiceWorkerSafely } from "@/lib/offlineStore";
 import { usePlatformEvents } from "@/hooks/usePlatformEvents";
 import { checkPushSubscription, autoSyncPushSubscription } from "@/lib/pushNotifications";
-import PushNotificationModal from "@/components/PushNotificationModal";
 import MacroRibbon from "@/components/MacroRibbon";
 import IngestionProgressBanner from "@/components/IngestionProgressBanner";
 import ScreenerWorkspace from "@/components/ScreenerWorkspace";
-import StockInspector from "@/components/StockInspector";
 import IngestStatusButton from "@/components/IngestStatusButton";
-import { CommandPaletteModal } from "@/components/CommandPaletteModal";
-import ParticleField from "@/components/ParticleField";
 import { PanelErrorBoundary } from "@/components/PanelErrorBoundary";
-import { KeyboardShortcutModal } from "@/components/KeyboardShortcutModal";
 import { useBackButtonClose } from "@/hooks/useBackButtonClose";
 import { cn } from "@/lib/utils";
+
+const StockInspector = dynamic(() => import("@/components/StockInspector"), { ssr: false });
+const PushNotificationModal = dynamic(() => import("@/components/PushNotificationModal"), { ssr: false });
+const CommandPaletteModal = dynamic(
+  () => import("@/components/CommandPaletteModal").then((m) => m.CommandPaletteModal),
+  { ssr: false }
+);
+const KeyboardShortcutModal = dynamic(
+  () => import("@/components/KeyboardShortcutModal").then((m) => m.KeyboardShortcutModal),
+  { ssr: false }
+);
+const ParticleField = dynamic(() => import("@/components/ParticleField"), { ssr: false });
 
 export default function CockpitPage() {
   const [candidates, setCandidates] = useState<ScreenerCandidate[]>([]);
@@ -233,6 +242,7 @@ export default function CockpitPage() {
 
   // 3. Initial Load, Session-Gated Push Subscription & URL Query Parameter Initialization
   useEffect(() => {
+    registerServiceWorkerSafely();
     let urlSym: string | null = null;
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
@@ -312,7 +322,17 @@ export default function CockpitPage() {
       if (detail?.url && detail.url.includes("/screener")) {
         const payload = detail.data as ScreenerResponse;
         if (payload?.results && payload.results.length > 0) {
-          setCandidates(payload.results);
+          const isFullSnapshot = detail.url.includes("limit=1500") || payload.results.length >= 200;
+          if (isFullSnapshot) {
+            setCandidates(payload.results);
+          } else {
+            // Merge chunk updates cleanly by symbol without truncating 1,140+ streamed candidates
+            setCandidates((prev) => {
+              if (prev.length <= payload.results.length) return payload.results;
+              const patchMap = new Map(payload.results.map((r) => [r.symbol, r]));
+              return prev.map((existing) => patchMap.get(existing.symbol) ?? existing);
+            });
+          }
           setIsHydratingBackend(false);
         }
         if (payload?.as_of_date) {
@@ -525,7 +545,7 @@ export default function CockpitPage() {
       </header>
 
       {/* ──────────────── 2. DEDICATED TELEMETRY SUB-BAR ──────────────── */}
-      <div className="h-8 shrink-0 border-b border-white/[0.04] bg-[#020306] flex items-center overflow-hidden z-20">
+      <div className="h-8 shrink-0 border-b border-white/[0.04] bg-[#020306] flex items-center overflow-visible z-30">
         <MacroRibbon
           macroData={macroData}
           supervisorStatus={supervisorStatus}

@@ -347,23 +347,51 @@ export async function apiFetch<T>(
     }
   }
 
-  // 2. Reuse in-flight request if one is already pending
-  if (inFlightRequests.has(url)) {
-    return inFlightRequests.get(url) as Promise<T>;
+  // 2. Reuse in-flight request ONLY for safe idempotent GET calls keyed by method+URL
+  const method = (options.method || "GET").toUpperCase();
+  const inFlightKey = `${method}:${url}`;
+  const callerSignal = options.signal;
+
+  const raceCallerAbort = <R>(promise: Promise<R>): Promise<R> => {
+    if (!callerSignal) return promise;
+    if (callerSignal.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+    return new Promise<R>((resolve, reject) => {
+      const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+      callerSignal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (v) => {
+          callerSignal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          callerSignal.removeEventListener("abort", onAbort);
+          reject(e);
+        }
+      );
+    });
+  };
+
+  if (isGet && !options.body && inFlightRequests.has(inFlightKey)) {
+    return raceCallerAbort(inFlightRequests.get(inFlightKey) as Promise<T>);
   }
 
   const headers: Record<string, string> = {
     ...DEFAULT_HEADERS,
+    ...getUiAuthHeaders(),
     ...((options.headers as Record<string, string>) || {}),
   };
+
+  // Decouple shared network fetch from caller's individual AbortSignal on shared GETs
+  const fetchInit: RequestInit = isGet && !options.body
+    ? { ...options, signal: undefined, headers }
+    : { ...options, headers };
 
   const fetchPromise = (async () => {
     while (true) {
       try {
-        const res = await fetchWithColdStartRetry(url, {
-          ...options,
-          headers,
-        });
+        const res = await fetchWithColdStartRetry(url, fetchInit);
 
         if (!res.ok) {
           let errorPayload: ApiErrorPayload;
@@ -405,12 +433,17 @@ export async function apiFetch<T>(
           retryable: true,
         });
       } finally {
-        inFlightRequests.delete(url);
+        if (isGet && !options.body) {
+          inFlightRequests.delete(inFlightKey);
+        }
       }
     }
   })();
 
-  inFlightRequests.set(url, fetchPromise);
+  if (isGet && !options.body) {
+    inFlightRequests.set(inFlightKey, fetchPromise);
+    return raceCallerAbort(fetchPromise);
+  }
   return fetchPromise;
 }
 

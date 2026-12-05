@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request, Body, Depends
 from pydantic import BaseModel, Field
 
 from src.api.routes_portfolio import verify_portfolio_mutation_auth
+from src.api.security import verify_ui_session_or_api_key
 
 from src.notifications.web_push import (
     get_vapid_public_key,
@@ -64,7 +65,11 @@ MAX_PUSH_SUBSCRIPTIONS = 100
 
 
 @router.post("/push/subscribe")
-def register_push_subscription(payload: PushSubscriptionRequest, request: Request):
+def register_push_subscription(
+    payload: PushSubscriptionRequest,
+    request: Request,
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
     """Registers or updates a browser/mobile Web Push subscription endpoint."""
     all_subs = get_all_subscriptions()
     existing_endpoints = {s["endpoint"] for s in all_subs}

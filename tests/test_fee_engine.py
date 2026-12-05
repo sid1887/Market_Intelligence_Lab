@@ -51,8 +51,8 @@ def test_statutory_taxes_buy_leg():
     # STT: 0.1% of 10,000 = 10.0
     assert chg.stt == 10.0
 
-    # Exchange Txn: 0.0030699% of 10,000 = 0.31
-    assert chg.exchange_txn == 0.31
+    # Exchange Txn: 0.00297% of 10,000 = 0.30
+    assert chg.exchange_txn == 0.30
 
     # SEBI Fee: 0.0001% of 10,000 = 0.01
     assert chg.sebi_fee == 0.01

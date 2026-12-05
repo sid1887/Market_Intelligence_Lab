@@ -386,6 +386,7 @@ class NSEArchiveFetcher:
                     "prev_close": prev_close,
                     "delivery_qty": deliv_qty,
                     "delivery_pct": deliv_pct,
+                    "trades_count": trades,
                     "total_trades": trades,
                     "source": "NSE_BHAVCOPY_ARCHIVE",
                     "retrieval_timestamp": now_iso,

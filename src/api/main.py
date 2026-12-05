@@ -28,6 +28,7 @@ from typing import List, Dict, Any, Optional
 from src.core.log_engine import log_engine, request_id_ctx, get_current_rss_mb
 from src.storage.durable_state import mark_state_dirty
 from src.storage.cache import enforce_rss_memory_guard, get_current_process_rss_mb
+from src.api.security import verify_admin_or_sync_auth, verify_ui_session_or_api_key
 
 logging.basicConfig(
     level=logging.INFO,
@@ -88,6 +89,7 @@ from src.api.routes_backtest import router as backtest_router
 from src.api.routes_push import router as push_router
 from src.api.routes_internal import router as internal_router
 from src.api.routes_telegram import router as telegram_router
+from src.api.routes_features import router as features_router
 from src.notifications.telegram_bot import register_telegram_webhook
 
 from contextlib import asynccontextmanager
@@ -338,6 +340,7 @@ app.include_router(backtest_router)
 app.include_router(push_router, prefix="/api/v1")
 app.include_router(internal_router, prefix="/api/v1")
 app.include_router(telegram_router, prefix="/api/v1")
+app.include_router(features_router)
 
 
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
@@ -371,7 +374,7 @@ def health_check():
         # If database is ready, safely refresh cached DB telemetry every 15 seconds
         if hydration_status == "READY" and (now_ts - _health_db_cache_time > 15.0 or not _health_db_cache.get("latest_ohlcv")):
             try:
-                with sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True, timeout=1.0) as quick_conn:
+                with db_manager.get_readonly_connection() as quick_conn:
                     cur = quick_conn.cursor()
                     cur.execute("SELECT MAX(trading_date) FROM ohlcv_daily")
                     ohlcv_row = cur.fetchone()
@@ -914,7 +917,8 @@ class WatchlistAddRequest(BaseModel):
 @app.post("/api/v1/watchlist")
 def add_to_watchlist(
     payload: WatchlistAddRequest,
-    conn: sqlite3.Connection = Depends(get_write_db_connection)
+    conn: sqlite3.Connection = Depends(get_write_db_connection),
+    _auth: str = Depends(verify_ui_session_or_api_key),
 ):
     """Adds, updates, or removes an equity symbol in user_watchlists with automated securities_master metadata."""
     sym = payload.symbol.strip().upper()
@@ -964,7 +968,8 @@ def add_to_watchlist(
 @app.delete("/api/v1/watchlist/{symbol}")
 def remove_from_watchlist(
     symbol: str,
-    conn: sqlite3.Connection = Depends(get_write_db_connection)
+    conn: sqlite3.Connection = Depends(get_write_db_connection),
+    _auth: str = Depends(verify_ui_session_or_api_key),
 ):
     """Removes an equity symbol from user_watchlists."""
     sym = symbol.strip().upper()
@@ -1010,7 +1015,10 @@ class MLTrainRequest(BaseModel):
 
 @app.post("/system/universe/expand")
 @app.post("/api/v1/system/universe/expand")
-def expand_universe_endpoint(req: Optional[UniverseExpandRequest] = None):
+def expand_universe_endpoint(
+    req: Optional[UniverseExpandRequest] = None,
+    _auth: str = Depends(verify_admin_or_sync_auth),
+):
     """Seeds the 1,000+ master universe and optionally triggers a 15-year backfill batch."""
     try:
         from src.data.universe_expander import UniverseExpander
@@ -1045,7 +1053,10 @@ def get_universe_status_endpoint():
 
 @app.post("/ml/train")
 @app.post("/api/v1/ml/train")
-def train_ml_tournament_endpoint(req: Optional[MLTrainRequest] = None):
+def train_ml_tournament_endpoint(
+    req: Optional[MLTrainRequest] = None,
+    _auth: str = Depends(verify_admin_or_sync_auth),
+):
     """Executes purged walk-forward ML training tournament across 5D, 20D, and 60D horizons."""
     if is_cloud_lightweight_mode():
         logger.info("CLOUD_LIGHTWEIGHT_MODE active: Serving cached tournament summary and models without retraining.")
@@ -1184,7 +1195,7 @@ def get_regime_status(symbol: Optional[str] = Query(None), horizon_days: int = Q
         if symbol:
             sym = symbol.strip().upper()
             try:
-                with sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True, timeout=1.0) as conn:
+                with db_manager.get_readonly_connection() as conn:
                     closes_rows = conn.execute(
                         "SELECT close FROM ohlcv_daily WHERE symbol = ? AND is_synthetic = 0 ORDER BY trading_date DESC LIMIT 25",
                         (sym,),
@@ -1246,7 +1257,10 @@ def get_regime_spillover():
 
 @app.post("/news/ingest")
 @app.post("/api/v1/news/ingest")
-def trigger_news_ingestion(symbols: Optional[List[str]] = Query(None)):
+def trigger_news_ingestion(
+    symbols: Optional[List[str]] = Query(None),
+    _auth: str = Depends(verify_admin_or_sync_auth),
+):
     """Triggers live financial news ingestion and sentiment scoring for active portfolio and top stocks."""
     try:
         from src.tasks.news_daemon import NewsSentimentDaemon
@@ -1328,7 +1342,10 @@ def get_ml_forecast_endpoint(symbol: str):
 
 
 @app.post("/api/v1/ml/train_async")
-def trigger_ml_training_endpoint(background_tasks: BackgroundTasks):
+def trigger_ml_training_endpoint(
+    background_tasks: BackgroundTasks,
+    _auth: str = Depends(verify_admin_or_sync_auth),
+):
     """
     Triggers walk-forward ML tournament training across 5D, 20D, and 60D horizons
     in the background.
@@ -1367,7 +1384,10 @@ copilot_engine = MultiAgentDeliberationEngine()
 
 @app.post("/copilot/stream")
 @app.post("/api/v1/copilot/stream")
-async def stream_copilot_deliberation(request: CopilotStreamRequest):
+async def stream_copilot_deliberation(
+    request: CopilotStreamRequest,
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
     """
     Server-Sent Events (SSE) endpoint for multi-agent deliberation:
     Bull Analyst -> Bear Analyst -> Portfolio Manager Judge.
@@ -1405,7 +1425,10 @@ async def stream_copilot_deliberation(request: CopilotStreamRequest):
 
 @app.post("/copilot/deliberate")
 @app.post("/api/v1/copilot/deliberate")
-async def deliberate_copilot_json(request: CopilotStreamRequest):
+async def deliberate_copilot_json(
+    request: CopilotStreamRequest,
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
     """
     Direct non-streaming JSON endpoint fallback for Copilot deliberation.
     Guarantees reliable turn completion when network proxies or edge limits sever SSE streams.
@@ -1425,7 +1448,7 @@ async def deliberate_copilot_json(request: CopilotStreamRequest):
 
 @app.get("/copilot/usage")
 @app.get("/api/v1/copilot/usage")
-async def get_copilot_usage_telemetry():
+def get_copilot_usage_telemetry():
     """Returns today's token & request usage per model, quota headroom, and distillation statistics."""
     from datetime import datetime, timezone
     today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1485,7 +1508,7 @@ async def get_copilot_usage_telemetry():
 
 @app.post("/copilot/distill")
 @app.post("/api/v1/copilot/distill")
-async def trigger_copilot_distillation():
+def trigger_copilot_distillation(_auth: str = Depends(verify_admin_or_sync_auth)):
     """Triggers TF-IDF and Ridge parameter training on the collected teacher distillation corpus."""
     db = DatabaseManager(DATABASE_PATH)
     distiller = CopilotKnowledgeDistiller(db)
@@ -1511,7 +1534,8 @@ async def get_system_logs(
     limit: int = Query(150, ge=1, le=500),
     level: str = Query("INFO"),
     source: Optional[str] = Query(None),
-    search: Optional[str] = Query(None)
+    search: Optional[str] = Query(None),
+    _auth: str = Depends(verify_admin_or_sync_auth),
 ):
     """Retrieves live in-memory and persistent system telemetry logs with process RSS memory stats."""
     logs = log_engine.get_logs(limit=limit, min_level=level, source=source, search=search)
@@ -1527,6 +1551,8 @@ async def get_system_logs(
 @app.post("/api/v1/system/client-logs")
 async def receive_client_log(req: ClientLogRequest, request: Request):
     """Receives frontend warnings, errors, and unhandled rejections for unified log aggregation."""
+    if len(req.message) > 8192:
+        raise HTTPException(status_code=413, detail="Client log message exceeds 8 KB limit.")
     client_ip = request.client.host if request.client else "unknown"
     log_engine.log_client_event(
         level=req.level,

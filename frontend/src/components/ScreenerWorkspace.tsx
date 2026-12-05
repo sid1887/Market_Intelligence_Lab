@@ -1317,6 +1317,11 @@ function ScreenerWorkspaceComponent({
             onClick={() => {
               clearAllFilters();
               setHideNoTrade(false);
+              try {
+                localStorage.removeItem("mil:screener-cap-filter");
+                localStorage.removeItem("mil:screener-max-price");
+                localStorage.removeItem("mil:screener-hide-no-trade");
+              } catch {}
             }}
             className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono text-amber-400 hover:bg-amber-950/40 border border-amber-500/30 transition-colors ml-auto"
             title="Clear all active filters"

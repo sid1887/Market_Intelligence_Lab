@@ -126,34 +126,23 @@ class Bhavcopy10YHarvester:
         try:
             with self.db.get_connection() as conn:
                 cur = conn.execute("""
-                    SELECT symbol, ex_date, action_type, ratio
-                    FROM corporate_actions
-                    WHERE action_type IN ('SPLIT', 'BONUS') AND ex_date IS NOT NULL AND ex_date != ''
+                    SELECT symbol, ex_date, action_type, split_multiplier
+                    FROM corporate_action_adjustments
+                    WHERE action_type IN ('SPLIT', 'BONUS')
+                      AND ex_date IS NOT NULL AND ex_date != ''
+                      AND split_multiplier IS NOT NULL
                     ORDER BY ex_date DESC
                 """)
                 rows = cur.fetchall()
                 for r in rows:
                     sym = r["symbol"].strip().upper()
                     ex_dt = r["ex_date"].strip()
-                    ratio_str = str(r["ratio"] or "").strip()
-                    factor = 1.0
+                    try:
+                        factor = float(r["split_multiplier"])
+                    except (TypeError, ValueError):
+                        factor = 1.0
 
-                    # Parse common ratio forms e.g. "2:1", "1:2", "5:1", "1:5", "10:1"
-                    if ":" in ratio_str:
-                        parts = ratio_str.split(":")
-                        try:
-                            num = float(parts[0])
-                            den = float(parts[1])
-                            if r["action_type"] == "SPLIT" and num > 0 and den > 0:
-                                # A split of 10:1 means 1 share became 10 -> past prices must be divided by 10 (factor = den / num)
-                                factor = den / num
-                            elif r["action_type"] == "BONUS" and num > 0 and den > 0:
-                                # Bonus 1:1 means 1 bonus per 1 held -> total 2 shares (factor = den / (num + den))
-                                factor = den / (num + den)
-                        except (ValueError, ZeroDivisionError):
-                            factor = 1.0
-
-                    if factor != 1.0:
+                    if 0.0 < factor < 1.0 or (factor > 1.0 and factor != 1.0):
                         if sym not in adjustments:
                             adjustments[sym] = []
                         adjustments[sym].append({"ex_date": ex_dt, "factor": factor})
@@ -402,17 +391,15 @@ class Bhavcopy10YHarvester:
                 ))
 
         if updates:
+            # Align to canonical quant_factors_daily columns (updated_at timestamp) instead of dropped legacy cols
             with self.db.get_connection() as conn:
                 conn.executemany("""
                     INSERT INTO quant_factors_daily (
-                        symbol, trading_date, range_ratio, overnight_gap, vwap_spread, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        symbol, trading_date, is_orphaned, updated_at
+                    ) VALUES (?, ?, 0, ?)
                     ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                        range_ratio = excluded.range_ratio,
-                        overnight_gap = excluded.overnight_gap,
-                        vwap_spread = excluded.vwap_spread,
                         updated_at = excluded.updated_at;
-                """, updates)
+                """, [(u[0], u[1], u[5]) for u in updates])
                 conn.commit()
 
         logger.info(f"Computed and upserted microstructure features for {len(updates)} daily bars.")

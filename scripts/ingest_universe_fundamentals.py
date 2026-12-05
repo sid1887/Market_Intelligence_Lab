@@ -150,20 +150,20 @@ def persist_symbol_fundamentals(symbol: str, records: list):
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         for r in records:
-            # 1. financial_statements_quarterly row
+            # 1. financial_statements_quarterly row (honest provenance: yfinance, unverified)
             fsq_rows.append((
                 symbol,
                 r["period_end_date"],
                 r["filing_date"],
-                f"https://nsearchives.nseindia.com/corporate/{symbol}_{r['period_end_date']}.pdf",
-                1, # is_audited
+                None,  # source_url: do not fabricate nsearchives URLs
+                0,  # is_audited
                 r["revenue"],
                 r["ebitda"],
                 r["net_profit"],
                 r["eps"],
                 r["total_debt"],
                 r["total_equity"],
-                0.0, # cash_flow_from_ops
+                0.0,  # cash_flow_from_ops
                 now_ts
             ))
 
@@ -185,7 +185,7 @@ def persist_symbol_fundamentals(symbol: str, records: list):
                 1, # is_pit_eligible
                 "CONSOLIDATED",
                 1, # statement_version
-                "AUDITED" if r["fiscal_quarter"] == 4 else "UNAUDITED",
+                "UNAUDITED",
                 "INR",
                 "CRORE",
                 r["revenue"],
@@ -206,10 +206,10 @@ def persist_symbol_fundamentals(symbol: str, records: list):
                 0.0, # cash
                 r["total_equity"] + r["total_debt"], # total assets
                 r["shares_outstanding"],
-                "exchange_filings",
-                f"https://nsearchives.nseindia.com/corporate/{symbol}_{r['period_end_date']}.pdf",
+                "yfinance_fundamentals",
+                None,  # source_url: do not fabricate nsearchives URLs
                 now_ts,
-                "VERIFIED",
+                "UNVERIFIED",
                 0,
                 None
             ))

@@ -11,6 +11,7 @@ Enforces:
 """
 
 import re
+import sqlite3
 from datetime import datetime, date, timedelta
 from typing import Dict, List, Any, Optional, Tuple
 from src.domain.observations import MetricResult
@@ -128,15 +129,40 @@ class PointInTimeTTMBuilder:
         if self.db:
             try:
                 with self.db.get_connection() as conn:
-                    cur = conn.execute(
-                        "SELECT * FROM financial_statements WHERE symbol = ? ORDER BY period_end DESC",
-                        (symbol,)
-                    )
-                    rows = [dict(r) for r in cur.fetchall()]
-                    q_stmts = [r for r in rows if r.get("statement_type") in ("QUARTERLY", "Q")]
-                    a_stmts = [r for r in rows if r.get("statement_type") in ("ANNUAL", "A")]
-                    if not sec:
-                        sec_cur = conn.execute("SELECT sector FROM nse_equities WHERE symbol = ?", (symbol,))
+                    tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "financial_statements_quarterly" in tbls:
+                        q_cur = conn.execute(
+                            """
+                            SELECT *, period_end_date AS period_end
+                            FROM financial_statements_quarterly
+                            WHERE symbol = ?
+                              AND COALESCE(is_sector_imputed, 0) = 0
+                            ORDER BY period_end_date DESC
+                            """,
+                            (symbol,),
+                        )
+                        q_stmts = [dict(r) for r in q_cur.fetchall()]
+                    if "financial_statements_annual" in tbls:
+                        a_cur = conn.execute(
+                            """
+                            SELECT *, period_end_date AS period_end
+                            FROM financial_statements_annual
+                            WHERE symbol = ?
+                            ORDER BY period_end_date DESC
+                            """,
+                            (symbol,),
+                        )
+                        a_stmts = [dict(r) for r in a_cur.fetchall()]
+                    if not q_stmts and not a_stmts and "financial_statements" in tbls:
+                        cur = conn.execute(
+                            "SELECT * FROM financial_statements WHERE symbol = ? ORDER BY period_end DESC",
+                            (symbol,),
+                        )
+                        rows = [dict(r) for r in cur.fetchall()]
+                        q_stmts = [r for r in rows if r.get("statement_type") in ("QUARTERLY", "Q")]
+                        a_stmts = [r for r in rows if r.get("statement_type") in ("ANNUAL", "A")]
+                    if not sec and "securities_master" in tbls:
+                        sec_cur = conn.execute("SELECT sector FROM securities_master WHERE symbol = ?", (symbol,))
                         sec_row = sec_cur.fetchone()
                         if sec_row and sec_row["sector"]:
                             sec = sec_row["sector"]
@@ -264,12 +290,20 @@ class PointInTimeTTMBuilder:
             and not q.get("is_carry_forward_duplicate")
         ]
 
-        # Case 1: We have 4 contiguous quarters
-        if len(eligible_q) >= 4:
-            recent_4 = eligible_q[:4]
-            # Check accounting basis consistency
-            bases = {q.get("reporting_basis", "CONSOLIDATED") for q in recent_4}
-            basis = "CONSOLIDATED" if "CONSOLIDATED" in bases else "STANDALONE"
+        # Partition strictly by reporting_basis (never mix Consolidated + Standalone quarters in one TTM!)
+        by_basis: Dict[str, List[Dict[str, Any]]] = {"CONSOLIDATED": [], "STANDALONE": []}
+        for q in eligible_q:
+            b = str(q.get("reporting_basis") or "CONSOLIDATED").upper()
+            if b in by_basis:
+                by_basis[b].append(q)
+
+        chosen_basis = "CONSOLIDATED" if len(by_basis["CONSOLIDATED"]) >= 4 else "STANDALONE"
+        single_basis_q = by_basis[chosen_basis]
+
+        # Case 1: We have 4 contiguous quarters on ONE consistent basis
+        if len(single_basis_q) >= 4:
+            recent_4 = single_basis_q[:4]
+            basis = chosen_basis
 
             total_rev = 0.0
             total_ebitda = 0.0
@@ -297,6 +331,9 @@ class PointInTimeTTMBuilder:
             latest_q = recent_4[0]
             latest_debt = latest_q.get("total_debt")
             latest_equity = latest_q.get("total_equity")
+            latest_cash = latest_q.get("cash_and_equivalents")
+            ebit_vals = [q.get("ebit") for q in recent_4]
+            exact_ebit = sum(float(v) for v in ebit_vals) if all(v is not None for v in ebit_vals) else None
             p_end = latest_q.get("period_end_date") or latest_q.get("period_end")
 
             return cls._build_metric_dict(
@@ -311,7 +348,9 @@ class PointInTimeTTMBuilder:
                 is_financial=is_financial,
                 period_end=p_end,
                 basis=basis,
-                source_type="QUARTERLY_TTM"
+                source_type="QUARTERLY_TTM",
+                latest_cash=float(latest_cash) if latest_cash is not None else None,
+                ttm_ebit=exact_ebit,
             )
 
         # Case 2: Fallback to latest audited annual statement if available
@@ -393,7 +432,9 @@ class PointInTimeTTMBuilder:
         period_end: Optional[str],
         basis: str,
         source_type: str,
-        ttm_eps: Optional[float] = None
+        ttm_eps: Optional[float] = None,
+        latest_cash: Optional[float] = None,
+        ttm_ebit: Optional[float] = None,
     ) -> Dict[str, MetricResult]:
         """Calculates exact ratios with mathematical boundaries and reasons."""
 
@@ -477,7 +518,7 @@ class PointInTimeTTMBuilder:
                 mkt_cap = (shares_outstanding * close_price) / 1e7
             else:
                 mkt_cap = shares_outstanding * close_price
-            net_debt = float(latest_debt or 0.0)
+            net_debt = float(latest_debt or 0.0) - float(latest_cash or 0.0)
             ev = mkt_cap + net_debt
             ev_ebitda_val = round(ev / ttm_ebitda, 2)
             ev_ebitda_res = MetricResult(value=ev_ebitda_val, unit="x", status="VALID" if ev_ebitda_val > 0 else "NOT_MEANINGFUL", period_end=period_end, accounting_basis=basis)
@@ -491,8 +532,7 @@ class PointInTimeTTMBuilder:
         elif capital_employed <= 0:
             roce_res = MetricResult(value=None, unit="%", status="NOT_MEANINGFUL", reason_code="NON_POSITIVE_CAPITAL_EMPLOYED")
         else:
-            # Conservative proxy: EBIT ~ EBITDA * 0.85
-            ebit = ttm_ebitda * 0.85
+            ebit = float(ttm_ebit) if ttm_ebit is not None else (ttm_ebitda * 0.85)
             roce_val = round((ebit / capital_employed) * 100.0, 2)
             roce_res = MetricResult(value=roce_val, unit="%", status="VALID", period_end=period_end, accounting_basis=basis)
 
@@ -505,3 +545,76 @@ class PointInTimeTTMBuilder:
             "ev_ebitda": ev_ebitda_res,
             "roce_pct": roce_res,
         }
+
+
+def compute_strict_single_basis_ttm(
+    conn: sqlite3.Connection,
+    symbol: str,
+    as_of_date: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Computes strictly Point-in-Time single-basis TTM metrics from financial_statements_quarterly:
+      - Enforces COALESCE(is_sector_imputed, 0) = 0 and causal filing lag gate.
+      - Never mixes CONSOLIDATED & STANDALONE quarters in one TTM window.
+      - Computes true Net Debt = total_debt - cash_and_equivalents.
+    """
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        """
+        SELECT q.*,
+               COALESCE(q.filing_date, date(q.period_end_date, '+45 days')) AS effective_avail_date
+        FROM financial_statements_quarterly q
+        WHERE q.symbol = ?
+          AND COALESCE(q.is_sector_imputed, 0) = 0
+          AND COALESCE(q.is_carry_forward_duplicate, 0) = 0
+          AND COALESCE(q.filing_date, date(q.period_end_date, '+45 days')) <= ?
+        ORDER BY q.period_end_date DESC
+        LIMIT 16
+        """,
+        (symbol, as_of_date),
+    ).fetchall()
+    if not rows:
+        return None
+
+    row_cols = set(rows[0].keys())
+    by_basis: Dict[str, List[sqlite3.Row]] = {"CONSOLIDATED": [], "STANDALONE": []}
+    for r in rows:
+        basis = str(r["reporting_basis"] if "reporting_basis" in row_cols and r["reporting_basis"] else "CONSOLIDATED").upper()
+        if basis in by_basis and r["period_end_date"] not in {x["period_end_date"] for x in by_basis[basis]}:
+            by_basis[basis].append(r)
+
+    chosen_basis = "CONSOLIDATED" if len(by_basis["CONSOLIDATED"]) >= 4 else "STANDALONE"
+    q4 = by_basis[chosen_basis][:4]
+    if len(q4) < 4:
+        return None
+
+    latest = q4[0]
+    ttm_rev = sum(float(x["revenue"] or 0.0) for x in q4)
+    ttm_ebitda = sum(float(x["ebitda"] or 0.0) for x in q4)
+    ttm_pat = sum(float(x["net_profit"] or 0.0) for x in q4)
+    has_exact_ebit = "ebit" in row_cols and all(x["ebit"] is not None for x in q4)
+    ttm_ebit = sum(float(x["ebit"]) for x in q4) if has_exact_ebit else None
+
+    total_debt = float(latest["total_debt"] or 0.0)
+    cash_eq = float(latest["cash_and_equivalents"]) if "cash_and_equivalents" in row_cols and latest["cash_and_equivalents"] is not None else None
+    net_debt = (total_debt - cash_eq) if cash_eq is not None else None
+    opm_pct = (ttm_ebitda / ttm_rev * 100.0) if ttm_rev > 0 else None
+    equity = float(latest["total_equity"] or 0.0)
+    roe_pct = (ttm_pat / equity * 100.0) if equity > 0 else None
+    de_ratio = (total_debt / equity) if equity > 0 else None
+
+    return {
+        "symbol": symbol,
+        "as_of_date": as_of_date,
+        "reporting_basis": chosen_basis,
+        "latest_period_end": latest["period_end_date"],
+        "ttm_revenue_cr": round(ttm_rev, 4),
+        "ttm_ebitda_cr": round(ttm_ebitda, 4),
+        "ttm_ebit_cr": round(ttm_ebit, 4) if ttm_ebit is not None else None,
+        "ttm_net_profit_cr": round(ttm_pat, 4),
+        "opm_pct": round(opm_pct, 2) if opm_pct is not None else None,
+        "roe_pct": round(roe_pct, 2) if roe_pct is not None else None,
+        "debt_to_equity": round(de_ratio, 3) if de_ratio is not None else None,
+        "net_debt_cr": round(net_debt, 2) if net_debt is not None else None,
+        "ebit_estimated": not has_exact_ebit,
+    }

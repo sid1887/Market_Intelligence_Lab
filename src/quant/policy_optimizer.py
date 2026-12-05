@@ -161,7 +161,10 @@ def evaluate_policy_grid_for_regime(
                 # Micro tickets (₹2.5k) have ~1.08% DP+statutory drag -> require higher Net R:R & stricter fee cap
                 min_net_rr = round(max(1.50, 1.60 + 0.45 * fee_drag_pct), 2)
                 max_fee_drag = round(max(1.10, fee_drag_pct * 1.25), 2)
+                # Cash-gated abstention check: never force trades when expected net EV is negative
+                action_mode = "ABSTAIN_CASH" if (mean_net <= 0.0 or (regime == "HIGH_VOL_CHOP" and mean_net < 0.002)) else "ACTIVE"
                 best_entry = {
+                    "action_mode": action_mode,
                     "k_u": g["k_u"],
                     "k_l": g["k_l"],
                     "H": g["H"],
@@ -178,6 +181,7 @@ def evaluate_policy_grid_for_regime(
 
         if best_entry is None:
             best_entry = {
+                "action_mode": "ABSTAIN_CASH",
                 "k_u": 2.5,
                 "k_l": 1.25,
                 "H": 20,

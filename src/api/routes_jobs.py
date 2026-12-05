@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, status, Depends
 from pydantic import BaseModel, Field
 
 from src.storage.database import DatabaseManager
+from src.api.security import verify_ui_session_or_api_key
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["Job Engine"])
 
@@ -49,7 +50,11 @@ class JobSubmissionResponse(BaseModel):
 
 
 @router.post("", status_code=status.HTTP_202_ACCEPTED, response_model=JobSubmissionResponse)
-def enqueue_job(req: JobSubmissionRequest, db: Optional[DatabaseManager] = Depends(get_db)):
+def enqueue_job(
+    req: JobSubmissionRequest,
+    db: Optional[DatabaseManager] = Depends(get_db),
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
     if not isinstance(db, DatabaseManager):
         db = get_db()
 

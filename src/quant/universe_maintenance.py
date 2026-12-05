@@ -153,9 +153,12 @@ def run_post_eod_integrity_audit(db: DatabaseManager) -> Dict[str, Any]:
             "SELECT COUNT(*) FROM financial_statements_quarterly WHERE ABS(revenue) > 10000000"
         ).fetchone()[0]
 
+        from src.quant.eod_truth_auditor import run_comprehensive_eod_audit
+        comp_audit = run_comprehensive_eod_audit(conn)
+
         status = "PASS"
-        if coverage_pct < 90.0 or tr_anomalies > 0 or unit_anomalies > 0:
-            status = "WARN"
+        if coverage_pct < 90.0 or tr_anomalies > 0 or unit_anomalies > 0 or comp_audit.status != "PASS":
+            status = "WARN" if comp_audit.status == "PASS" else "FAIL_GATE"
 
         details = {
             "latest_date": latest_dt,
@@ -164,6 +167,9 @@ def run_post_eod_integrity_audit(db: DatabaseManager) -> Dict[str, Any]:
             "coverage_pct": coverage_pct,
             "tr_anomaly_count": tr_anomalies,
             "unit_anomaly_count": unit_anomalies,
+            "comprehensive_status": comp_audit.status,
+            "comprehensive_checks": comp_audit.checks,
+            "comprehensive_violations": comp_audit.violations,
         }
         try:
             conn.execute(
