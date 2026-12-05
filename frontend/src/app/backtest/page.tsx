@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
+const BacktestAnalyticsPanel = dynamic(() => import("@/components/BacktestAnalyticsPanel"), { ssr: false });
 import { motion, AnimatePresence } from "framer-motion";
 import Navbar from "@/components/Navbar";
 import { BentoCard } from "@/components/ui/BentoCard";
@@ -448,6 +449,7 @@ export default function BacktestPage() {
               </div>
 
               <BacktestChart data={result.equity_curve} initialCapital={initialCapital} />
+              <BacktestAnalyticsPanel equityCurve={result.equity_curve as unknown as Array<Record<string, unknown>>} />
             </motion.div>
           )}
         </AnimatePresence>

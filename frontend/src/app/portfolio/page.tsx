@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useMemo, Suspense } from "react";
+import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
+const PortfolioTaxRiskPanel = dynamic(() => import("@/components/PortfolioTaxRiskPanel"), { ssr: false });
 import { motion, AnimatePresence } from "framer-motion";
 import Navbar from "@/components/Navbar";
 import { BentoCard } from "@/components/ui/BentoCard";
@@ -1177,6 +1179,7 @@ function PortfolioContent() {
         )}
           </motion.div>
         </AnimatePresence>
+      <PortfolioTaxRiskPanel />
       </main>
 
       {/* Capital Management Modal (Extracted Subcomponent) */}

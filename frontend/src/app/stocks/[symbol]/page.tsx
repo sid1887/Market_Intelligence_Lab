@@ -21,6 +21,7 @@ const StockChart = dynamic(withRetry(() => import("@/components/StockChart")), {
 import InvestmentMemoCard, { InvestmentMemo } from "@/components/InvestmentMemoCard";
 import UnifiedIntelligenceHub, { Disclosure } from "@/components/UnifiedIntelligenceHub";
 import QuarterlyFinancialsCard, { QuarterlyStatement } from "@/components/QuarterlyFinancialsCard";
+const StockQuantilesAndShapPanel = dynamic(() => import("@/components/StockQuantilesAndShapPanel"), { ssr: false });
 import { NewsArticle } from "@/components/NewsImpactCard";
 import { FactorPentagonRadar } from "@/components/FactorPentagonRadar";
 import { RiskRewardVectorBar } from "@/components/RiskRewardVectorBar";
@@ -1373,6 +1374,9 @@ export default function StockTearsheetPage() {
             </div>
           </div>
         </section>
+
+        {/* Sector Peer Quantiles & alpha_v3 TreeSHAP Drivers */}
+        <StockQuantilesAndShapPanel symbol={data.symbol} />
 
         {/* Quarterly Financials & Performance Trajectory */}
         <section id="tearsheet-financials" className="scroll-mt-28">

@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils";
 import { ScreenerCandidate, toggleWatchlist } from "@/lib/api";
 import { ScreenerScoreCell } from "./ScreenerScoreCell";
 import { SectorHeatmap } from "./SectorHeatmap";
+import ScreenerPresetsAndAlertsBar from "./ScreenerPresetsAndAlertsBar";
 import { computeTicketFriction, TICKET_SIZES, TicketSize } from "@/lib/friction";
 
 export type SectorFilter = string;
@@ -1331,6 +1332,22 @@ function ScreenerWorkspaceComponent({
           </button>
         )}
       </div>
+
+      <ScreenerPresetsAndAlertsBar
+        currentFilters={{
+          minRoe,
+          maxPrice: maxPriceFilter,
+          above200SmaOnly: onlyAbove200Sma,
+          sectorFilter,
+        }}
+        onApplyPreset={(ast) => {
+          const clauses = Array.isArray(ast?.and) ? (ast.and as Array<Record<string, unknown>>) : [ast];
+          for (const c of clauses) {
+            if (c?.field === "roe_pct" && typeof c.value === "number") setMinRoe(c.value);
+            if (c?.field === "close" && typeof c.value === "number") handleMaxPriceChange(c.value);
+          }
+        }}
+      />
 
       {/* Main Content: Heatmap, Cards Grid, or Virtualized Table */}
       <AnimatePresence mode="wait">
