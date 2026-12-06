@@ -92,6 +92,7 @@ class ClientTelemetryManager {
       if (typeof window === "undefined") return;
       await fetch(`${API_BASE}/system/client-logs`, {
         method: "POST",
+        credentials: "same-origin",
         headers: DEFAULT_HEADERS,
         body: JSON.stringify({
           level: entry.level,

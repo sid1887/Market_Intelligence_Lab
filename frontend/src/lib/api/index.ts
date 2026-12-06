@@ -4,22 +4,16 @@
  */
 
 export function getApiBase(): string {
-  const raw = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
+  // Always route browser requests through the same-origin Next.js BFF (/api/v1)
+  if (typeof window !== "undefined") {
+    return "/api/v1";
+  }
+  const raw = process.env.BACKEND_API_URL || process.env.RENDER_BACKEND_URL || "http://127.0.0.1:8000/api/v1";
   return raw.endsWith("/api/v1") ? raw : `${raw.replace(/\/$/, "")}/api/v1`;
 }
 
 export function getDirectBackendApiBase(): string {
-  const envDirect = process.env.NEXT_PUBLIC_RENDER_BACKEND_URL;
-  if (envDirect) {
-    return envDirect.endsWith("/api/v1") ? envDirect : `${envDirect.replace(/\/$/, "")}/api/v1`;
-  }
-  if (
-    typeof window !== "undefined" &&
-    !window.location.hostname.includes("localhost") &&
-    !window.location.hostname.includes("127.0.0.1")
-  ) {
-    return "https://mil-quant-backend.onrender.com/api/v1";
-  }
+  // Eliminated direct browser-to-backend bypass; always route through same-origin BFF
   return getApiBase();
 }
 
@@ -40,17 +34,8 @@ export const DEFAULT_HEADERS: Record<string, string> = {
 };
 
 export function getUiAuthHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { ...DEFAULT_HEADERS };
-  const envToken = process.env.NEXT_PUBLIC_MIL_UI_ACCESS_TOKEN;
-  if (envToken) {
-    headers["x-mil-access-token"] = envToken;
-  } else if (typeof window !== "undefined") {
-    try {
-      const localToken = window.localStorage.getItem("mil_ui_access_token");
-      if (localToken) headers["x-mil-access-token"] = localToken;
-    } catch {}
-  }
-  return headers;
+  // Secrets are never exposed to browser bundles or localStorage; BFF authenticates via HttpOnly session cookie.
+  return { ...DEFAULT_HEADERS };
 }
 
 export async function fetchWithColdStartRetry(
@@ -64,7 +49,11 @@ export async function fetchWithColdStartRetry(
     ...((init.headers as Record<string, string>) || {}),
   };
   while (true) {
-    const res = await fetch(url, { ...init, headers: mergedHeaders });
+    const res = await fetch(url, {
+      ...init,
+      credentials: init.credentials ?? "same-origin",
+      headers: mergedHeaders,
+    });
     if ((res.status === 502 || res.status === 503 || res.status === 504) && retries < maxRetries) {
       retries++;
       console.warn(`[MIL Cloud Client] Backend cold-start waking (${res.status}). Retrying ${retries}/${maxRetries} in 3.5s...`);

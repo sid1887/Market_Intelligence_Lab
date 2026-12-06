@@ -240,7 +240,7 @@ async def get_portfolio_risk_analytics() -> Dict[str, Any]:
 # Feature 4: Backtest Extended Analytics
 # ---------------------------------------------------------------------------
 
-@router.post("/backtest/analytics")
+@router.post("/backtest/analytics", dependencies=[Depends(verify_ui_session_or_api_key)])
 async def compute_backtest_extended_analytics(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     curve = payload.get("equity_curve") or []
     return {

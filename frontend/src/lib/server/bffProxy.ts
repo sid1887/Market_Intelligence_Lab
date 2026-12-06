@@ -1,84 +1,100 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 
 export function getBackendBase(): string {
   const raw =
     process.env.BACKEND_API_URL ||
     process.env.RENDER_BACKEND_URL ||
-    process.env.NEXT_PUBLIC_API_URL ||
     "http://127.0.0.1:8000/api/v1";
   const cleaned = raw.replace(/\/+$/, "");
   return cleaned.endsWith("/api/v1") ? cleaned : `${cleaned}/api/v1`;
 }
 
+export function constantTimeEqual(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a, "utf8");
+  const bBuf = Buffer.from(b, "utf8");
+  if (aBuf.length !== bBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
+export function isSameOriginRequest(request: NextRequest): boolean {
+  const reqHost = request.nextUrl.host;
+  const origin = request.headers.get("origin");
+  const referer = request.headers.get("referer");
+  if (!origin && !referer) {
+    return true;
+  }
+  try {
+    if (origin) return new URL(origin).host === reqHost;
+    if (referer) return new URL(referer).host === reqHost;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export async function proxyBffRequest(
   request: NextRequest,
   backendNamespace: string,
-  subpath: string,
-  options: { requireUiTokenOnAll?: boolean } = {}
+  subpath: string
 ): Promise<NextResponse | Response> {
   try {
+    const requiredUiToken = (process.env.MIL_UI_ACCESS_TOKEN || "").trim();
+    if (!requiredUiToken) {
+      return NextResponse.json(
+        { error: "Service Unavailable: BFF access token (MIL_UI_ACCESS_TOKEN) is not configured." },
+        { status: 503 }
+      );
+    }
+
+    const method = request.method.toUpperCase();
+    const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    if (isMutating && !isSameOriginRequest(request)) {
+      return NextResponse.json(
+        { error: "Forbidden: Cross-origin mutating request rejected." },
+        { status: 403 }
+      );
+    }
+
+    const providedUiToken = (
+      request.headers.get("x-mil-access-token") ||
+      request.cookies.get("mil_access_token")?.value ||
+      ""
+    ).trim();
+
+    if (!providedUiToken || !constantTimeEqual(providedUiToken, requiredUiToken)) {
+      return NextResponse.json(
+        { error: "Unauthorized: Missing or invalid UI access token." },
+        { status: 401 }
+      );
+    }
+
     const backendBase = getBackendBase();
     const urlObj = new URL(request.url);
-    const targetUrl = `${backendBase}/${backendNamespace}/${subpath}${urlObj.search}`;
+    const ns = backendNamespace.replace(/^\/+|\/+$/g, "");
+    const cleanSub = subpath.replace(/^\/+/, "");
+    const joinedPath = [ns, cleanSub].filter(Boolean).join("/");
+    const targetUrl = `${backendBase}/${joinedPath}${urlObj.search}`;
 
     const headers: Record<string, string> = {
       Accept: "application/json, text/event-stream, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, */*",
       "ngrok-skip-browser-warning": "true",
+      "x-mil-access-token": requiredUiToken,
     };
 
-    const method = request.method;
-    const requiredUiToken = (process.env.MIL_UI_ACCESS_TOKEN || "").trim();
-    const isMutating = method !== "GET" && method !== "HEAD";
-    const isSensitive =
-      options.requireUiTokenOnAll ||
-      subpath.startsWith("tradebook/") ||
-      subpath.startsWith("trader-dna");
-
-    if (requiredUiToken) {
-      const providedUiToken =
-        request.headers.get("x-mil-access-token") ||
-        request.cookies.get("mil_access_token")?.value ||
-        "";
-      if (providedUiToken !== requiredUiToken) {
-        return NextResponse.json(
-          { error: "Unauthorized: Missing or invalid UI access token." },
-          { status: 401 }
-        );
-      }
-    } else if (process.env.NODE_ENV === "production" && (isMutating || isSensitive)) {
-      const reqHost = request.nextUrl.host;
-      const origin = request.headers.get("origin");
-      const referer = request.headers.get("referer");
-      let sameOrigin = false;
-      try {
-        if (origin && new URL(origin).host === reqHost) sameOrigin = true;
-        else if (!origin && referer && new URL(referer).host === reqHost) sameOrigin = true;
-      } catch {
-        sameOrigin = false;
-      }
-      const clientKey = (request.headers.get("x-api-key") || "").trim();
-      const serverApiKey = (process.env.MIL_API_KEY || "").trim();
-      if (!sameOrigin && (!serverApiKey || clientKey !== serverApiKey)) {
-        return NextResponse.json(
-          { error: "Forbidden: Cross-origin unauthenticated request rejected." },
-          { status: 403 }
-        );
-      }
-    }
-
+    // Never forward client-supplied x-api-key; inject server-only MIL_API_KEY exclusively.
     const serverApiKey = (process.env.MIL_API_KEY || "").trim();
     if (serverApiKey) {
       headers["X-API-Key"] = serverApiKey;
-    } else {
-      const clientKey = request.headers.get("x-api-key");
-      if (clientKey) headers["X-API-Key"] = clientKey;
     }
 
     const contentType = request.headers.get("content-type");
     if (contentType) headers["Content-Type"] = contentType;
 
     let body: ArrayBuffer | undefined = undefined;
-    if (method !== "GET" && method !== "HEAD") {
+    if (isMutating) {
       body = await request.arrayBuffer();
     }
 

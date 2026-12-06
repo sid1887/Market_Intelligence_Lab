@@ -25,7 +25,7 @@ from src.storage.database import DatabaseManager
 from src.client.symbol_resolver import SymbolResolver
 from src.pipeline.dynamic_ingestion import DynamicIngestionManager, _INGESTION_STATE
 from src.api.utils import get_db_connection, sanitize_for_json, safe_float, safe_int, DATABASE_PATH
-from src.api.security import verify_admin_or_sync_auth
+from src.api.security import verify_admin_or_sync_auth, verify_ui_session_or_api_key
 
 logger = logging.getLogger(__name__)
 
@@ -1430,7 +1430,10 @@ class BacktestRequest(BaseModel):
 
 @router.post("/backtest/legacy")
 @router.post("/api/v1/backtest/legacy")
-def run_legacy_backtest_endpoint(raw_body: Dict[str, Any] = Body(...)):
+def run_legacy_backtest_endpoint(
+    raw_body: Dict[str, Any] = Body(...),
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
     """Legacy single-strategy backtest endpoint (unshadowed canonical /backtest/run lives in routes_backtest.py)."""
     request = BacktestRequest(**raw_body)
     try:

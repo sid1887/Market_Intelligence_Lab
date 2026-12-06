@@ -29,7 +29,7 @@ import {
 import { RobustSSEParser, ServerSentEvent } from "@/lib/sseParser";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import { useBackButtonClose } from "@/hooks/useBackButtonClose";
-import { getApiBase, getDirectBackendApiBase, fetchWithColdStartRetry } from "@/lib/api";
+import { getApiBase, fetchWithColdStartRetry } from "@/lib/api";
 import { milEvents } from "@/lib/store";
 import { Database, Gauge, Zap } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -707,7 +707,7 @@ export default function CopilotDrawer({
   const fetchQuotaTelemetry = useCallback(async () => {
     setQuotaLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/copilot/usage`);
+      const res = await fetch("/api/copilot/usage", { credentials: "same-origin" });
       if (res.ok) {
         const json = await res.json();
         setQuotaData({
@@ -733,7 +733,7 @@ export default function CopilotDrawer({
     setIsDistilling(true);
     setDistillSuccessMessage(null);
     try {
-      const res = await fetch(`${API_BASE}/copilot/distill`, { method: "POST" });
+      const res = await fetch("/api/copilot/distill", { method: "POST", credentials: "same-origin" });
       if (res.ok) {
         setDistillSuccessMessage("Distillation tournament trained successfully!");
         void fetchQuotaTelemetry();
@@ -931,8 +931,7 @@ export default function CopilotDrawer({
     let lastTokenUsage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null = null;
 
     try {
-      const streamBase = getDirectBackendApiBase();
-      const response = await fetchWithColdStartRetry(`${streamBase}/copilot/stream`, {
+      const response = await fetchWithColdStartRetry("/api/copilot/stream", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1101,8 +1100,7 @@ export default function CopilotDrawer({
           progressPct: 60
         }));
 
-        const fbBase = getDirectBackendApiBase();
-        const fbRes = await fetchWithColdStartRetry(`${fbBase}/copilot/deliberate`, {
+        const fbRes = await fetchWithColdStartRetry("/api/copilot/deliberate", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",

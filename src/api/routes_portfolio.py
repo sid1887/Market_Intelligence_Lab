@@ -16,6 +16,7 @@ from src.storage.database import DatabaseManager
 from src.api.utils import DATABASE_PATH, sanitize_for_json, get_database_manager
 from src.quant.execution_engine import PaperTradingEngine
 from src.storage.durable_state import mark_state_dirty
+from src.api.security import is_cloud_production
 
 logger = logging.getLogger("MIL.PortfolioAPI")
 
@@ -37,7 +38,7 @@ def verify_portfolio_mutation_auth(
     4. Local development loopback (127.0.0.1/localhost) when running in non-production mode without configured key.
     """
     configured_key = (os.getenv("MIL_API_KEY") or os.getenv("MIL_INTERNAL_SYNC_SECRET") or os.getenv("INTERNAL_SYNC_TOKEN", "")).strip()
-    is_cloud_prod = bool(os.getenv("RENDER") or os.getenv("ENVIRONMENT") == "production")
+    is_cloud_prod = is_cloud_production()
 
     client_ip = request.client.host if (request and request.client) else "unknown"
 

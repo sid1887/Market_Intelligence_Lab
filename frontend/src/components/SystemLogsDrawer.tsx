@@ -105,6 +105,7 @@ export default function SystemLogsDrawer() {
   const fetchLogs = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/system/logs?limit=250&level=DEBUG`, {
+        credentials: "same-origin",
         headers: DEFAULT_HEADERS,
         cache: "no-store",
       });

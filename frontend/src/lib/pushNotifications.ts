@@ -225,12 +225,11 @@ export async function sendTestPushAlert(): Promise<{
 }> {
   try {
     const endpoint = typeof window !== "undefined" ? "/api/push/test" : `${getApiBase()}/push/test`;
-    const uiTok = typeof window !== "undefined" ? (process.env.NEXT_PUBLIC_MIL_UI_ACCESS_TOKEN || window.localStorage.getItem("mil_ui_access_token") || "") : "";
     const resp = await fetch(endpoint, {
       method: "POST",
+      credentials: "same-origin",
       headers: {
         "Content-Type": "application/json",
-        ...(uiTok ? { "x-mil-access-token": uiTok } : {}),
       },
       body: JSON.stringify({
         title: "MIL Quant · Push Verified",

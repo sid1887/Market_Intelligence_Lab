@@ -22,6 +22,7 @@ def is_cloud_production() -> bool:
         os.getenv("RENDER", "").strip().lower() in ("true", "1")
         or os.getenv("CLOUD_LIGHTWEIGHT_MODE", "").strip().lower() in ("true", "1")
         or os.getenv("ENV", "").strip().lower() in ("prod", "production")
+        or os.getenv("ENVIRONMENT", "").strip().lower() in ("prod", "production")
     )
 
 
@@ -106,4 +107,8 @@ def verify_ui_session_or_api_key(
             authorization=authorization,
         )
 
-    return "local_dev_bypass"
+    client_ip = request.client.host if (request and request.client) else "unknown"
+    if client_ip in ("127.0.0.1", "localhost", "::1", "testclient"):
+        return "local_dev_bypass"
+
+    raise HTTPException(status_code=401, detail="Invalid or missing UI session or API credentials.")

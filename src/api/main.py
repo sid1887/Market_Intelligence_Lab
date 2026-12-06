@@ -294,10 +294,20 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_origin_regex=cors_origin_regex,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"],
-    allow_headers=["*"],
-    expose_headers=["*"],
+    allow_headers=[
+        "Content-Type",
+        "Accept",
+        "Authorization",
+        "X-API-Key",
+        "X-Internal-Token",
+        "X-Internal-Sync-Secret",
+        "x-mil-access-token",
+        "X-Request-ID",
+        "ngrok-skip-browser-warning",
+    ],
+    expose_headers=["X-Request-ID", "Content-Disposition"],
 )
 app.add_middleware(GZipMiddleware, minimum_size=10000)
 
@@ -1549,7 +1559,11 @@ async def get_system_logs(
 
 @app.post("/system/client-logs")
 @app.post("/api/v1/system/client-logs")
-async def receive_client_log(req: ClientLogRequest, request: Request):
+async def receive_client_log(
+    req: ClientLogRequest,
+    request: Request,
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
     """Receives frontend warnings, errors, and unhandled rejections for unified log aggregation."""
     if len(req.message) > 8192:
         raise HTTPException(status_code=413, detail="Client log message exceeds 8 KB limit.")

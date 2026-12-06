@@ -4,6 +4,7 @@ import { Inter, JetBrains_Mono } from "next/font/google";
 import TopographicBackground from "@/components/TopographicBackground";
 import GlobalCopilotHost from "@/components/GlobalCopilotHost";
 import SystemLogsDrawer from "@/components/SystemLogsDrawer";
+import SessionUnlockGate from "@/components/SessionUnlockGate";
 import "./globals.css";
 
 const inter = Inter({
@@ -54,11 +55,13 @@ export default function RootLayout({
     <html lang="en" suppressHydrationWarning className={`dark ${inter.variable} ${jetbrainsMono.variable}`}>
       <body suppressHydrationWarning className="bg-[#040609] text-slate-100 antialiased selection:bg-cyan-500/20 selection:text-cyan-300 min-h-screen relative">
         <TopographicBackground />
-        {children}
-        <Suspense fallback={null}>
-          <GlobalCopilotHost />
-          <SystemLogsDrawer />
-        </Suspense>
+        <SessionUnlockGate>
+          {children}
+          <Suspense fallback={null}>
+            <GlobalCopilotHost />
+            <SystemLogsDrawer />
+          </Suspense>
+        </SessionUnlockGate>
       </body>
     </html>
   );
