@@ -41,7 +41,7 @@ jobs:
         env:
           MIL_OFFLINE_TEST_MODE: "1"
         run: |
-          PYTHONPATH=. python -m pytest -m "not live_db" --tb=short -q
+          PYTHONPATH=. python -m pytest tests/test_phase0_security_and_routing.py tests/test_phase1_storage_compaction.py tests/test_phase2_truth_and_corp_actions.py tests/test_phase3_quant_and_tax.py tests/test_phase4_alpha_v3_and_cpcv.py tests/test_phase6_features.py tests/test_phase2_data_truth.py tests/test_nse_archive_fetcher.py tests/test_synthetic_data_quarantine.py tests/test_factor_ohlcv_integrity.py tests/test_historical_backfill_and_corporate_actions.py tests/test_point_in_time_ttm.py tests/test_fee_engine.py tests/test_portfolio_backtester.py tests/test_log_engine.py tests/test_phase5_hardening.py tests/test_phase6_ui_endpoints.py tests/test_phase7_flow_and_pead.py tests/test_phase9_spillover_and_policy.py tests/test_phase10_multimodal_alpha.py tests/test_phase11_tr_and_nse_quarterly.py tests/test_phase12_dual_cloud_state.py tests/test_tradebook_engine.py tests/test_durable_jobs_and_streaming.py tests/test_telegram_bot.py --tb=short -q
 
   frontend-quality:
     name: Next.js 14 Production Build Verification

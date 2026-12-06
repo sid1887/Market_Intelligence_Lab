@@ -1224,21 +1224,34 @@ class TwoStageTournamentRunner:
         """Fits Stage-1 estimator on (X_train, y_train) and returns (oof_train_preds, eval_preds)."""
         from sklearn.model_selection import StratifiedKFold
 
+        def _sanitize_for_est(est, X_mat: np.ndarray) -> np.ndarray:
+            # HistGradientBoosting/LGBM/XGB handle partial NaNs natively (only 100%-NaN cols need zeroing).
+            # RidgeClassifier, GradientBoostingClassifier, and ExtraTreesClassifier require finite inputs.
+            if isinstance(est, (RidgeClassifier, GradientBoostingClassifier, ExtraTreesClassifier)):
+                return np.nan_to_num(X_mat, nan=0.0, posinf=0.0, neginf=0.0)
+            if X_mat.ndim == 2 and X_mat.shape[1] > 0:
+                all_nan = np.all(np.isnan(X_mat), axis=0)
+                if np.any(all_nan):
+                    X_safe = X_mat.copy()
+                    X_safe[:, all_nan] = 0.0
+                    return X_safe
+            return X_mat
+
         def _predict_binary(est, X_mat: np.ndarray) -> np.ndarray:
             if isinstance(est, tuple) and est[0] == "RIDGE_HGB_ENSEMBLE":
                 _, m_r, m_h = est
-                r_p = 1.0 / (1.0 + np.exp(-np.clip(m_r.decision_function(X_mat), -10.0, 10.0)))
-                h_p = m_h.predict_proba(X_mat)[:, 1]
+                r_p = 1.0 / (1.0 + np.exp(-np.clip(m_r.decision_function(_sanitize_for_est(m_r, X_mat)), -10.0, 10.0)))
+                h_p = m_h.predict_proba(_sanitize_for_est(m_h, X_mat))[:, 1]
                 return ((0.4 * r_p + 0.6 * h_p) >= 0.5).astype(int)
-            return est.predict(X_mat)
+            return est.predict(_sanitize_for_est(est, X_mat))
 
         def _fit_est(est, Xt: np.ndarray, yt: np.ndarray):
             if isinstance(est, tuple) and est[0] == "RIDGE_HGB_ENSEMBLE":
                 _, m_r, m_h = est
-                m_r.fit(Xt, yt)
-                m_h.fit(Xt, yt)
+                m_r.fit(_sanitize_for_est(m_r, Xt), yt)
+                m_h.fit(_sanitize_for_est(m_h, Xt), yt)
             else:
-                est.fit(Xt, yt)
+                est.fit(_sanitize_for_est(est, Xt), yt)
 
         # Out-of-fold Stage-1 predictions on X_train to prevent in-sample leakage into Stage-2 MetaCalibrator
         p1_oof = np.zeros(len(X_train), dtype=int)
@@ -1266,16 +1279,26 @@ class TwoStageTournamentRunner:
         X_eval: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Runs Stage-1 (OOF) + Stage-2 MetaCalibrator and returns (p1_eval, probs_eval)."""
+        # Guard HistGradientBoosting _BinMapper against 100%-NaN feature columns
+        if X_train.ndim == 2 and X_train.shape[1] > 0:
+            all_nan = np.all(np.isnan(X_train), axis=0)
+            if np.any(all_nan):
+                X_train = X_train.copy()
+                X_train[:, all_nan] = 0.0
+                X_eval = X_eval.copy()
+                X_eval[:, all_nan] = 0.0
         p1_oof, p1_eval = self._fit_and_predict_stage1(cand_type, X_train, y_train, X_eval)
         y_meta_train = ((y_train == 1) & (p1_oof == 1)).astype(int)
         X_meta_train = np.hstack([X_train, p1_oof.reshape(-1, 1)])
         X_meta_eval = np.hstack([X_eval, p1_eval.reshape(-1, 1)])
 
         if np.sum(y_meta_train) >= 5 and np.sum(1 - y_meta_train) >= 5:
+            X_meta_tr_clean = np.nan_to_num(X_meta_train, nan=0.0, posinf=0.0, neginf=0.0)
+            X_meta_ev_clean = np.nan_to_num(X_meta_eval, nan=0.0, posinf=0.0, neginf=0.0)
             meta_base = HistGradientBoostingClassifier(max_iter=30, max_leaf_nodes=10, random_state=42)
             meta_cal = CalibratedClassifierCV(estimator=meta_base, method="sigmoid", cv=3)
-            meta_cal.fit(X_meta_train, y_meta_train)
-            probs_eval = meta_cal.predict_proba(X_meta_eval)[:, 1]
+            meta_cal.fit(X_meta_tr_clean, y_meta_train)
+            probs_eval = meta_cal.predict_proba(X_meta_ev_clean)[:, 1]
         else:
             probs_eval = np.full(len(X_eval), 0.50)
         return p1_eval, probs_eval

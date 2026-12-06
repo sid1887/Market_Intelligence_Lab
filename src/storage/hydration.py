@@ -242,8 +242,10 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
             conn.execute("PRAGMA synchronous = OFF;")
             conn.execute("PRAGMA temp_store = MEMORY;")
             conn.execute("PRAGMA cache_size = -8000;")
+            conn.execute("PRAGMA foreign_keys = OFF;")
             ensure_core_tables_exist(conn)
             db.init_schema()
+            conn.execute("PRAGMA foreign_keys = OFF;")
 
             table_cols_cache: Dict[str, set] = {}
 
@@ -581,9 +583,9 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
                 for w in DEFAULT_WATCHLIST_SEED:
                     conn.execute("""
                         INSERT OR IGNORE INTO user_watchlists (
-                            symbol, company_name, sector, added_date, notes, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, (w["symbol"], w["company_name"], w["sector"], now_iso[:10], "Initial institutional seed", now_iso, now_iso))
+                            symbol, company_name, sector, added_date, notes
+                        ) VALUES (?, ?, ?, ?, ?)
+                    """, (w["symbol"], w["company_name"], w["sector"], now_iso[:10], "Initial institutional seed"))
                 conn.commit()
                 stats["watchlists_seeded"] = len(DEFAULT_WATCHLIST_SEED)
 
