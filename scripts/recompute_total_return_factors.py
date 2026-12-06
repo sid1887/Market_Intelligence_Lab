@@ -54,7 +54,7 @@ def sync_historical_dividends_from_milz(
     if not milz_path.exists():
         return 0
 
-    eng = MilzArchiveEngine(milz_path)
+    from src.data.price_policy import load_verified_milz_panel
     ca_mgr = CorporateActionsManager(db)
     synced_milz = 0
 
@@ -83,7 +83,7 @@ def sync_historical_dividends_from_milz(
 
         if sym not in sym_cache:
             try:
-                hist = eng.load_symbol_history(sym)
+                hist = load_verified_milz_panel(milz_path, db.db_path, symbol=sym)
                 if hist.empty:
                     sym_cache[sym] = (np.array([], dtype=str), np.array([], dtype=np.float64))
                 else:

@@ -22,6 +22,7 @@ import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Set, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from src.data.price_policy import upsert_ohlcv_records
 
 import pandas as pd
 import numpy as np
@@ -441,7 +442,7 @@ class FullSpectrumHarvester:
                 idx_type = meta["type"]
                 try:
                     t = yf.Ticker(yf_ticker)
-                    hist = t.history(period="max")
+                    hist = t.history(period="max", auto_adjust=False)
                     if hist.empty:
                         logger.warning(f"Could not retrieve history for index {idx_name} ({yf_ticker})")
                         continue
@@ -512,12 +513,12 @@ class FullSpectrumHarvester:
         total_bars_inserted = 0
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        def _fetch_ticker_history(sym: str, listing_dt: Optional[str]) -> Tuple[str, List[Tuple]]:
+        def _fetch_ticker_history(sym: str, listing_dt: Optional[str]) -> Tuple[str, List[Dict[str, Any]]]:
             rows = []
             for suffix in [".NS", ".BO"]:
                 try:
                     t = yf.Ticker(sym + suffix)
-                    hist = t.history(period="max")
+                    hist = t.history(period="max", auto_adjust=False)
                     if not hist.empty:
                         # Enforce IPO listing date floor if known
                         min_allowed_date = NSE_LISTING_DATES.get(sym) or listing_dt
@@ -531,13 +532,25 @@ class FullSpectrumHarvester:
                             l = float(row["Low"]) if pd.notnull(row["Low"]) else min(o, c)
                             v = int(row["Volume"]) if pd.notnull(row["Volume"]) else 0
                             turnover = round(c * v, 2)
-                            deliv_qty = None
 
-                            rows.append((
-                                sym, d_str, "EQ", o, h, l, c, c, None,
-                                v, turnover, deliv_qty, "yfinance_backfill", now_ts,
-                                None, "final_settled", "YFINANCE_BACKFILL", 0, 1, 1, 1
-                            ))
+                            rows.append({
+                                "symbol": sym,
+                                "trading_date": d_str,
+                                "series": "EQ",
+                                "open": o,
+                                "high": h,
+                                "low": l,
+                                "close": c,
+                                "ltp": c,
+                                "prev_close": None,
+                                "volume": v,
+                                "turnover": turnover,
+                                "delivery_qty": None,
+                                "trades_count": None,
+                                "source": "yfinance_backfill",
+                                "retrieval_timestamp": now_ts,
+                                "auto_adjust": False,
+                            })
                         if rows:
                             return sym, rows
                 except Exception:
@@ -555,29 +568,7 @@ class FullSpectrumHarvester:
                     try:
                         s, rows = f.result()
                         if rows:
-                            conn.executemany("""
-                                INSERT INTO ohlcv_daily (
-                                    symbol, trading_date, series, open, high, low, close, ltp, prev_close,
-                                    volume, turnover, delivery_qty, source, retrieval_timestamp,
-                                    trades_count, data_status, provenance_class, is_synthetic,
-                                    is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                                    open = excluded.open,
-                                    high = excluded.high,
-                                    low = excluded.low,
-                                    close = excluded.close,
-                                    ltp = COALESCE(excluded.ltp, ohlcv_daily.ltp),
-                                    prev_close = COALESCE(excluded.prev_close, ohlcv_daily.prev_close),
-                                    volume = excluded.volume,
-                                    turnover = COALESCE(excluded.turnover, ohlcv_daily.turnover),
-                                    delivery_qty = COALESCE(excluded.delivery_qty, ohlcv_daily.delivery_qty),
-                                    trades_count = COALESCE(excluded.trades_count, ohlcv_daily.trades_count),
-                                    source = excluded.source,
-                                    retrieval_timestamp = excluded.retrieval_timestamp,
-                                    data_status = excluded.data_status,
-                                    provenance_class = excluded.provenance_class
-                            """, rows)
+                            upsert_ohlcv_records(conn, rows, default_source="yfinance_backfill", auto_adjust=False)
                             conn.commit()
                             total_bars_inserted += len(rows)
                             logger.info(f"[TICKER BACKFILL] Ingested {len(rows)} bars for {sym}.")
@@ -718,14 +709,14 @@ class FullSpectrumHarvester:
         """
         logger.info("[MILZ COMPRESSION] Packing all ohlcv_daily bars into .milz archive...")
         t0 = time.time()
+        from src.data.price_policy import sql_verified_research_filter
+        tr_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
         with self.db.get_connection() as conn:
-            df = pd.read_sql_query("""
+            df = pd.read_sql_query(f"""
                 SELECT symbol, trading_date, open, high, low, close, volume,
                        turnover, delivery_qty, trades_count
                 FROM ohlcv_daily
-                WHERE series = 'EQ'
-                  AND COALESCE(is_synthetic, 0) = 0
-                  AND COALESCE(is_eligible_for_training, 1) = 1
+                WHERE {tr_filter}
                 ORDER BY symbol ASC, trading_date ASC
             """, conn)
 

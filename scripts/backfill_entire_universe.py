@@ -162,45 +162,28 @@ def run_full_universe_backfill(
                 if df_sym.empty:
                     continue
 
+                from src.data.price_policy import upsert_ohlcv_records
                 bars = []
                 for _, r in df_sym.iterrows():
                     c_val = round(float(r["Close"]), 2)
                     v_val = int(r["Volume"])
-                    bars.append((
-                        sym,
-                        str(r["trading_date"]),
-                        'EQ',
-                        round(float(r["Open"]), 2),
-                        round(float(r["High"]), 2),
-                        round(float(r["Low"]), 2),
-                        c_val,
-                        v_val,
-                        round(c_val * v_val, 2),
-                        'exchange_eod',
-                        'EXCHANGE_OFFICIAL',
-                        0,
-                        1,
-                        'final_settled',
-                        now_iso
-                    ))
+                    bars.append({
+                        "symbol": sym,
+                        "trading_date": str(r["trading_date"]),
+                        "series": "EQ",
+                        "open": round(float(r["Open"]), 2),
+                        "high": round(float(r["High"]), 2),
+                        "low": round(float(r["Low"]), 2),
+                        "close": c_val,
+                        "volume": v_val,
+                        "turnover": round(c_val * v_val, 2),
+                        "source": "yfinance_expander",
+                        "retrieval_timestamp": now_iso,
+                        "auto_adjust": False,
+                    })
 
                 with db.get_connection() as conn:
-                    conn.executemany("""
-                        INSERT INTO ohlcv_daily (
-                            symbol, trading_date, series, open, high, low, close, volume,
-                            turnover, source, provenance_class, is_synthetic, is_eligible_for_live_analytics,
-                            data_status, retrieval_timestamp
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                            open = excluded.open,
-                            high = excluded.high,
-                            low = excluded.low,
-                            close = excluded.close,
-                            volume = excluded.volume,
-                            turnover = excluded.turnover,
-                            is_eligible_for_live_analytics = 1,
-                            retrieval_timestamp = excluded.retrieval_timestamp
-                    """, bars)
+                    upsert_ohlcv_records(conn, bars, default_source="yfinance_expander", auto_adjust=False)
 
                     min_d = df_sym["trading_date"].min()
                     max_d = df_sym["trading_date"].max()

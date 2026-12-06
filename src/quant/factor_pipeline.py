@@ -275,15 +275,15 @@ class FactorPipeline:
         Orchestrates full factor extraction for a single symbol over its historical dates.
         """
         # 1. Fetch OHLCV
+        from src.data.price_policy import sql_verified_live_analytics_filter
+        live_filter = sql_verified_live_analytics_filter()
         with self.db.get_connection() as conn:
             cursor = conn.execute(
-                """
+                f"""
                 SELECT trading_date, open, high, low, close, volume
                 FROM ohlcv_daily
                 WHERE symbol = ? 
-                  AND series = 'EQ'
-                  AND COALESCE(is_synthetic, 0) = 0
-                  AND is_eligible_for_live_analytics = 1
+                  AND {live_filter}
                 ORDER BY trading_date ASC
                 """,
                 (symbol,)

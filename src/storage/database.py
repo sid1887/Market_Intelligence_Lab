@@ -582,78 +582,14 @@ class DatabaseManager:
         if not records:
             return 0
 
-        # Normalize optional fields so sqlite3 binding parameters are never missing
-        normalized = []
-        for r in records:
-            item = dict(r)
-            if "ltp" not in item:
-                item["ltp"] = None
-            if "prev_close" not in item:
-                item["prev_close"] = None
-            if "turnover" not in item:
-                item["turnover"] = None
-            if "delivery_qty" not in item:
-                item["delivery_qty"] = None
-            if "trades_count" not in item:
-                item["trades_count"] = None
-            if "data_status" not in item:
-                item["data_status"] = "final_settled"
-            
-            # Provenance and eligibility invariants
-            src_str = str(item.get("source", "")).lower()
-            is_synth = 1 if ("synthetic" in src_str or src_str in ("offline_multi_regime_generator", "watchlist_backfill_24m", "dynamic_ingestion_24m")) else 0
-            if "is_synthetic" not in item:
-                item["is_synthetic"] = is_synth
-            if "provenance_class" not in item:
-                item["provenance_class"] = "SYNTHETIC_TEST" if item["is_synthetic"] == 1 else "EXCHANGE_OFFICIAL"
-            if "is_eligible_for_live_analytics" not in item:
-                item["is_eligible_for_live_analytics"] = 0 if item["is_synthetic"] == 1 else 1
-            if "is_eligible_for_backtest" not in item:
-                item["is_eligible_for_backtest"] = 0 if item["is_synthetic"] == 1 else 1
-            if "is_eligible_for_training" not in item:
-                item["is_eligible_for_training"] = 0 if item["is_synthetic"] == 1 else 1
-
-            normalized.append(item)
-
-        sql = """
-        INSERT INTO ohlcv_daily (
-            symbol, trading_date, series, open, high, low, close,
-            ltp, prev_close, volume, turnover, delivery_qty,
-            source, retrieval_timestamp, trades_count, data_status,
-            provenance_class, is_synthetic, is_eligible_for_live_analytics,
-            is_eligible_for_backtest, is_eligible_for_training
-        ) VALUES (
-            :symbol, :trading_date, :series, :open, :high, :low, :close,
-            :ltp, :prev_close, :volume, :turnover, :delivery_qty,
-            :source, :retrieval_timestamp, :trades_count, :data_status,
-            :provenance_class, :is_synthetic, :is_eligible_for_live_analytics,
-            :is_eligible_for_backtest, :is_eligible_for_training
-        )
-        ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-            open = excluded.open,
-            high = excluded.high,
-            low = excluded.low,
-            close = excluded.close,
-            ltp = excluded.ltp,
-            prev_close = excluded.prev_close,
-            volume = excluded.volume,
-            turnover = excluded.turnover,
-            delivery_qty = excluded.delivery_qty,
-            source = excluded.source,
-            retrieval_timestamp = excluded.retrieval_timestamp,
-            trades_count = excluded.trades_count,
-            data_status = excluded.data_status,
-            provenance_class = excluded.provenance_class,
-            is_synthetic = excluded.is_synthetic,
-            is_eligible_for_live_analytics = excluded.is_eligible_for_live_analytics,
-            is_eligible_for_backtest = excluded.is_eligible_for_backtest,
-            is_eligible_for_training = excluded.is_eligible_for_training
-        WHERE ohlcv_daily.data_status != 'final_settled' OR excluded.data_status = 'final_settled';
-        """
-
+        from src.data.price_policy import upsert_ohlcv_records
         with self.get_connection() as conn:
-            cursor = conn.executemany(sql, normalized)
-            return cursor.rowcount
+            return upsert_ohlcv_records(
+                conn,
+                records,
+                default_source="nse_bhavcopy",
+                auto_adjust=False,
+            )
 
     def upsert_corporate_actions(self, actions: List[Dict[str, Any]]) -> int:
         if not actions:

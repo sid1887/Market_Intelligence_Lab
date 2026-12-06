@@ -56,14 +56,15 @@ class BacktestEngine:
         Strictly excludes official NSE exchange holidays (P0-02, P0-07, ADR-0009).
         """
         from src.quant.calendar import is_trading_session
+        from src.data.price_policy import sql_verified_research_filter
+        bt_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_backtest")
         with self.db.get_connection() as conn:
             cursor = conn.execute(
-                """
+                f"""
                 SELECT DISTINCT trading_date
                 FROM ohlcv_daily
-                WHERE trading_date >= ? AND trading_date <= ? AND series = 'EQ'
-                  AND COALESCE(is_synthetic, 0) = 0
-                  AND COALESCE(is_eligible_for_backtest, 1) = 1
+                WHERE trading_date >= ? AND trading_date <= ?
+                  AND {bt_filter}
                 ORDER BY trading_date ASC;
                 """,
                 (start_date, end_date)
@@ -189,14 +190,15 @@ class BacktestEngine:
         rebalance_dates = set(self._get_rebalance_dates(trading_dates, rebalance_freq))
 
         # 2. Pre-load daily prices for fast lookup: (symbol, date) -> (open, close)
+        from src.data.price_policy import sql_verified_research_filter
+        bt_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_backtest")
         with self.db.get_connection() as conn:
             cur = conn.execute(
-                """
+                f"""
                 SELECT symbol, trading_date, open, close
                 FROM ohlcv_daily
-                WHERE trading_date >= ? AND trading_date <= ? AND series = 'EQ'
-                  AND COALESCE(is_synthetic, 0) = 0
-                  AND COALESCE(is_eligible_for_backtest, 1) = 1;
+                WHERE trading_date >= ? AND trading_date <= ?
+                  AND {bt_filter};
                 """,
                 (trading_dates[0], trading_dates[-1])
             )

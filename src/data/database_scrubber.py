@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.storage.database import DatabaseManager
 from src.api.utils import DATABASE_PATH
+from src.data.price_policy import upsert_ohlcv_records
 
 logger = logging.getLogger("MIL.DatabaseScrubber")
 
@@ -251,36 +252,24 @@ class DatabaseScrubber:
                     ticker = sym + ".NS"
                     df = yf.download(ticker, period="1mo", progress=False, auto_adjust=False)
                     if df is not None and not df.empty:
-                        inserted = 0
+                        scrubber_bars = []
                         for idx_date, row in df.iterrows():
                             d_str = idx_date.strftime("%Y-%m-%d")
                             if d_str > last_d:
-                                conn.execute("""
-                                    INSERT INTO ohlcv_daily (
-                                        symbol, trading_date, open, high, low, close, volume,
-                                        series, source, provenance_class, is_synthetic,
-                                        is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'EQ', 'YFINANCE_BACKFILL', 'VERIFIED', 0, 1, 1, 1)
-                                    ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                                        open = excluded.open,
-                                        high = excluded.high,
-                                        low = excluded.low,
-                                        close = excluded.close,
-                                        volume = excluded.volume,
-                                        adj_close = COALESCE(ohlcv_daily.adj_close, excluded.adj_close),
-                                        delivery_qty = COALESCE(ohlcv_daily.delivery_qty, excluded.delivery_qty),
-                                        source = excluded.source,
-                                        provenance_class = excluded.provenance_class
-                                """, (
-                                    sym, d_str,
-                                    round(float(row["Open"]), 2),
-                                    round(float(row["High"]), 2),
-                                    round(float(row["Low"]), 2),
-                                    round(float(row["Close"]), 2),
-                                    int(row["Volume"]) if "Volume" in row and row["Volume"] > 0 else 0
-                                ))
-                                inserted += 1
-                        if inserted > 0:
+                                scrubber_bars.append({
+                                    "symbol": sym,
+                                    "trading_date": d_str,
+                                    "series": "EQ",
+                                    "open": round(float(row["Open"]), 2),
+                                    "high": round(float(row["High"]), 2),
+                                    "low": round(float(row["Low"]), 2),
+                                    "close": round(float(row["Close"]), 2),
+                                    "volume": int(row["Volume"]) if "Volume" in row and row["Volume"] > 0 else 0,
+                                    "source": "yfinance_backfill",
+                                    "auto_adjust": False,
+                                })
+                        if scrubber_bars:
+                            upsert_ohlcv_records(conn, scrubber_bars, default_source="yfinance_backfill", auto_adjust=False)
                             filled_symbols += 1
                 except Exception as e:
                     logger.debug(f"Gap backfill non-fatal error for {sym}: {e}")

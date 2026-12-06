@@ -107,6 +107,8 @@ class PITFeatureExtractor:
             sym_clause = f"AND q.symbol IN ({placeholders})"
             params.extend(symbols)
 
+        from src.data.price_policy import sql_verified_research_filter
+        tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
         sql = f"""
         SELECT 
             q.symbol,
@@ -127,10 +129,8 @@ class PITFeatureExtractor:
         FROM quant_factors_daily q
         JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
         WHERE q.trading_date = ? 
-          AND o.series = 'EQ'
           AND COALESCE(q.is_orphaned, 0) = 0
-          AND COALESCE(o.is_synthetic, 0) = 0
-          AND o.is_eligible_for_training = 1
+          AND {tr_filter}
           {sym_clause}
         """
 
@@ -175,6 +175,8 @@ class PITFeatureExtractor:
             sym_clause = f"AND q.symbol IN ({placeholders})"
             params.extend(symbols)
 
+        from src.data.price_policy import sql_verified_research_filter
+        tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
         sql = f"""
         SELECT 
             q.symbol,
@@ -195,10 +197,8 @@ class PITFeatureExtractor:
         FROM quant_factors_daily q
         JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
         WHERE q.trading_date >= ? AND q.trading_date <= ?
-          AND o.series = 'EQ'
           AND COALESCE(q.is_orphaned, 0) = 0
-          AND COALESCE(o.is_synthetic, 0) = 0
-          AND o.is_eligible_for_training = 1
+          AND {tr_filter}
           {sym_clause}
         ORDER BY q.trading_date ASC, q.symbol ASC
         """

@@ -55,8 +55,9 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
     """
     try:
         import yfinance as yf
+        from src.data.price_policy import upsert_ohlcv_records
         ticker = yf.Ticker(f"{sym}.NS")
-        df = ticker.history(period="1y", auto_adjust=True, timeout=6)
+        df = ticker.history(period="1y", auto_adjust=False, timeout=6)
         if df.empty or len(df) < 5:
             return None
 
@@ -70,13 +71,24 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
             c_low = float(row['Low'])
             c_close = float(row['Close'])
             c_vol = int(row['Volume'])
-            insert_rows.append((
-                sym, t_date, 'EQ',
-                c_open, c_high, c_low, c_close,
-                c_close, c_close, c_vol,
-                float(c_vol * c_close), 0, 'YFINANCE_DYNAMIC_BACKFILL',
-                now_iso, 0, 'final_settled', 'THIRD_PARTY_PROXY', 0, 1, 1, 1
-            ))
+            insert_rows.append({
+                "symbol": sym,
+                "trading_date": t_date,
+                "series": "EQ",
+                "open": c_open,
+                "high": c_high,
+                "low": c_low,
+                "close": c_close,
+                "ltp": c_close,
+                "prev_close": None,
+                "volume": c_vol,
+                "turnover": float(c_vol * c_close),
+                "delivery_qty": None,
+                "trades_count": None,
+                "source": "YFINANCE_DYNAMIC_BACKFILL",
+                "retrieval_timestamp": now_iso,
+                "auto_adjust": False,
+            })
             candles.append({
                 "time": t_date,
                 "open": round(c_open, 2),
@@ -84,7 +96,9 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
                 "low": round(c_low, 2),
                 "close": round(c_close, 2),
                 "volume": c_vol,
-                "provenance_class": "THIRD_PARTY_PROXY",
+                "provenance_class": "VENDOR_OBSERVED",
+                "price_basis": "RAW_EXCHANGE",
+                "data_status": "provisional_vendor",
                 "is_synthetic": False
             })
 
@@ -100,34 +114,7 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
 
         try:
             with DatabaseManager(DATABASE_PATH).get_connection() as write_conn:
-                write_conn.executemany("""
-                    INSERT INTO ohlcv_daily (
-                        symbol, trading_date, series, open, high, low, close, ltp, prev_close,
-                        volume, turnover, delivery_qty, source, retrieval_timestamp, trades_count,
-                        data_status, provenance_class, is_synthetic, is_eligible_for_live_analytics,
-                        is_eligible_for_backtest, is_eligible_for_training
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                        open = excluded.open,
-                        high = excluded.high,
-                        low = excluded.low,
-                        close = excluded.close,
-                        ltp = excluded.ltp,
-                        prev_close = excluded.prev_close,
-                        volume = excluded.volume,
-                        turnover = excluded.turnover,
-                        source = CASE WHEN ohlcv_daily.provenance_class = 'EXCHANGE_OFFICIAL' THEN ohlcv_daily.source ELSE excluded.source END,
-                        retrieval_timestamp = excluded.retrieval_timestamp,
-                        data_status = excluded.data_status,
-                        provenance_class = CASE WHEN ohlcv_daily.provenance_class = 'EXCHANGE_OFFICIAL' THEN ohlcv_daily.provenance_class ELSE excluded.provenance_class END,
-                        delivery_qty = COALESCE(ohlcv_daily.delivery_qty, excluded.delivery_qty),
-                        trades_count = COALESCE(ohlcv_daily.trades_count, excluded.trades_count),
-                        is_synthetic = ohlcv_daily.is_synthetic,
-                        is_eligible_for_live_analytics = ohlcv_daily.is_eligible_for_live_analytics,
-                        is_eligible_for_backtest = ohlcv_daily.is_eligible_for_backtest,
-                        is_eligible_for_training = ohlcv_daily.is_eligible_for_training
-                    WHERE ohlcv_daily.data_status != 'final_settled' OR ohlcv_daily.source = 'YFINANCE_DYNAMIC_BACKFILL';
-                """, insert_rows)
+                upsert_ohlcv_records(write_conn, insert_rows, default_source="YFINANCE_DYNAMIC_BACKFILL", auto_adjust=False)
 
                 write_conn.execute("""
                     INSERT INTO quant_factors_daily (
@@ -691,13 +678,12 @@ def get_stock_tearsheet(
             for r in chart_rows
         ]
 
-    # Merge cold historical candlesticks from .milz archive if available (< 3ms seek)
+    # Merge cold historical candlesticks from .milz archive only when verified against EXCHANGE_OFFICIAL SQLite rows
     milz_archive_path = Path("data/archive/bhavcopy_10y.milz")
     if milz_archive_path.exists():
         try:
-            from src.storage.compression_engine import MilzArchiveEngine
-            archive_engine = MilzArchiveEngine(milz_archive_path)
-            milz_df = archive_engine.load_symbol_history(sym)
+            from src.data.price_policy import load_verified_milz_panel
+            milz_df = load_verified_milz_panel(milz_archive_path, DATABASE_PATH, symbol=sym)
             if not milz_df.empty:
                 merged_map: Dict[str, Dict[str, Any]] = {}
                 for _, mrow in milz_df.iterrows():
@@ -1172,13 +1158,12 @@ def get_stock_history(
         for r in rows
     ]
 
-    # Merge cold historical candlesticks from .milz archive if available (< 3ms seek)
+    # Merge cold historical candlesticks from .milz archive only when verified against EXCHANGE_OFFICIAL SQLite rows
     milz_archive_path = Path("data/archive/bhavcopy_10y.milz")
     if milz_archive_path.exists():
         try:
-            from src.storage.compression_engine import MilzArchiveEngine
-            archive_engine = MilzArchiveEngine(milz_archive_path)
-            milz_df = archive_engine.load_symbol_history(sym)
+            from src.data.price_policy import load_verified_milz_panel
+            milz_df = load_verified_milz_panel(milz_archive_path, DATABASE_PATH, symbol=sym)
             if not milz_df.empty:
                 merged_map: Dict[str, Dict[str, Any]] = {}
                 for _, mrow in milz_df.iterrows():

@@ -38,8 +38,8 @@ def backtest_test_db(tmp_path):
         for s in symbols:
             conn.execute("""
                 INSERT OR IGNORE INTO securities_master (
-                    symbol, company_name, isin, industry, sector, is_active, updated_at
-                ) VALUES (?, ?, ?, 'Financials', 'Banking', 1, ?)
+                    symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at
+                ) VALUES (?, ?, ?, 'Financials', 'Banking', 'Financial Services', 1, ?)
             """, (s, f"{s} Ltd", f"INE_{s}", now_iso))
 
         # Seed 30 trading dates across the symbols
@@ -66,7 +66,7 @@ def backtest_test_db(tmp_path):
                         symbol, trading_date, open, high, low, close, volume, series,
                         source, provenance_class, is_synthetic, is_eligible_for_live_analytics,
                         retrieval_timestamp
-                    ) VALUES (?, ?, ?, ?, ?, ?, 50000, 'EQ', 'exchange_eod', 'EXCHANGE_OFFICIAL', 0, 1, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, 50000, 'EQ', 'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 0, 1, ?)
                 """, (s, d, p, p + 1.0, p - 1.0, p, now_iso))
 
                 conn.execute("""

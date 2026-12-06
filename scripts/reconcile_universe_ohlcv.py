@@ -46,14 +46,14 @@ def audit_sources():
     return rows
 
 def fetch_symbol_history(symbol: str, period: str = "5y"):
-    """Fetches authentic historical OHLCV from yfinance."""
+    """Fetches unadjusted vendor historical OHLCV from yfinance (auto_adjust=False, never repaired)."""
     ticker_sym = f"{symbol}.NS"
     try:
         t = yf.Ticker(ticker_sym)
-        hist = t.history(period=period)
+        hist = t.history(period=period, auto_adjust=False)
         if hist is None or hist.empty:
             t = yf.Ticker(symbol)
-            hist = t.history(period=period)
+            hist = t.history(period=period, auto_adjust=False)
             if hist is None or hist.empty:
                 return symbol, None
 
@@ -61,40 +61,33 @@ def fetch_symbol_history(symbol: str, period: str = "5y"):
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
         
         for dt_idx, row in hist.iterrows():
-            if pd.isna(row["Open"]) or pd.isna(row["Close"]):
+            if pd.isna(row["Open"]) or pd.isna(row["Close"]) or pd.isna(row["High"]) or pd.isna(row["Low"]):
                 continue
             d_str = dt_idx.strftime("%Y-%m-%d")
-            o = float(row["Open"])
-            h = float(row["High"]) if not pd.isna(row["High"]) else o
-            l = float(row["Low"]) if not pd.isna(row["Low"]) else o
-            c = float(row["Close"])
-            v = int(row["Volume"]) if not pd.isna(row["Volume"]) else 0
-            
-            if h < max(o, c):
-                h = max(o, c)
-            if l > min(o, c):
-                l = min(o, c)
-            if v < 0:
-                v = 0
+            o = round(float(row["Open"]), 2)
+            h = round(float(row["High"]), 2)
+            l = round(float(row["Low"]), 2)
+            c = round(float(row["Close"]), 2)
+            v = int(row["Volume"]) if not pd.isna(row["Volume"]) else None
 
-            records.append((
-                symbol,
-                d_str,
-                'EQ',
-                round(o, 2),
-                round(h, 2),
-                round(l, 2),
-                round(c, 2),
-                round(c, 2), # ltp
-                round(o, 2), # prev_close approximation
-                v,
-                None,        # turnover
-                None,        # delivery_qty
-                'nse_bhavcopy',
-                now_ts,
-                None,        # trades_count
-                'final_settled'
-            ))
+            records.append({
+                "symbol": symbol,
+                "trading_date": d_str,
+                "series": "EQ",
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "ltp": c,
+                "prev_close": None,
+                "volume": v,
+                "turnover": None,
+                "delivery_qty": None,
+                "trades_count": None,
+                "source": "yfinance_reconciled",
+                "retrieval_timestamp": now_ts,
+                "auto_adjust": False,
+            })
 
         return symbol, records
     except Exception as e:
@@ -104,24 +97,13 @@ def fetch_symbol_history(symbol: str, period: str = "5y"):
 def write_symbol_records(symbol: str, records: list) -> int:
     if not records:
         return 0
+    from src.data.price_policy import upsert_ohlcv_records
     with db_lock:
         con = get_connection()
-        cur = con.cursor()
         try:
-            # Purge synthetic sources for this symbol
-            cur.execute("""
-                DELETE FROM ohlcv_daily 
-                WHERE symbol = ? AND (source = 'offline_multi_regime_generator' OR source = 'watchlist_backfill_24m' OR source LIKE '%synthetic%')
-            """, (symbol,))
-            
-            # Insert/replace authentic records
-            cur.executemany("""
-                INSERT OR REPLACE INTO ohlcv_daily (
-                    symbol, trading_date, series, open, high, low, close, ltp, prev_close, volume, turnover, delivery_qty, source, retrieval_timestamp, trades_count, data_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, records)
+            written = upsert_ohlcv_records(con, records, default_source="yfinance_reconciled", auto_adjust=False)
             con.commit()
-            return len(records)
+            return written
         finally:
             con.close()
 

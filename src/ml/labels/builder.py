@@ -25,14 +25,14 @@ class MaturedForwardLabelBuilder:
 
     def get_trading_calendar(self) -> List[str]:
         """Returns sorted unique settled trading dates for eligible EQ series across the universe."""
+        from src.data.price_policy import sql_verified_research_filter
+        tr_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
         with self.db.get_connection() as conn:
             cur = conn.execute(
-                """
+                f"""
                 SELECT DISTINCT trading_date 
                 FROM ohlcv_daily 
-                WHERE series = 'EQ' 
-                  AND COALESCE(is_synthetic, 0) = 0 
-                  AND COALESCE(is_eligible_for_training, 1) = 1 
+                WHERE {tr_filter}
                 ORDER BY trading_date ASC
                 """
             )
@@ -63,11 +63,10 @@ class MaturedForwardLabelBuilder:
         max_idx = len(calendar) - 1
         max_evaluable_idx = max_idx - horizon
 
-        # Fetch stock close prices strictly requiring EQ series & training eligibility
+        # Fetch stock close prices strictly requiring EQ series & verified exchange training eligibility
+        from src.data.price_policy import sql_verified_research_filter
         where_clauses = [
-            "series = 'EQ'",
-            "COALESCE(is_synthetic, 0) = 0",
-            "COALESCE(is_eligible_for_training, 1) = 1"
+            sql_verified_research_filter(eligibility_col="is_eligible_for_training")
         ]
         params: List[Any] = []
         if symbols:

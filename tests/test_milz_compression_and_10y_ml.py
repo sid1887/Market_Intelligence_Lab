@@ -156,8 +156,43 @@ def test_walk_forward_ml_trainer_streaming_milz(tmp_path, in_memory_db):
 
     archive_path = tmp_path / "streaming_test.milz"
     summary_path = tmp_path / "tournament_summary.json"
+    combined_df = pd.concat(dfs, ignore_index=True)
     engine = MilzArchiveEngine(archive_path)
-    engine.write_archive(pd.concat(dfs, ignore_index=True))
+    engine.write_archive(combined_df)
+
+    # Seed matching EXCHANGE_OFFICIAL rows and securities_master records into in_memory_db
+    with in_memory_db.get_connection() as conn:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO securities_master (
+                symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at
+            ) VALUES (?, ?, ?, 'Tech', 'IT', 'Tech', 1, '2024-01-01T00:00:00Z')
+            """,
+            [(f"MOCK_{i:02d}", f"Mock {i}", f"INE_MOCK_{i:02d}") for i in range(n_sym)],
+        )
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, volume,
+                turnover, delivery_qty, trades_count,
+                source, retrieval_timestamp, data_status, provenance_class, price_basis,
+                is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training
+            ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, ?, ?, ?, 'NSE_BHAVCOPY_ARCHIVE', '2024-01-01T00:00:00Z',
+                      'final_settled', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 0, 1, 1, 1)
+            """,
+            [
+                (
+                    r["symbol"], r["trading_date"],
+                    float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]),
+                    int(r["volume"]),
+                    float(r["vwap"]) * int(r["volume"]),
+                    round((float(r["deliv_pct"]) / 10000.0) * int(r["volume"])),
+                    int(r["trades_count"]),
+                )
+                for r in combined_df[["symbol", "trading_date", "open", "high", "low", "close", "vwap", "volume", "deliv_pct", "trades_count"]].to_dict("records")
+            ],
+        )
+        conn.commit()
 
     trainer = WalkForwardMLTrainer(
         db=in_memory_db,

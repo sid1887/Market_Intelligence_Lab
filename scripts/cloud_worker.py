@@ -224,29 +224,27 @@ def bootstrap_worker_db(
                             ) VALUES (?, ?, ?, ?, ?, ?)
                         """, wl_tuples)
 
-                    # 2. Recent OHLCV bars
+                    # 2. Recent OHLCV bars (routed through canonical price_policy)
                     if recent_ohlcv:
+                        from src.data.price_policy import upsert_ohlcv_records
                         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                        bar_tuples = [
-                            (
-                                b["symbol"],
-                                b["trading_date"],
-                                "EQ",
-                                b["open"],
-                                b["high"],
-                                b["low"],
-                                b["close"],
-                                b.get("volume", 0),
-                                "EXPORT_STATE",
-                                now_iso,
-                            )
+                        bar_dicts = [
+                            {
+                                "symbol": b["symbol"],
+                                "trading_date": b["trading_date"],
+                                "series": b.get("series", "EQ"),
+                                "open": b["open"],
+                                "high": b["high"],
+                                "low": b["low"],
+                                "close": b["close"],
+                                "volume": b.get("volume", 0),
+                                "source": b.get("source") or "EXPORT_STATE",
+                                "retrieval_timestamp": now_iso,
+                                "auto_adjust": False,
+                            }
                             for b in recent_ohlcv
                         ]
-                        conn.executemany("""
-                            INSERT OR IGNORE INTO ohlcv_daily (
-                                symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, bar_tuples)
+                        upsert_ohlcv_records(conn, bar_dicts, default_source="EXPORT_STATE", auto_adjust=False)
 
                     # 3. Latest fundamental metrics from Render (prevent overwriting fundamentals with NULL)
                     if latest_funds:

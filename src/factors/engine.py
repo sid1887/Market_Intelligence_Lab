@@ -77,11 +77,13 @@ class FactorEngine:
         if df_ohlcv is not None and not df_ohlcv.empty:
             df_raw = df_ohlcv.copy()
         else:
+            from src.data.price_policy import sql_verified_live_analytics_filter
+            live_filter = sql_verified_live_analytics_filter()
             with self.db.get_connection() as conn:
-                cur = conn.execute("""
+                cur = conn.execute(f"""
                     SELECT symbol, trading_date, open, high, low, close, volume
                     FROM ohlcv_daily
-                    WHERE symbol = ? AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0
+                    WHERE symbol = ? AND {live_filter}
                     ORDER BY trading_date ASC
                 """, (sym,))
                 rows = cur.fetchall()

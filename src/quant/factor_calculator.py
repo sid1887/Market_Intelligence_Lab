@@ -140,6 +140,8 @@ def _compute_symbol_factors_chunk(args: Tuple[str, List[str], Optional[int]]) ->
                         SELECT trading_date, open, high, low, close, COALESCE(adj_close, close) AS adj_close, volume
                         FROM ohlcv_daily
                         WHERE symbol = ? AND is_synthetic = 0 AND series = 'EQ'
+                          AND COALESCE(is_eligible_for_live_analytics, 1) = 1
+                          AND COALESCE(price_basis, 'RAW_EXCHANGE') != 'VENDOR_ADJUSTED'
                         ORDER BY trading_date DESC
                         LIMIT ?
                     )
@@ -150,6 +152,8 @@ def _compute_symbol_factors_chunk(args: Tuple[str, List[str], Optional[int]]) ->
                     SELECT trading_date, open, high, low, close, COALESCE(adj_close, close) AS adj_close, volume
                     FROM ohlcv_daily
                     WHERE symbol = ? AND is_synthetic = 0 AND series = 'EQ'
+                      AND COALESCE(is_eligible_for_live_analytics, 1) = 1
+                      AND COALESCE(price_basis, 'RAW_EXCHANGE') != 'VENDOR_ADJUSTED'
                     ORDER BY trading_date ASC
                 """, (symbol,))
             rows = cur.fetchall()

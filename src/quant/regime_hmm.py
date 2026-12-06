@@ -316,9 +316,8 @@ def build_regime_feature_matrix(
     xs_df = pd.DataFrame()
     if os.path.exists(milz_path):
         try:
-            from src.storage.compression_engine import MilzArchiveEngine
-            eng = MilzArchiveEngine(milz_path)
-            panel = eng.read_all()
+            from src.data.price_policy import load_verified_milz_panel
+            panel = load_verified_milz_panel(milz_path, db_path)
             if not panel.empty and "trading_date" in panel.columns and "close" in panel.columns:
                 panel["trading_date"] = panel["trading_date"].astype(str)
                 panel = panel.sort_values(["symbol", "trading_date"])
@@ -340,12 +339,14 @@ def build_regime_feature_matrix(
 
     if xs_df.empty:
         try:
+            from src.data.price_policy import sql_verified_research_filter
+            tr_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
             with sqlite3.connect(db_path) as conn:
                 ohlcv = pd.read_sql_query(
-                    """
+                    f"""
                     SELECT symbol, trading_date, close
                     FROM ohlcv_daily
-                    WHERE is_synthetic = 0
+                    WHERE {tr_filter}
                     ORDER BY symbol, trading_date ASC
                     """,
                     conn,

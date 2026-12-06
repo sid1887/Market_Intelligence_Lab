@@ -187,19 +187,21 @@ def calibrate_and_export_conformal_cones(
     panel = pd.DataFrame()
     if os.path.exists(milz_path):
         try:
-            from src.storage.compression_engine import MilzArchiveEngine
-            panel = MilzArchiveEngine(milz_path).read_all()
+            from src.data.price_policy import load_verified_milz_panel
+            panel = load_verified_milz_panel(milz_path, db_path)
         except Exception as e:
             logger.warning(f"MILZ load fallback to SQLite for conformal calibration: {e}")
 
     if panel.empty:
         import sqlite3
+        from src.data.price_policy import sql_verified_research_filter
+        tr_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
         with sqlite3.connect(db_path) as conn:
             panel = pd.read_sql_query(
-                """
+                f"""
                 SELECT symbol, trading_date, close
                 FROM ohlcv_daily
-                WHERE is_synthetic = 0
+                WHERE {tr_filter}
                 ORDER BY symbol, trading_date ASC
                 """,
                 conn,

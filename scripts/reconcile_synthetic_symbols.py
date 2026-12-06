@@ -47,11 +47,12 @@ def reconcile_synthetic_symbols(db_path: str = "data/market_lab.db") -> None:
         logger.info(f"Fetching authentic 24M historical bars for {sym} ({yf_ticker})...")
         try:
             t = yf.Ticker(yf_ticker)
-            df = t.history(period="2y")
+            df = t.history(period="2y", auto_adjust=False)
             if df.empty:
                 logger.warning(f"No history returned for {yf_ticker}")
                 continue
 
+            from src.data.price_policy import classify_ohlcv_record
             records: List[Dict[str, Any]] = []
             for dt, row in df.iterrows():
                 d_str = dt.strftime("%Y-%m-%d")
@@ -66,6 +67,15 @@ def reconcile_synthetic_symbols(db_path: str = "data/market_lab.db") -> None:
                     logger.warning(f"Corrupt candle skipped for {sym} on {d_str}: O={o}, H={h}, L={l}, C={c}")
                     continue
 
+                policy = classify_ohlcv_record(
+                    "yfinance_reconciled",
+                    auto_adjust=False,
+                    open_p=o,
+                    high_p=h,
+                    low_p=l,
+                    close_p=c,
+                    volume=v,
+                )
                 records.append({
                     "symbol": sym,
                     "trading_date": d_str,
@@ -75,15 +85,9 @@ def reconcile_synthetic_symbols(db_path: str = "data/market_lab.db") -> None:
                     "low": l,
                     "close": c,
                     "volume": v,
-                    "source": "yfinance_reconciled",
                     "retrieval_timestamp": now_ts,
-                    "trades_count": None,  # Truth in data: trades_count not provided by vendor
-                    "data_status": "final_settled",
-                    "provenance_class": "VENDOR_OBSERVED",
-                    "is_synthetic": 0,
-                    "is_eligible_for_live_analytics": 1,
-                    "is_eligible_for_backtest": 1,
-                    "is_eligible_for_training": 1
+                    "trades_count": None,
+                    **policy,
                 })
 
             if records:

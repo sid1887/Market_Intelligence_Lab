@@ -25,6 +25,7 @@ from src.storage.database import DatabaseManager
 from src.quant.factor_pipeline import FactorPipeline
 from src.client.macro_client import MacroClient
 from src.supervisor.state_machine import SupervisorStateMachine
+from src.data.price_policy import classify_ohlcv_record, upsert_ohlcv_records
 from src.data.universe_expander import ingest_symbols_parallel, TICKER_ALIASES, BLACKLIST_SYMBOLS
 
 logger = logging.getLogger("universe_ingestion")
@@ -64,35 +65,7 @@ class UniverseIngestionManager:
                 return []
 
         with self.db.get_connection() as conn:
-            for c in candles:
-                conn.execute("""
-                    INSERT INTO ohlcv_daily (
-                        symbol, trading_date, series, open, high, low, close, ltp, prev_close,
-                        volume, source, retrieval_timestamp, data_status,
-                        provenance_class, is_synthetic,
-                        is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training
-                    ) VALUES (
-                        :symbol, :trading_date, :series, :open, :high, :low, :close, :ltp, :prev_close,
-                        :volume, :source, :retrieval_timestamp, :data_status,
-                        :provenance_class, :is_synthetic,
-                        :is_eligible_for_live_analytics, :is_eligible_for_backtest, :is_eligible_for_training
-                    )
-                    ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                        open = excluded.open,
-                        high = excluded.high,
-                        low = excluded.low,
-                        close = excluded.close,
-                        ltp = excluded.ltp,
-                        volume = excluded.volume,
-                        source = excluded.source,
-                        retrieval_timestamp = excluded.retrieval_timestamp,
-                        data_status = excluded.data_status,
-                        provenance_class = excluded.provenance_class,
-                        is_synthetic = excluded.is_synthetic,
-                        is_eligible_for_live_analytics = excluded.is_eligible_for_live_analytics,
-                        is_eligible_for_backtest = excluded.is_eligible_for_backtest,
-                        is_eligible_for_training = excluded.is_eligible_for_training;
-                """, c)
+            upsert_ohlcv_records(conn, candles, default_source="yfinance", auto_adjust=False)
             conn.commit()
         return candles
 
@@ -104,10 +77,10 @@ class UniverseIngestionManager:
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
         try:
             t = yf.Ticker(ticker_sym)
-            hist = t.history(period="5d")
+            hist = t.history(period="5d", auto_adjust=False)
             if hist is None or hist.empty:
                 t = yf.Ticker(symbol)
-                hist = t.history(period="5d")
+                hist = t.history(period="5d", auto_adjust=False)
                 if hist is None or hist.empty:
                     return symbol, []
 
@@ -127,6 +100,15 @@ class UniverseIngestionManager:
                     logger.warning(f"Corrupt or zero-volume candle rejected for {symbol} on {d_str}: O={o}, H={h}, L={l}, C={c}, V={v}")
                     continue
 
+                policy = classify_ohlcv_record(
+                    "yfinance",
+                    auto_adjust=False,
+                    open_p=o,
+                    high_p=h,
+                    low_p=l,
+                    close_p=c,
+                    volume=v,
+                )
                 candles.append({
                     "symbol": symbol,
                     "trading_date": d_str,
@@ -138,14 +120,8 @@ class UniverseIngestionManager:
                     "ltp": c,
                     "prev_close": None,
                     "volume": v,
-                    "source": "yfinance",
                     "retrieval_timestamp": now_ts,
-                    "data_status": "final_settled",
-                    "provenance_class": "VENDOR_OBSERVED",
-                    "is_synthetic": 0,
-                    "is_eligible_for_live_analytics": 1,
-                    "is_eligible_for_backtest": 1,
-                    "is_eligible_for_training": 1
+                    **policy,
                 })
             return symbol, candles
         except Exception as e:
@@ -158,7 +134,7 @@ class UniverseIngestionManager:
             return []
         try:
             t = yf.Ticker("^NSEI")
-            hist = t.history(period="5d")
+            hist = t.history(period="5d", auto_adjust=False)
             if hist is None or hist.empty:
                 return []
             now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -263,35 +239,7 @@ class UniverseIngestionManager:
 
             if all_candles:
                 with self.db.get_connection() as conn:
-                    for c in all_candles:
-                        conn.execute("""
-                            INSERT INTO ohlcv_daily (
-                                symbol, trading_date, series, open, high, low, close, ltp, prev_close,
-                                volume, source, retrieval_timestamp, data_status,
-                                provenance_class, is_synthetic,
-                                is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training
-                            ) VALUES (
-                                :symbol, :trading_date, :series, :open, :high, :low, :close, :ltp, :prev_close,
-                                :volume, :source, :retrieval_timestamp, :data_status,
-                                :provenance_class, :is_synthetic,
-                                :is_eligible_for_live_analytics, :is_eligible_for_backtest, :is_eligible_for_training
-                            )
-                            ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                                open = excluded.open,
-                                high = excluded.high,
-                                low = excluded.low,
-                                close = excluded.close,
-                                ltp = excluded.ltp,
-                                volume = excluded.volume,
-                                source = excluded.source,
-                                retrieval_timestamp = excluded.retrieval_timestamp,
-                                data_status = excluded.data_status,
-                                provenance_class = excluded.provenance_class,
-                                is_synthetic = excluded.is_synthetic,
-                                is_eligible_for_live_analytics = excluded.is_eligible_for_live_analytics,
-                                is_eligible_for_backtest = excluded.is_eligible_for_backtest,
-                                is_eligible_for_training = excluded.is_eligible_for_training;
-                        """, c)
+                    upsert_ohlcv_records(conn, all_candles, default_source="yfinance", auto_adjust=False)
                     conn.commit()
 
             total_upserted = len(all_candles)

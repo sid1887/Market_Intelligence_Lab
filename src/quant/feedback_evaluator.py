@@ -108,10 +108,12 @@ class FeedbackEvaluator:
                     continue
 
                 # Find realized close on target_date or immediate next valid session (within 4 calendar days)
+                from src.data.price_policy import sql_verified_live_analytics_filter
+                live_filter = sql_verified_live_analytics_filter()
                 cur = conn.execute(
-                    """
+                    f"""
                     SELECT close, trading_date FROM ohlcv_daily
-                    WHERE symbol = ? AND series = 'EQ' AND trading_date >= ?
+                    WHERE symbol = ? AND {live_filter} AND trading_date >= ?
                     ORDER BY trading_date ASC LIMIT 1;
                     """,
                     (sym, target_date)
@@ -151,10 +153,12 @@ class FeedbackEvaluator:
                 direction = cat["direction"].upper()
 
                 # Find 5th trading session after pub_date
+                from src.data.price_policy import sql_verified_live_analytics_filter
+                live_filter = sql_verified_live_analytics_filter()
                 cur = conn.execute(
-                    """
+                    f"""
                     SELECT close, trading_date FROM ohlcv_daily
-                    WHERE symbol = ? AND series = 'EQ' AND trading_date > ?
+                    WHERE symbol = ? AND {live_filter} AND trading_date > ?
                     ORDER BY trading_date ASC LIMIT 5;
                     """,
                     (sym, pub_date)

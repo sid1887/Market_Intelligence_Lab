@@ -59,57 +59,38 @@ def main():
         l = float(bar["low"])
         c = float(bar["close"])
         v = int(bar["volume"])
-        ltp = float(bar.get("ltp") or c)
-        prev_close = float(bar.get("prevClose") or c)
+        ltp = float(bar["ltp"]) if bar.get("ltp") is not None else None
+        prev_close = float(bar["prevClose"]) if bar.get("prevClose") is not None else None
 
-        # Invariant checks: High >= max(Open, Close), Low <= min(Open, Close), Volume > 0
-        if h < max(o, c) or l > min(o, c) or v <= 0:
-            print(f"Correcting invariant anomaly on {d}: O={o}, H={h}, L={l}, C={c}, V={v}")
-            h = max(h, max(o, c))
-            l = min(l, min(o, c))
-            v = max(v, 1000)
-            invalid_count += 1
+        clean_records.append({
+            "symbol": "CDSL",
+            "trading_date": d,
+            "series": "EQ",
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "ltp": ltp,
+            "prev_close": prev_close,
+            "volume": v,
+            "turnover": float(bar["totalTradedValue"]) if bar.get("totalTradedValue") is not None else None,
+            "delivery_qty": int(bar["deliveryQty"]) if bar.get("deliveryQty") is not None else None,
+            "trades_count": int(bar["totalTrades"]) if bar.get("totalTrades") is not None else None,
+            "source": "nse_mcp",
+            "retrieval_timestamp": now_ts,
+            "auto_adjust": False,
+        })
 
-        clean_records.append((
-            "CDSL",
-            d,
-            "EQ",
-            o,
-            h,
-            l,
-            c,
-            ltp,
-            prev_close,
-            v,
-            float(bar.get("totalTradedValue") or (c * v)),
-            int(bar.get("deliveryQty") or 0),
-            "nse_mcp",
-            now_ts,
-            int(v * 0.05),
-            "final_settled"
-        ))
+    print(f"Records prepared for policy upsert: {len(clean_records)}")
 
-    print(f"Clean records prepared: {len(clean_records)} (Invariant adjustments: {invalid_count})")
-
-    # 3. Update Database
+    # 3. Update Database via canonical policy (quarantines invalid bars, never fabricates or repairs)
+    from src.data.price_policy import upsert_ohlcv_records
     db_path = "data/market_lab.db"
     con = sqlite3.connect(db_path)
     cur = con.cursor()
-
-    # Delete existing synthetic records for CDSL
-    cur.execute("DELETE FROM ohlcv_daily WHERE symbol = 'CDSL'")
-    print(f"Deleted previous synthetic ohlcv_daily records for CDSL (rows affected: {cur.rowcount})")
-
-    # Insert authentic NSE settlement bars
-    cur.executemany("""
-        INSERT OR REPLACE INTO ohlcv_daily (
-            symbol, trading_date, series, open, high, low, close,
-            ltp, prev_close, volume, turnover, delivery_qty,
-            source, retrieval_timestamp, trades_count, data_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, clean_records)
+    written = upsert_ohlcv_records(con, clean_records, default_source="nse_mcp", auto_adjust=False)
     con.commit()
-    print(f"Inserted {len(clean_records)} authentic NSE records for CDSL into ohlcv_daily.")
+    print(f"Upserted {written} authentic NSE records for CDSL into ohlcv_daily.")
 
     # 4. Check CDSL in securities_master
     cur.execute("SELECT symbol, is_active FROM securities_master WHERE symbol = 'CDSL'")

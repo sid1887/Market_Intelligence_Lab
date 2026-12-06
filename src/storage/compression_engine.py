@@ -141,44 +141,59 @@ class MilzArchiveEngine:
         # Sort strictly by symbol and date
         work_df = work_df.sort_values(["symbol", "day_offset"]).reset_index(drop=True)
 
-        # Sanitize / calculate microstructure columns
-        if "vwap" not in work_df.columns:
-            if "turnover" in work_df.columns and "volume" in work_df.columns:
-                turn = work_df["turnover"].astype(float).values
-                vol = work_df["volume"].astype(float).values
-                hlc = (work_df["high"].values + work_df["low"].values + work_df["close"].values) / 3.0
-                vwap_vals = np.where(vol > 0, turn / np.maximum(vol, 1.0), hlc)
-                work_df["vwap"] = vwap_vals.astype(np.float32)
-            else:
-                work_df["vwap"] = ((work_df["high"] + work_df["low"] + work_df["close"]) / 3.0).astype(np.float32)
+        # Sanitize / calculate microstructure columns WITH explicit presence flags (v1.1)
+        # Never encode missing delivery_qty or trades_count as observed 0, or HLC3 as observed VWAP.
+        if "vwap" in work_df.columns:
+            vwap_obs = pd.to_numeric(work_df["vwap"], errors="coerce")
+            has_vwap = np.isfinite(vwap_obs.values)
+            work_df["vwap"] = np.where(has_vwap, vwap_obs.values, 0.0).astype(np.float32)
+        elif "turnover" in work_df.columns and "volume" in work_df.columns:
+            turn = pd.to_numeric(work_df["turnover"], errors="coerce").values
+            vol = pd.to_numeric(work_df["volume"], errors="coerce").values
+            has_vwap = np.isfinite(turn) & (turn > 0) & np.isfinite(vol) & (vol > 0)
+            vwap_vals = np.where(has_vwap, turn / np.where(vol > 0, vol, 1.0), 0.0)
+            work_df["vwap"] = vwap_vals.astype(np.float32)
         else:
-            work_df["vwap"] = work_df["vwap"].fillna((work_df["high"] + work_df["low"] + work_df["close"]) / 3.0).astype(np.float32)
+            has_vwap = np.zeros(len(work_df), dtype=bool)
+            work_df["vwap"] = np.float32(0.0)
 
         if "volume" not in work_df.columns:
             work_df["volume"] = 0
-        work_df["volume"] = work_df["volume"].fillna(0).clip(lower=0, upper=4294967295).astype(np.uint32)
+        work_df["volume"] = pd.to_numeric(work_df["volume"], errors="coerce").fillna(0).clip(lower=0, upper=4294967295).astype(np.uint32)
 
-        if "trades_count" not in work_df.columns:
-            work_df["trades_count"] = 0
-        work_df["trades_count"] = work_df["trades_count"].fillna(0).clip(lower=0, upper=4294967295).astype(np.uint32)
-
-        if "deliv_pct" not in work_df.columns:
-            if "delivery_qty" in work_df.columns:
-                dq = work_df["delivery_qty"].fillna(0).astype(float).values
-                vol = work_df["volume"].astype(float).values
-                deliv_bps = np.clip(np.where(vol > 0, (dq / np.maximum(vol, 1.0)) * 10000.0, 0.0), 0.0, 10000.0)
-                work_df["deliv_pct"] = deliv_bps.astype(np.uint16)
-            else:
-                work_df["deliv_pct"] = np.uint16(0)
+        if "trades_count" in work_df.columns:
+            tr_num = pd.to_numeric(work_df["trades_count"], errors="coerce")
+            has_trades = np.isfinite(tr_num.values)
+            work_df["trades_count"] = np.where(has_trades, tr_num.values, 0).clip(min=0, max=4294967295).astype(np.uint32)
         else:
-            raw_del = work_df["deliv_pct"].fillna(0).astype(float)
-            # If delivered as fraction 0..1 or 0..100%, scale to 0..10000 bps
-            max_val = raw_del.max()
+            has_trades = np.zeros(len(work_df), dtype=bool)
+            work_df["trades_count"] = np.uint32(0)
+
+        if "deliv_pct" in work_df.columns:
+            raw_del = pd.to_numeric(work_df["deliv_pct"], errors="coerce")
+            has_deliv = np.isfinite(raw_del.values)
+            max_val = float(raw_del[has_deliv].max()) if np.any(has_deliv) else 0.0
+            scaled_del = raw_del.copy()
             if max_val <= 1.0 and max_val > 0.0:
-                raw_del = raw_del * 10000.0
+                scaled_del = scaled_del * 10000.0
             elif max_val <= 100.0 and max_val > 1.0:
-                raw_del = raw_del * 100.0
-            work_df["deliv_pct"] = raw_del.clip(lower=0, upper=10000).astype(np.uint16)
+                scaled_del = scaled_del * 100.0
+            work_df["deliv_pct"] = np.where(has_deliv, scaled_del.values, 0).clip(min=0, max=10000).astype(np.uint16)
+        elif "delivery_qty" in work_df.columns:
+            dq_num = pd.to_numeric(work_df["delivery_qty"], errors="coerce").values
+            vol_num = work_df["volume"].astype(float).values
+            has_deliv = np.isfinite(dq_num) & (vol_num > 0)
+            deliv_bps = np.where(has_deliv, (dq_num / np.where(vol_num > 0, vol_num, 1.0)) * 10000.0, 0.0)
+            work_df["deliv_pct"] = np.clip(deliv_bps, 0.0, 10000.0).astype(np.uint16)
+        else:
+            has_deliv = np.zeros(len(work_df), dtype=bool)
+            work_df["deliv_pct"] = np.uint16(0)
+
+        work_df["_presence_flags"] = (
+            (has_vwap.astype(np.uint8) * 1)
+            | (has_trades.astype(np.uint8) * 2)
+            | (has_deliv.astype(np.uint8) * 4)
+        ).astype(np.uint8)
 
         symbols = sorted(work_df["symbol"].unique().tolist())
         symbol_to_id = {sym: idx for idx, sym in enumerate(symbols)}
@@ -208,6 +223,7 @@ class MilzArchiveEngine:
             vol_arr = group["volume"].values.astype(np.uint32)
             trades_arr = group["trades_count"].values.astype(np.uint32)
             deliv_arr = group["deliv_pct"].values.astype(np.uint16)
+            flags_arr = group["_presence_flags"].values.astype(np.uint8)
 
             raw_block = (
                 day_deltas.tobytes()
@@ -219,6 +235,7 @@ class MilzArchiveEngine:
                 + vol_arr.tobytes()
                 + trades_arr.tobytes()
                 + deliv_arr.tobytes()
+                + flags_arr.tobytes()
             )
 
             total_uncompressed_bytes += len(raw_block)
@@ -243,7 +260,7 @@ class MilzArchiveEngine:
 
         # Build header
         header = {
-            "version": "1.0",
+            "version": "1.1",
             "base_date": BASE_DATE.isoformat(),
             "symbol_to_id": symbol_to_id,
             "id_to_symbol": id_to_symbol,
@@ -352,6 +369,20 @@ class MilzArchiveEngine:
 
         # 9. deliv_pct (uint16)
         deliv_arr = np.frombuffer(raw[ptr : ptr + 2 * n], dtype=np.uint16)
+        ptr += 2 * n
+
+        # 10. v1.1 presence_flags (uint8) — preserves missing vs genuine zero.
+        # Legacy v1.0 archives lack presence metadata (missing trades/deliv encoded as 0, missing VWAP as HLC3),
+        # so treat v1.0 microstructure fields as NaN (unobserved) until migrated/re-packed to v1.1.
+        if len(raw) >= ptr + n:
+            flags_arr = np.frombuffer(raw[ptr : ptr + n], dtype=np.uint8)
+            vwap_out = np.where((flags_arr & 1) != 0, vwap_arr.astype(np.float32), np.float32(np.nan))
+            trades_out = np.where((flags_arr & 2) != 0, trades_arr.astype(np.float64), np.nan)
+            deliv_out = np.where((flags_arr & 4) != 0, deliv_arr.astype(np.float64), np.nan)
+        else:
+            vwap_out = np.full(n, np.nan, dtype=np.float32)
+            trades_out = np.full(n, np.nan, dtype=np.float64)
+            deliv_out = np.full(n, np.nan, dtype=np.float64)
 
         # Reconstruct day offsets and ISO dates
         day_offsets = np.cumsum(day_deltas)
@@ -364,10 +395,10 @@ class MilzArchiveEngine:
             "high": high_arr,
             "low": low_arr,
             "close": close_arr,
-            "vwap": vwap_arr,
+            "vwap": vwap_out,
             "volume": vol_arr,
-            "trades_count": trades_arr,
-            "deliv_pct": deliv_arr,
+            "trades_count": trades_out,
+            "deliv_pct": deliv_out,
         })
 
     def iter_symbol_chunks(

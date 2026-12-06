@@ -183,18 +183,129 @@ class WalkForwardMLTrainer:
         """
         friction_drag = get_canonical_roundtrip_friction_rate(5000.0)
 
-        # 1. Check for 10-year .milz columnar archive first
-        if self.archive_path and self.archive_path.exists():
+        # Fail-closed verified-research lookup: .milz archives carry no per-row provenance,
+        # so every archived field used for training (OHLC, volume, VWAP, delivery, trades_count)
+        # must match a verified EXCHANGE_OFFICIAL ohlcv_daily row within float32/DB precision.
+        from src.data.price_policy import sql_verified_research_filter
+        tr_filter_raw = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
+        verified_rows: Optional[Dict[Tuple[str, str], Tuple[Any, ...]]] = None
+        try:
+            with self.db.get_connection() as conn:
+                ok_cur = conn.execute(
+                    f"""
+                    SELECT symbol, trading_date, open, high, low, close,
+                           volume, turnover, delivery_qty, trades_count
+                    FROM ohlcv_daily
+                    WHERE {tr_filter_raw}
+                    """
+                )
+                verified_rows = {
+                    (str(r[0]), str(r[1])): (
+                        float(r[2]), float(r[3]), float(r[4]), float(r[5]),
+                        int(r[6]) if r[6] is not None else None,
+                        float(r[7]) if r[7] is not None else None,
+                        float(r[8]) if r[8] is not None else None,
+                        int(r[9]) if r[9] is not None else None,
+                    )
+                    for r in ok_cur.fetchall()
+                }
+        except Exception as db_err:
+            logger.error(f"[ML-TRAINER] Verified-research DB lookup failed; failing closed on .milz archive: {db_err}")
+            verified_rows = None
+
+        def _f32_tol(val: float) -> float:
+            # Pure float32 ULP + 2-decimal DB paise rounding tolerance (never a % of share price)
+            return max(0.01, 2.0 * float(np.spacing(np.float32(val))))
+
+        # 1. Check for 10-year .milz columnar archive first (strictly gated on verified_rows)
+        if verified_rows and self.archive_path and self.archive_path.exists():
             try:
                 engine = MilzArchiveEngine(self.archive_path)
                 header = engine.read_header()
                 if header and header.get("total_rows", 0) >= 100:
                     logger.info(f"[ML-TRAINER] Streaming 10-year training dataset from columnar archive: {self.archive_path}")
+                    arch_version = str(header.get("version", "1.0"))
+                    if arch_version != "1.1":
+                        logger.warning(
+                            f"[ML-TRAINER] Legacy .milz v{arch_version} archive lacks presence metadata; "
+                            "microstructure fields (vwap, trades_count, deliv_pct) excluded until re-packed to v1.1."
+                        )
                     chunk_dfs = []
                     for chunk_df in engine.iter_symbol_chunks(chunk_size=150):
                         if chunk_df.empty:
                             continue
                         chunk_df["trading_date"] = chunk_df["trading_date"].astype(str)
+                        # Enforce finite OHLCV invariants and exact field verification against DB rows
+                        valid_ohlc = (
+                            np.isfinite(chunk_df["open"])
+                            & np.isfinite(chunk_df["high"])
+                            & np.isfinite(chunk_df["low"])
+                            & np.isfinite(chunk_df["close"])
+                            & (chunk_df["open"] > 0)
+                            & (chunk_df["high"] > 0)
+                            & (chunk_df["low"] > 0)
+                            & (chunk_df["close"] > 0)
+                            & (chunk_df["high"] >= chunk_df[["open", "close"]].max(axis=1))
+                            & (chunk_df["low"] <= chunk_df[["open", "close"]].min(axis=1))
+                        )
+                        chunk_df = chunk_df[valid_ohlc].copy()
+                        if chunk_df.empty:
+                            continue
+                        keep_mask = []
+                        for s, d, ao, ah, al, ac, avol, avwap, atrades, adeliv in zip(
+                            chunk_df["symbol"], chunk_df["trading_date"],
+                            chunk_df["open"], chunk_df["high"], chunk_df["low"], chunk_df["close"],
+                            chunk_df["volume"], chunk_df["vwap"], chunk_df["trades_count"], chunk_df["deliv_pct"],
+                        ):
+                            ref = verified_rows.get((str(s), str(d)))
+                            if ref is None:
+                                keep_mask.append(False)
+                                continue
+                            vo, vh, vl, vc, vvol, vturn, vdeliv_qty, vtrades = ref
+                            ohlc_ok = (
+                                abs(float(ao) - vo) <= _f32_tol(vo)
+                                and abs(float(ah) - vh) <= _f32_tol(vh)
+                                and abs(float(al) - vl) <= _f32_tol(vl)
+                                and abs(float(ac) - vc) <= _f32_tol(vc)
+                            )
+                            if not ohlc_ok:
+                                keep_mask.append(False)
+                                continue
+                            if vvol is None or int(avol) != vvol:
+                                keep_mask.append(False)
+                                continue
+                            if arch_version == "1.1":
+                                # VWAP: if DB has observed turnover, verify exact float32 VWAP; if DB turnover is missing,
+                                # v1.1 archive must report NaN and never be treated as observed.
+                                if vturn is not None and vturn > 0 and vvol > 0:
+                                    exp_vwap = float(np.float32(vturn / vvol))
+                                    if pd.isna(avwap) or not np.isfinite(avwap) or abs(float(avwap) - exp_vwap) > _f32_tol(exp_vwap):
+                                        keep_mask.append(False)
+                                        continue
+                                elif not pd.isna(avwap):
+                                    keep_mask.append(False)
+                                    continue
+                                # trades_count: genuine 0 or positive must match; missing DB trades_count must be NaN
+                                if vtrades is not None:
+                                    if pd.isna(atrades) or int(atrades) != vtrades:
+                                        keep_mask.append(False)
+                                        continue
+                                elif not pd.isna(atrades):
+                                    keep_mask.append(False)
+                                    continue
+                                # deliv_pct: genuine value must match within 1 bps; missing DB delivery_qty must be NaN
+                                if vdeliv_qty is not None and vvol > 0:
+                                    exp_deliv = int(np.uint16(np.clip((vdeliv_qty / vvol) * 10000.0, 0.0, 10000.0)))
+                                    if pd.isna(adeliv) or abs(int(adeliv) - exp_deliv) > 1:
+                                        keep_mask.append(False)
+                                        continue
+                                elif not pd.isna(adeliv):
+                                    keep_mask.append(False)
+                                    continue
+                            keep_mask.append(True)
+                        chunk_df = chunk_df[keep_mask].copy()
+                        if chunk_df.empty:
+                            continue
                         chunk_df["close"] = chunk_df["close"].astype(np.float32)
                         chunk_df["forward_close"] = chunk_df.groupby("symbol")["close"].shift(-horizon_days)
                         chunk_df["raw_fwd"] = (chunk_df["forward_close"] / chunk_df["close"]) - 1.0
@@ -211,13 +322,14 @@ class WalkForwardMLTrainer:
                         chunk_df["sma_50"] = chunk_df.groupby("symbol")["close"].rolling(50).mean().reset_index(0, drop=True).fillna(chunk_df["close"])
                         chunk_df["sma_200"] = chunk_df.groupby("symbol")["close"].rolling(200).mean().reset_index(0, drop=True).fillna(chunk_df["close"])
 
-                        # Microstructure features
-                        vwap_safe = np.where(chunk_df["vwap"] > 0, chunk_df["vwap"], chunk_df["close"])
-                        chunk_df["vwap_spread_pct"] = ((chunk_df["close"] - vwap_safe) / vwap_safe).astype(np.float32)
+                        # Microstructure features (preserve NaN when unobserved; never fabricate 0.5 or close proxy)
+                        vwap_vals = pd.to_numeric(chunk_df["vwap"], errors="coerce").to_numpy(dtype=np.float32)
+                        vwap_obs = np.where(np.isfinite(vwap_vals) & (vwap_vals > 0), vwap_vals, np.nan)
+                        chunk_df["vwap_spread_pct"] = ((chunk_df["close"] - vwap_obs) / vwap_obs).astype(np.float32)
 
                         prev_c = chunk_df.groupby("symbol")["close"].shift(1)
                         chunk_df["overnight_gap_pct"] = ((chunk_df["open"] - prev_c) / prev_c).fillna(0.0).astype(np.float32)
-                        chunk_df["delivery_pct_rank"] = (chunk_df["deliv_pct"].astype(np.float32) / 10000.0).fillna(0.5)
+                        chunk_df["delivery_pct_rank"] = (pd.to_numeric(chunk_df["deliv_pct"], errors="coerce").astype(np.float32) / 10000.0)
 
                         clean_chunk = chunk_df.dropna(subset=["forward_return"]).copy()
                         if not clean_chunk.empty:
@@ -277,7 +389,8 @@ class WalkForwardMLTrainer:
                 factors_daily_rows = conn.execute("SELECT count(*) FROM factors_daily").fetchone()[0]
 
             if factors_daily_rows >= 100:
-                sql = """
+                tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+                sql = f"""
                 SELECT 
                     f.symbol,
                     f.trading_date,
@@ -290,12 +403,15 @@ class WalkForwardMLTrainer:
                     COALESCE(f.volatility_20d, 0.20) as volatility_20d,
                     COALESCE(f.rsi_14, 50.0) as rsi_14
                 FROM factors_daily f
+                JOIN ohlcv_daily o ON f.symbol = o.symbol AND f.trading_date = o.trading_date
                 WHERE f.close IS NOT NULL AND f.close > 0
+                  AND {tr_filter}
                 ORDER BY f.symbol, f.trading_date ASC
                 """
             else:
                 # Resilient fallback to canonical quant_factors_daily joined with ohlcv_daily
-                sql = """
+                tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+                sql = f"""
                 SELECT 
                     q.symbol,
                     q.trading_date,
@@ -309,9 +425,8 @@ class WalkForwardMLTrainer:
                     50.0 as rsi_14
                 FROM quant_factors_daily q
                 JOIN ohlcv_daily o ON q.symbol = o.symbol AND q.trading_date = o.trading_date
-                WHERE (o.series = 'EQ' OR o.series IS NULL OR o.series = '')
-                  AND o.close IS NOT NULL AND o.close > 0
-                  AND COALESCE(o.is_eligible_for_training, 1) = 1
+                WHERE o.close IS NOT NULL AND o.close > 0
+                  AND {tr_filter}
                 ORDER BY q.symbol, q.trading_date ASC
                 """
             df = pd.read_sql_query(sql, conn)

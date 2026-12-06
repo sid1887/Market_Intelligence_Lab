@@ -81,13 +81,14 @@ class PortfolioBacktester:
 
     def _get_trading_calendar(self, start_date: str, end_date: str) -> List[str]:
         """Retrieves all settled trading sessions in chronological order."""
+        from src.data.price_policy import sql_verified_research_filter
+        bt_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_backtest")
         with self.db.get_connection() as conn:
-            cur = conn.execute("""
+            cur = conn.execute(f"""
                 SELECT DISTINCT trading_date
                 FROM ohlcv_daily
                 WHERE trading_date >= ? AND trading_date <= ?
-                  AND series = 'EQ'
-                  AND COALESCE(is_synthetic, 0) = 0
+                  AND {bt_filter}
                 ORDER BY trading_date ASC
             """, (start_date, end_date))
             dates = [str(r[0]) for r in cur.fetchall()]
@@ -340,12 +341,14 @@ class PortfolioBacktester:
             logger.warning(f"Could not load ML horizon models: {e}. Using factor rank fallback.")
 
         # 2. Pre-cache daily closing and open prices: (symbol, date) -> price (ADR-0009: Signal at Close t, Fill at Open t+1)
+        from src.data.price_policy import sql_verified_research_filter
+        bt_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_backtest")
         with self.db.get_connection() as conn:
-            cur = conn.execute("""
+            cur = conn.execute(f"""
                 SELECT symbol, trading_date, open, close
                 FROM ohlcv_daily
                 WHERE trading_date >= ? AND trading_date <= ?
-                  AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0
+                  AND {bt_filter}
             """, (trading_dates[0], trading_dates[-1]))
             price_map: Dict[Tuple[str, str], float] = {}
             open_price_map: Dict[Tuple[str, str], float] = {}

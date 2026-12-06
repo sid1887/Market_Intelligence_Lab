@@ -250,59 +250,32 @@ class Bhavcopy10YHarvester:
             hot_records = [r for r in harvested_records if r["trading_date"] >= cutoff_hot]
             if hot_records:
                 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                params = [
-                    (
-                        r["symbol"],
-                        r["trading_date"],
-                        r.get("series", "EQ"),
-                        r["open"],
-                        r["high"],
-                        r["low"],
-                        r["close"],
-                        r.get("volume", 0),
-                        r.get("turnover"),
-                        r.get("delivery_qty"),
-                        r.get("prev_close"),
-                        r.get("source", "NSE_BHAVCOPY_ARCHIVE"),
-                        r.get("provenance_class", "EXCHANGE_OFFICIAL"),
-                        0,  # is_synthetic
-                        1,  # is_eligible_for_live_analytics
-                        1,  # is_eligible_for_backtest
-                        1,  # is_eligible_for_training
-                        now_iso
-                    )
+                from src.data.price_policy import upsert_ohlcv_records
+                bar_dicts = [
+                    {
+                        "symbol": r["symbol"],
+                        "trading_date": r["trading_date"],
+                        "series": r.get("series", "EQ"),
+                        "open": r["open"],
+                        "high": r["high"],
+                        "low": r["low"],
+                        "close": r["close"],
+                        "volume": r.get("volume", 0),
+                        "turnover": r.get("turnover"),
+                        "delivery_qty": r.get("delivery_qty"),
+                        "prev_close": r.get("prev_close"),
+                        "source": r.get("source", "NSE_BHAVCOPY_ARCHIVE"),
+                        "retrieval_timestamp": now_iso,
+                        "auto_adjust": False,
+                    }
                     for r in hot_records
                 ]
                 with self.db.get_connection() as conn:
-                    conn.executemany("""
-                        INSERT INTO ohlcv_daily (
-                            symbol, trading_date, series, open, high, low, close, volume,
-                            turnover, delivery_qty, prev_close,
-                            source, provenance_class, is_synthetic, is_eligible_for_live_analytics,
-                            is_eligible_for_backtest, is_eligible_for_training, retrieval_timestamp
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                            open = excluded.open,
-                            high = excluded.high,
-                            low = excluded.low,
-                            close = excluded.close,
-                            volume = excluded.volume,
-                            turnover = COALESCE(excluded.turnover, ohlcv_daily.turnover),
-                            delivery_qty = COALESCE(excluded.delivery_qty, ohlcv_daily.delivery_qty),
-                            prev_close = COALESCE(excluded.prev_close, ohlcv_daily.prev_close),
-                            source = excluded.source,
-                            provenance_class = CASE 
-                                WHEN ohlcv_daily.provenance_class = 'EXCHANGE_OFFICIAL' THEN 'EXCHANGE_OFFICIAL' 
-                                ELSE excluded.provenance_class 
-                            END,
-                            is_synthetic = excluded.is_synthetic,
-                            is_eligible_for_live_analytics = 1,
-                            is_eligible_for_backtest = 1,
-                            is_eligible_for_training = 1,
-                            retrieval_timestamp = excluded.retrieval_timestamp;
-                    """, params)
+                    written = upsert_ohlcv_records(
+                        conn, bar_dicts, default_source="NSE_BHAVCOPY_ARCHIVE", auto_adjust=False
+                    )
                     conn.commit()
-                logger.info(f"Upserted {len(params)} hot-tier bars into SQLite ohlcv_daily.")
+                logger.info(f"Upserted {written} hot-tier bars into SQLite ohlcv_daily.")
 
         # 3. Update checkpoint
         is_done = (new_earliest <= target_start_date)

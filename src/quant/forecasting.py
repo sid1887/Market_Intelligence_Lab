@@ -138,10 +138,12 @@ class EconometricForecaster:
         h_days = min(max(1, int(horizon_days)), 60)
 
         # 1. Fetch historical OHLCV bars strictly up to cutoff_date
-        query = """
+        from src.data.price_policy import sql_verified_live_analytics_filter
+        live_filter = sql_verified_live_analytics_filter()
+        query = f"""
             SELECT trading_date, close, open, high, low, volume
             FROM ohlcv_daily
-            WHERE symbol = ? AND COALESCE(is_synthetic, 0) = 0
+            WHERE symbol = ? AND {live_filter}
         """
         params: List[Any] = [sym]
 

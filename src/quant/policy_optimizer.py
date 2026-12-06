@@ -233,8 +233,8 @@ def run_policy_optimization(
 
     if os.path.exists(milz_path):
         try:
-            from src.storage.compression_engine import MilzArchiveEngine
-            panel = MilzArchiveEngine(milz_path).read_all()
+            from src.data.price_policy import load_verified_milz_panel
+            panel = load_verified_milz_panel(milz_path, db_path)
             top_syms = panel["symbol"].value_counts().head(50).index
             sub = panel[panel["symbol"].isin(top_syms)].sort_values(["symbol", "trading_date"]).copy()
             sub["ret_1d"] = sub.groupby("symbol")["close"].pct_change()

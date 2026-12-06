@@ -20,6 +20,7 @@ import yfinance as yf
 
 from src.storage.database import DatabaseManager
 from src.data.instrument_master import NSE_LISTING_DATES
+from src.data.price_policy import upsert_ohlcv_records
 
 logger = logging.getLogger("MIL.UniverseExpander")
 
@@ -411,26 +412,27 @@ def ingest_symbols_parallel(
 
                     d_str = dt_idx.strftime("%Y-%m-%d") if hasattr(dt_idx, "strftime") else str(dt_idx)[:10]
 
-                    chunk_bars.append((
-                        orig_sym,
-                        d_str,
-                        'EQ',
-                        o, h, l, c, v,
-                        round(float(c * v), 2),
-                        'exchange_eod',
-                        'EXCHANGE_OFFICIAL',
-                        0,  # is_synthetic = 0
-                        1,  # is_eligible_for_live_analytics = 1
-                        'final_settled',
-                        now_iso
-                    ))
+                    chunk_bars.append({
+                        "symbol": orig_sym,
+                        "trading_date": d_str,
+                        "series": "EQ",
+                        "open": o,
+                        "high": h,
+                        "low": l,
+                        "close": c,
+                        "volume": v,
+                        "turnover": round(float(c * v), 2),
+                        "source": "yfinance_expander",
+                        "retrieval_timestamp": now_iso,
+                        "auto_adjust": False,
+                    })
             except Exception as e:
                 logger.debug(f"Failed parsing bars for {mapped_ticker}: {e}")
                 continue
 
         return chunk_bars
 
-    all_bars: List[tuple] = []
+    all_bars: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(_fetch_chunk, ch) for ch in chunks]
         for f in as_completed(futures):
@@ -446,26 +448,11 @@ def ingest_symbols_parallel(
         with db.get_connection() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.executemany("""
-                INSERT INTO ohlcv_daily (
-                    symbol, trading_date, series, open, high, low, close, volume,
-                    turnover, source, provenance_class, is_synthetic, is_eligible_for_live_analytics,
-                    data_status, retrieval_timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                    open = excluded.open,
-                    high = excluded.high,
-                    low = excluded.low,
-                    close = excluded.close,
-                    volume = excluded.volume,
-                    turnover = excluded.turnover,
-                    is_eligible_for_live_analytics = 1,
-                    retrieval_timestamp = excluded.retrieval_timestamp
-            """, all_bars)
+            upsert_ohlcv_records(conn, all_bars, default_source="yfinance_expander", auto_adjust=False)
             conn.commit()
 
     duration = round(time.time() - t0, 3)
-    distinct_symbols = len(set(b[0] for b in all_bars))
+    distinct_symbols = len(set(b["symbol"] for b in all_bars))
     logger.info(f"Ingested {len(all_bars)} bars for {distinct_symbols} symbols in {duration}s via {max_workers} threads.")
     return {
         "status": "SUCCESS",
@@ -732,42 +719,24 @@ class UniverseExpander:
 
                 bars_to_insert = []
                 for _, r in df.iterrows():
-                    bars_to_insert.append((
-                        sym,
-                        str(r["trading_date"]),
-                        'EQ',
-                        round(float(r["Open"]), 2),
-                        round(float(r["High"]), 2),
-                        round(float(r["Low"]), 2),
-                        round(float(r["Close"]), 2),
-                        int(r["Volume"]),
-                        round(float(r["Close"] * r["Volume"]), 2),
-                        'exchange_eod',
-                        'EXCHANGE_OFFICIAL',
-                        0,  # is_synthetic = 0
-                        1,  # is_eligible_for_live_analytics = 1
-                        'final_settled',
-                        now_iso
-                    ))
+                    bars_to_insert.append({
+                        "symbol": sym,
+                        "trading_date": str(r["trading_date"]),
+                        "series": "EQ",
+                        "open": round(float(r["Open"]), 2),
+                        "high": round(float(r["High"]), 2),
+                        "low": round(float(r["Low"]), 2),
+                        "close": round(float(r["Close"]), 2),
+                        "volume": int(r["Volume"]),
+                        "turnover": round(float(r["Close"] * r["Volume"]), 2),
+                        "source": "yfinance_expander",
+                        "retrieval_timestamp": now_iso,
+                        "auto_adjust": False,
+                    })
 
-                # Bulk insert bars with full analytics eligibility
+                # Bulk insert bars with canonical vendor provenance & eligibility policy
                 with self.db.get_connection() as conn:
-                    conn.executemany("""
-                        INSERT INTO ohlcv_daily (
-                            symbol, trading_date, series, open, high, low, close, volume,
-                            turnover, source, provenance_class, is_synthetic, is_eligible_for_live_analytics,
-                            data_status, retrieval_timestamp
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                            open = excluded.open,
-                            high = excluded.high,
-                            low = excluded.low,
-                            close = excluded.close,
-                            volume = excluded.volume,
-                            turnover = excluded.turnover,
-                            is_eligible_for_live_analytics = 1,
-                            retrieval_timestamp = excluded.retrieval_timestamp
-                    """, bars_to_insert)
+                    upsert_ohlcv_records(conn, bars_to_insert, default_source="yfinance_expander", auto_adjust=False)
 
                 # Incremental Factor Computation for Symbol
                 self._compute_symbol_factors(sym)
@@ -948,41 +917,23 @@ class UniverseExpander:
 
                     bars = []
                     for _, r in df_sym.iterrows():
-                        bars.append((
-                            sym,
-                            str(r["trading_date"]),
-                            'EQ',
-                            round(float(r["Open"]), 2),
-                            round(float(r["High"]), 2),
-                            round(float(r["Low"]), 2),
-                            round(float(r["Close"]), 2),
-                            int(r["Volume"]),
-                            round(float(r["Close"] * r["Volume"]), 2),
-                            'exchange_eod',
-                            'EXCHANGE_OFFICIAL',
-                            0,
-                            1,
-                            'final_settled',
-                            now_iso
-                        ))
+                        bars.append({
+                            "symbol": sym,
+                            "trading_date": str(r["trading_date"]),
+                            "series": "EQ",
+                            "open": round(float(r["Open"]), 2),
+                            "high": round(float(r["High"]), 2),
+                            "low": round(float(r["Low"]), 2),
+                            "close": round(float(r["Close"]), 2),
+                            "volume": int(r["Volume"]),
+                            "turnover": round(float(r["Close"] * r["Volume"]), 2),
+                            "source": "yfinance_expander",
+                            "retrieval_timestamp": now_iso,
+                            "auto_adjust": False,
+                        })
 
                     with self.db.get_connection() as conn:
-                        conn.executemany("""
-                            INSERT INTO ohlcv_daily (
-                                symbol, trading_date, series, open, high, low, close, volume,
-                                turnover, source, provenance_class, is_synthetic, is_eligible_for_live_analytics,
-                                data_status, retrieval_timestamp
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                                open = excluded.open,
-                                high = excluded.high,
-                                low = excluded.low,
-                                close = excluded.close,
-                                volume = excluded.volume,
-                                turnover = excluded.turnover,
-                                is_eligible_for_live_analytics = 1,
-                                retrieval_timestamp = excluded.retrieval_timestamp
-                        """, bars)
+                        upsert_ohlcv_records(conn, bars, default_source="yfinance_expander", auto_adjust=False)
 
                         min_d = df_sym["trading_date"].min()
                         max_d = df_sym["trading_date"].max()

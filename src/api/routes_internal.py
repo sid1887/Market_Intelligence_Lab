@@ -579,41 +579,33 @@ def sync_internal_state_endpoint(
     # 5. OHLCV Bars Upsert
     if payload.ohlcv_bars:
         try:
+            from src.data.price_policy import upsert_ohlcv_records
             with db.get_connection() as conn:
                 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                bar_tuples = []
-                for b in payload.ohlcv_bars:
-                    bar_tuples.append((
-                        b["symbol"],
-                        b["trading_date"],
-                        b.get("series", "EQ"),
-                        b.get("open"),
-                        b.get("high"),
-                        b.get("low"),
-                        b["close"],
-                        b.get("prev_close"),
-                        b.get("volume", 0),
-                        "INTERNAL_SYNC",
-                        now_iso,
-                    ))
-                conn.executemany("""
-                    INSERT INTO ohlcv_daily (
-                        symbol, trading_date, series, open, high, low, close, prev_close, volume, source, retrieval_timestamp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                        open = COALESCE(excluded.open, ohlcv_daily.open),
-                        high = COALESCE(excluded.high, ohlcv_daily.high),
-                        low = COALESCE(excluded.low, ohlcv_daily.low),
-                        close = excluded.close,
-                        prev_close = COALESCE(excluded.prev_close, ohlcv_daily.prev_close),
-                        volume = COALESCE(excluded.volume, ohlcv_daily.volume),
-                        source = CASE WHEN ohlcv_daily.provenance_class = 'EXCHANGE_OFFICIAL' THEN ohlcv_daily.source ELSE excluded.source END,
-                        retrieval_timestamp = excluded.retrieval_timestamp
-                    WHERE ohlcv_daily.data_status != 'final_settled' OR ohlcv_daily.source = 'INTERNAL_SYNC';
-                """, bar_tuples)
+                bar_dicts = [
+                    {
+                        "symbol": b["symbol"],
+                        "trading_date": b["trading_date"],
+                        "series": b.get("series", "EQ"),
+                        "open": b.get("open"),
+                        "high": b.get("high"),
+                        "low": b.get("low"),
+                        "close": b["close"],
+                        "prev_close": b.get("prev_close"),
+                        "volume": b.get("volume", 0),
+                        "turnover": b.get("turnover"),
+                        "delivery_qty": b.get("delivery_qty"),
+                        "trades_count": b.get("trades_count"),
+                        "source": b.get("source") or "INTERNAL_SYNC",
+                        "retrieval_timestamp": now_iso,
+                        "auto_adjust": False,
+                    }
+                    for b in payload.ohlcv_bars
+                ]
+                written = upsert_ohlcv_records(conn, bar_dicts, default_source="INTERNAL_SYNC", auto_adjust=False)
                 conn.commit()
-                counts["ohlcv_bars"] = len(bar_tuples)
-                logger.info(f"[INTERNAL-SYNC] Upserted {len(bar_tuples)} daily OHLCV bars.")
+                counts["ohlcv_bars"] = written
+                logger.info(f"[INTERNAL-SYNC] Upserted {written} daily OHLCV bars.")
         except Exception as e:
             logger.error(f"[INTERNAL-SYNC] Error upserting OHLCV bars: {e}", exc_info=True)
 

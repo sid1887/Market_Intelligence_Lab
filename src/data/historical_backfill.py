@@ -338,37 +338,9 @@ class HistoricalBackfillCoordinator:
                 bars = self._load_authentic_bars_for_month(sym, y, m)
 
                 if bars and len(bars) > 0:
-                    # Authentic exchange data found: insert with is_synthetic = 0
+                    from src.data.price_policy import upsert_ohlcv_records
                     with self.db.get_connection() as conn:
-                        conn.executemany("""
-                            INSERT INTO ohlcv_daily (
-                                symbol, trading_date, series, open, high, low, close,
-                                volume, source, retrieval_timestamp, data_status,
-                                provenance_class, is_synthetic, is_eligible_for_live_analytics,
-                                is_eligible_for_backtest, is_eligible_for_training
-                            ) VALUES (
-                                :symbol, :trading_date, :series, :open, :high, :low, :close,
-                                :volume, :source, :retrieval_timestamp, :data_status,
-                                :provenance_class, :is_synthetic, :is_eligible_for_live_analytics,
-                                :is_eligible_for_backtest, :is_eligible_for_training
-                            )
-                            ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                                open = excluded.open,
-                                high = excluded.high,
-                                low = excluded.low,
-                                close = excluded.close,
-                                volume = excluded.volume,
-                                adj_close = COALESCE(ohlcv_daily.adj_close, excluded.adj_close),
-                                delivery_qty = COALESCE(ohlcv_daily.delivery_qty, excluded.delivery_qty),
-                                source = excluded.source,
-                                retrieval_timestamp = excluded.retrieval_timestamp,
-                                data_status = excluded.data_status,
-                                provenance_class = excluded.provenance_class,
-                                is_synthetic = excluded.is_synthetic,
-                                is_eligible_for_live_analytics = excluded.is_eligible_for_live_analytics,
-                                is_eligible_for_backtest = excluded.is_eligible_for_backtest,
-                                is_eligible_for_training = excluded.is_eligible_for_training
-                        """, bars)
+                        upsert_ohlcv_records(conn, bars, default_source="nse_bhavcopy", auto_adjust=False)
 
                         earliest_d = min(b["trading_date"] for b in bars)
                         latest_d = max(b["trading_date"] for b in bars)
@@ -542,35 +514,8 @@ class HistoricalBackfillCoordinator:
                     bars = raw_bars
 
                 if bars and len(bars) > 0:
-                    conn.executemany("""
-                        INSERT INTO ohlcv_daily (
-                            symbol, trading_date, series, open, high, low, close,
-                            volume, source, retrieval_timestamp, data_status,
-                            provenance_class, is_synthetic, is_eligible_for_live_analytics,
-                            is_eligible_for_backtest, is_eligible_for_training
-                        ) VALUES (
-                            :symbol, :trading_date, :series, :open, :high, :low, :close,
-                            :volume, :source, :retrieval_timestamp, :data_status,
-                            :provenance_class, :is_synthetic, :is_eligible_for_live_analytics,
-                            :is_eligible_for_backtest, :is_eligible_for_training
-                        )
-                        ON CONFLICT(symbol, trading_date, series) DO UPDATE SET
-                            open = excluded.open,
-                            high = excluded.high,
-                            low = excluded.low,
-                            close = excluded.close,
-                            volume = excluded.volume,
-                            adj_close = COALESCE(ohlcv_daily.adj_close, excluded.adj_close),
-                            delivery_qty = COALESCE(ohlcv_daily.delivery_qty, excluded.delivery_qty),
-                            source = excluded.source,
-                            retrieval_timestamp = excluded.retrieval_timestamp,
-                            data_status = excluded.data_status,
-                            provenance_class = excluded.provenance_class,
-                            is_synthetic = excluded.is_synthetic,
-                            is_eligible_for_live_analytics = excluded.is_eligible_for_live_analytics,
-                            is_eligible_for_backtest = excluded.is_eligible_for_backtest,
-                            is_eligible_for_training = excluded.is_eligible_for_training
-                    """, bars)
+                    from src.data.price_policy import upsert_ohlcv_records
+                    upsert_ohlcv_records(conn, bars, default_source="nse_bhavcopy", auto_adjust=False)
 
                     earliest_d = min(b["trading_date"] for b in bars)
                     latest_d = max(b["trading_date"] for b in bars)
