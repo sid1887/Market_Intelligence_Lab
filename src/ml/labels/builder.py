@@ -75,7 +75,7 @@ class MaturedForwardLabelBuilder:
             params.extend(symbols)
 
         sql_stocks = f"""
-        SELECT symbol, trading_date, close
+        SELECT symbol, trading_date, open, high, low, close, volume, adj_close
         FROM ohlcv_daily
         WHERE {' AND '.join(where_clauses)}
         ORDER BY symbol, trading_date ASC
@@ -114,10 +114,18 @@ class MaturedForwardLabelBuilder:
 
         df_stocks = pd.DataFrame(stock_rows)
 
-        # Pivot to lookup prices easily: symbol -> date -> close
+        # Apply corporate-action total-return adjustments (splits, bonuses, dividends; ADR-0003)
+        from src.data.corporate_actions import CorporateActionsManager
+        df_stocks = CorporateActionsManager(self.db).apply_adjustments_to_ohlcv(df_stocks, include_dividends=True)
+        df_stocks["eval_close"] = df_stocks["adj_close"].where(
+            df_stocks["adj_close"].notna() & (df_stocks["adj_close"] > 0),
+            df_stocks["close"],
+        )
+
+        # Pivot to lookup total-return adjusted prices easily: (symbol, date) -> eval_close
         price_lookup = {}
-        for row in stock_rows:
-            price_lookup[(row["symbol"], row["trading_date"])] = row["close"]
+        for _, row in df_stocks.iterrows():
+            price_lookup[(row["symbol"], row["trading_date"])] = float(row["eval_close"])
 
         records = []
         for _, row in df_stocks.iterrows():
@@ -126,7 +134,7 @@ class MaturedForwardLabelBuilder:
             if as_of_cutoff and d > as_of_cutoff:
                 continue
 
-            curr_price = row["close"]
+            curr_price = float(row["eval_close"]) if pd.notna(row["eval_close"]) else None
             idx = date_to_idx.get(d)
             if idx is None:
                 continue
