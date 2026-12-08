@@ -178,6 +178,7 @@ def test_cold_start_hydration_and_durable_state_recovery_including_tradebook(tmp
         assert conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM ohlcv_daily").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM shareholding_patterns").fetchone()[0] >= 0
 
 
 def test_health_reports_degraded_stale_and_db_refresh_failures_honestly(tmp_path: Path, monkeypatch):

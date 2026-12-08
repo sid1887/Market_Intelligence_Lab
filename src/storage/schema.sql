@@ -191,3 +191,16 @@ ON fundamental_factors_daily(trading_date, sector);
 CREATE INDEX IF NOT EXISTS idx_ohlcv_sym_date_desc ON ohlcv_daily(symbol, trading_date DESC);
 CREATE INDEX IF NOT EXISTS idx_ffd_sym_date_desc ON fundamental_factors_daily(symbol, trading_date DESC, is_sector_imputed);
 CREATE INDEX IF NOT EXISTS idx_cfs_sym_ped_desc ON company_financial_statements(symbol, period_end_date DESC);
+
+CREATE TABLE IF NOT EXISTS shareholding_patterns (
+    symbol TEXT NOT NULL,
+    period_end_date TEXT NOT NULL,
+    eligible_from_date TEXT NOT NULL,
+    promoter_pct REAL DEFAULT 0.0,
+    fii_pct REAL DEFAULT 0.0,
+    dii_pct REAL DEFAULT 0.0,
+    promoter_pledge_pct REAL DEFAULT 0.0,
+    source TEXT DEFAULT 'yfinance_pit',
+    retrieval_timestamp TEXT,
+    PRIMARY KEY (symbol, period_end_date)
+);

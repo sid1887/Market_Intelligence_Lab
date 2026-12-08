@@ -184,6 +184,21 @@ def ensure_core_tables_exist(conn: sqlite3.Connection):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_distill_intent ON copilot_distillation_corpus(intent);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_distill_symbol ON copilot_distillation_corpus(symbol);")
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS shareholding_patterns (
+            symbol TEXT NOT NULL,
+            period_end_date TEXT NOT NULL,
+            eligible_from_date TEXT NOT NULL,
+            promoter_pct REAL DEFAULT 0.0,
+            fii_pct REAL DEFAULT 0.0,
+            dii_pct REAL DEFAULT 0.0,
+            promoter_pledge_pct REAL DEFAULT 0.0,
+            source TEXT DEFAULT 'yfinance_pit',
+            retrieval_timestamp TEXT,
+            PRIMARY KEY (symbol, period_end_date)
+        );
+    """)
+
 
 def repair_null_ret_20d(target: Any) -> int:
     """
