@@ -11,12 +11,14 @@ import os
 import gc
 import json
 import gzip
+import hashlib
+import hmac
 import time
 import threading
 import logging
 import sqlite3
 from datetime import datetime, timezone
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Tuple
 
 from src.storage.database import DatabaseManager
 from src.storage.migrations import run_all_migrations
@@ -28,6 +30,7 @@ logger = logging.getLogger("storage.hydration")
 
 # Thread-safe in-memory hydration status
 _hydration_status: str = "READY"
+_hydration_degraded_reason: Optional[str] = None
 _hydration_lock = threading.Lock()
 
 
@@ -42,6 +45,17 @@ def set_hydration_status(status: str) -> None:
     global _hydration_status
     with _hydration_lock:
         _hydration_status = status
+
+
+def get_hydration_degraded_reason() -> Optional[str]:
+    with _hydration_lock:
+        return _hydration_degraded_reason
+
+
+def set_hydration_degraded_reason(reason: Optional[str]) -> None:
+    global _hydration_degraded_reason
+    with _hydration_lock:
+        _hydration_degraded_reason = reason
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SNAPSHOT_PATH = os.path.join(ROOT_DIR, "data", "cloud_seed_snapshot.json.gz")
@@ -225,6 +239,122 @@ def repair_null_ret_20d(target: Any) -> int:
     return 0
 
 
+def validate_snapshot_integrity(
+    snapshot_path: str,
+    max_schema_version: int = 22,
+) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
+    """
+    Validates snapshot __metadata__ (schema_version, row_counts, and SHA-256 checksum).
+    Returns (is_valid_to_hydrate, degraded_or_error_reason, metadata_dict).
+    Rejects (False) on tampered checksum, row count mismatch, or incompatible schema_version.
+    """
+    try:
+        table_hashes: Dict[str, str] = {}
+        row_counts: Dict[str, int] = {}
+        metadata: Optional[Dict[str, Any]] = None
+
+        current_table: Optional[str] = None
+        in_columnar = False
+        in_columnar_rows = False
+        tbl_hasher = None
+        tbl_count = 0
+
+        with gzip.open(snapshot_path, "rt", encoding="utf-8") as f:
+            first_chunk = f.read(4096)
+            f.seek(0)
+            is_streamable = any(
+                (ls.startswith('"') and (ls.endswith('": [') or ls.endswith('": {')))
+                for ls in (ln.strip() for ln in first_chunk.splitlines()[:8])
+            )
+            if not is_streamable:
+                snap = json.loads(f.read())
+                metadata = snap.get("__metadata__")
+                if not isinstance(metadata, dict):
+                    return True, "MISSING_SNAPSHOT_METADATA", None
+                for tbl, val in snap.items():
+                    if tbl == "__metadata__":
+                        continue
+                    h = hashlib.sha256()
+                    if isinstance(val, dict) and "__cols__" in val and "__rows__" in val:
+                        h.update(json.dumps(val["__cols__"]).encode("utf-8"))
+                        for r in val["__rows__"]:
+                            h.update(json.dumps(r, separators=(",", ":"), default=str).encode("utf-8"))
+                        row_counts[tbl] = len(val["__rows__"])
+                    elif isinstance(val, list):
+                        for r in val:
+                            h.update(json.dumps(r, separators=(",", ":"), default=str).encode("utf-8"))
+                        row_counts[tbl] = len(val)
+                    table_hashes[tbl] = h.hexdigest()
+            else:
+                for line in f:
+                    line_s = line.strip()
+                    if not line_s or line_s in ("{", "}"):
+                        continue
+                    if line_s.startswith('"__metadata__":'):
+                        raw_meta = line_s.split(":", 1)[1].strip().rstrip(",")
+                        metadata = json.loads(raw_meta)
+                        continue
+                    if current_table and line_s.startswith('"__cols__":'):
+                        raw_list = line_s.split(":", 1)[1].strip().rstrip(",")
+                        tbl_hasher.update(json.dumps(json.loads(raw_list)).encode("utf-8"))
+                        continue
+                    if current_table and line_s.startswith('"__rows__": ['):
+                        in_columnar_rows = True
+                        continue
+                    if line_s.startswith('"') and line_s.endswith('": ['):
+                        current_table = line_s.split('"')[1]
+                        in_columnar = False
+                        in_columnar_rows = False
+                        tbl_hasher = hashlib.sha256()
+                        tbl_count = 0
+                        continue
+                    if line_s.startswith('"') and line_s.endswith('": {'):
+                        current_table = line_s.split('"')[1]
+                        in_columnar = True
+                        in_columnar_rows = False
+                        tbl_hasher = hashlib.sha256()
+                        tbl_count = 0
+                        continue
+                    if line_s in ("]", "],", "}", "},"):
+                        if current_table and tbl_hasher is not None and (not in_columnar or line_s in ("}", "},")):
+                            row_counts[current_table] = tbl_count
+                            table_hashes[current_table] = tbl_hasher.hexdigest()
+                            current_table = None
+                            tbl_hasher = None
+                        continue
+                    if current_table and tbl_hasher is not None:
+                        if in_columnar and in_columnar_rows and line_s.startswith("["):
+                            row_obj = json.loads(line_s[:-1] if line_s.endswith(",") else line_s)
+                            tbl_hasher.update(json.dumps(row_obj, separators=(",", ":"), default=str).encode("utf-8"))
+                            tbl_count += 1
+                        elif not in_columnar and line_s.startswith("{"):
+                            row_obj = json.loads(line_s[:-1] if line_s.endswith(",") else line_s)
+                            tbl_hasher.update(json.dumps(row_obj, separators=(",", ":"), default=str).encode("utf-8"))
+                            tbl_count += 1
+
+        if metadata is None:
+            return True, "MISSING_SNAPSHOT_METADATA", None
+
+        schema_ver = int(metadata.get("schema_version", 0) or 0)
+        if schema_ver <= 0 or schema_ver > max_schema_version:
+            return False, f"INCOMPATIBLE_SNAPSHOT_SCHEMA: version={schema_ver}", metadata
+
+        expected_counts = metadata.get("row_counts")
+        if expected_counts != row_counts:
+            return False, "SNAPSHOT_ROW_COUNT_MISMATCH", metadata
+
+        expected_checksum = str(metadata.get("checksum") or "")
+        actual_checksum = hashlib.sha256(
+            json.dumps(table_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if not expected_checksum or not hmac.compare_digest(expected_checksum, actual_checksum):
+            return False, "INVALID_SNAPSHOT_CHECKSUM", metadata
+
+        return True, None, metadata
+    except Exception as exc:
+        return False, f"SNAPSHOT_VALIDATION_ERROR: {exc}", None
+
+
 def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PATH) -> bool:
     """
     Unpacks pre-compiled data/cloud_seed_snapshot.json.gz into SQLite.
@@ -233,7 +363,16 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
     """
     if not os.path.exists(snapshot_path):
         logger.warning(f"Snapshot file not found at {snapshot_path}")
+        set_hydration_degraded_reason("MISSING_SNAPSHOT_FILE")
         return False
+
+    valid, reason, _meta = validate_snapshot_integrity(snapshot_path)
+    if not valid:
+        logger.error(f"Snapshot integrity validation failed ({reason}); rejecting {snapshot_path}")
+        set_hydration_degraded_reason(reason)
+        return False
+    set_hydration_degraded_reason(reason)
+    from src.storage.cloud_snapshot import PUBLIC_SNAPSHOT_ALLOWLIST
 
     try:
         t0 = datetime.now()
@@ -250,7 +389,7 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
             table_cols_cache: Dict[str, set] = {}
 
             def insert_batch(table: str, batch_rows: list):
-                if not batch_rows:
+                if not batch_rows or table not in PUBLIC_SNAPSHOT_ALLOWLIST:
                     return
                 all_keys = sorted({k for r in batch_rows for k in r.keys()})
                 if table not in table_cols_cache:
@@ -290,7 +429,7 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
             chunk_counter = 0
 
             def insert_columnar_batch(table: str, cols: List[str], batch_tuples: list):
-                if not batch_tuples or not cols:
+                if not batch_tuples or not cols or table not in PUBLIC_SNAPSHOT_ALLOWLIST:
                     return
                 if table not in table_cols_cache:
                     cur = conn.execute(f"PRAGMA table_info({table})")
@@ -314,6 +453,8 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                     for line in f:
                         line_s = line.strip()
                         if not line_s or line_s in ("{", "}"):
+                            continue
+                        if line_s.startswith('"__metadata__":'):
                             continue
                         if current_table and line_s.startswith('"__cols__":'):
                             raw_list = line_s.split(":", 1)[1].strip().rstrip(",")
@@ -380,6 +521,8 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                 with gzip.open(snapshot_path, "rb") as f:
                     snap = json.loads(f.read().decode("utf-8"))
                 for tbl, rows in snap.items():
+                    if tbl == "__metadata__" or tbl not in PUBLIC_SNAPSHOT_ALLOWLIST:
+                        continue
                     if isinstance(rows, dict) and "__cols__" in rows and "__rows__" in rows:
                         cols = rows["__cols__"]
                         r_list = rows["__rows__"]
@@ -417,6 +560,10 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                 gc.collect()
 
             conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+            # Ensure all schema migrations and triggers/indexes are applied after snapshot unpack
+            run_all_migrations(conn)
 
             # Repair any missing ret_20d in quant_factors_daily
             repair_null_ret_20d(conn)
@@ -551,6 +698,9 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
                         stats["securities_seeded"] = conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0]
                         stats["watchlists_seeded"] = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
                         stats["catalysts_seeded"] = conn.execute("SELECT COUNT(*) FROM market_catalysts").fetchone()[0]
+
+                    # Verify active ML model deployments point to valid artifacts on disk
+                    verify_model_deployments(db)
 
                     # Mark READY immediately once core market snapshot is in SQLite so /screener
                     # does not block with 503s while durable user state syncs from Azure/GitHub.

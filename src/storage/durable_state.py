@@ -65,6 +65,7 @@ MUTABLE_USER_TABLES: List[str] = [
     "llm_usage_telemetry",
     "model_registry",
     "model_horizon_deployments",
+    "supervisor_state",
 ]
 
 DEFAULT_TRADEBOOK_ENC_PATHS = [

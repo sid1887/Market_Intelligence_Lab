@@ -51,7 +51,7 @@ def run_alpha_v3_tournament(horizons: List[int] = [5, 20, 60]) -> Dict[str, Any]
 
     for h in horizons:
         runner = TwoStageTournamentRunner(db=db, horizon_days=h)
-        summary = runner.run()
+        summary = runner.run_full_tournament()
         results[f"{h}D"] = {
             "run_id": summary.get("run_id"),
             "promotion_verdict": summary.get("promotion_verdict"),

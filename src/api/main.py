@@ -56,7 +56,12 @@ from src.copilot.distiller import CopilotKnowledgeDistiller
 from src.copilot.llm_client import MODEL_QUOTAS
 
 from src.storage.database import DatabaseManager
-from src.storage.hydration import is_cloud_lightweight_mode, hydrate_initial_cloud_database, get_hydration_status
+from src.storage.hydration import (
+    is_cloud_lightweight_mode,
+    hydrate_initial_cloud_database,
+    get_hydration_status,
+    get_hydration_degraded_reason,
+)
 from src.quant.screener import FactorScreener
 from src.quant.rebalance_engine import RebalanceEngine
 from src.api.utils import (
@@ -67,6 +72,8 @@ from src.api.utils import (
     safe_float,
     safe_int
 )
+
+db_manager = DatabaseManager(DATABASE_PATH)
 from src.api.routes_market import (
     market_router,
     get_stock_status,
@@ -367,14 +374,25 @@ _health_db_cache: Dict[str, Any] = {
 }
 _health_db_cache_time: float = 0.0
 
+def _compute_session_age_days(date_str: Optional[str], now_utc: datetime.datetime) -> Optional[int]:
+    if not date_str:
+        return None
+    try:
+        d = datetime.date.fromisoformat(str(date_str)[:10])
+        return max(0, (now_utc.date() - d).days)
+    except Exception:
+        return None
+
+
 @app.get("/health")
 @app.get("/api/v1/health")
 def health_check():
-    """Ultra-fast non-blocking health check endpoint confirming database connectivity, memory headroom, and champion model."""
+    """Ultra-fast non-blocking health check endpoint reporting honest database connectivity, freshness, and degraded states."""
     global _health_db_cache, _health_db_cache_time
     try:
         hydration_status = get_hydration_status()
         now_ts = time.time()
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
 
         # Phase 5 Live Health & Memory Headroom Telemetry
         guard = enforce_rss_memory_guard(threshold_mb=375.0)
@@ -382,7 +400,12 @@ def health_check():
         memory_headroom_mb = guard["memory_headroom_mb"]
 
         # If database is ready, safely refresh cached DB telemetry every 15 seconds
-        if hydration_status == "READY" and (now_ts - _health_db_cache_time > 15.0 or not _health_db_cache.get("latest_ohlcv")):
+        db_refresh_error: Optional[str] = _health_db_cache.get("last_error")
+        if hydration_status == "READY" and (
+            now_ts - _health_db_cache_time > 15.0
+            or not _health_db_cache.get("latest_ohlcv")
+            or db_refresh_error is not None
+        ):
             try:
                 with db_manager.get_readonly_connection() as quick_conn:
                     cur = quick_conn.cursor()
@@ -399,9 +422,16 @@ def health_check():
                     _health_db_cache["latest_factors"] = factors_row[0] if factors_row else None
                     _health_db_cache["active_count"] = sec_row[0] if sec_row else 0
                     _health_db_cache["watchlist_count"] = wl_row[0] if wl_row else 0
+                    _health_db_cache["last_error"] = None
                     _health_db_cache_time = now_ts
+                    db_refresh_error = None
             except Exception as db_query_err:
-                logger.debug(f"Health DB query non-fatal fallback: {db_query_err}")
+                db_refresh_error = str(db_query_err)
+                _health_db_cache["last_error"] = db_refresh_error
+                _health_db_cache["latest_ohlcv"] = None
+                _health_db_cache["latest_factors"] = None
+                _health_db_cache["active_count"] = 0
+                logger.warning(f"Health DB refresh failed: {db_query_err}")
 
         # Active champion model lookup (derived authoritatively from tournament_summary.json)
         active_champion = "Deterministic Baseline (Momentum+LowVol+PIT)"
@@ -430,13 +460,69 @@ def health_check():
         except Exception:
             pass
 
+        latest_ohlcv = _health_db_cache.get("latest_ohlcv")
+        latest_factors = _health_db_cache.get("latest_factors")
+        active_count = int(_health_db_cache.get("active_count", 0) or 0)
+        max_stale_days = int(os.getenv("MIL_MAX_STALE_DAYS", "4"))
+        ohlcv_age_days = _compute_session_age_days(latest_ohlcv, now_utc)
+        factors_age_days = _compute_session_age_days(latest_factors, now_utc)
+
+        degraded_reasons: List[str] = []
+        if db_refresh_error:
+            degraded_reasons.append("DB_REFRESH_FAILED")
+        hyd_degraded = get_hydration_degraded_reason()
+        if hyd_degraded:
+            degraded_reasons.append(hyd_degraded)
+        if hydration_status != "READY":
+            degraded_reasons.append(f"HYDRATION_{hydration_status}")
+        if active_count == 0:
+            degraded_reasons.append("EMPTY_UNIVERSE")
+        if latest_ohlcv is None:
+            degraded_reasons.append("MISSING_OHLCV")
+        elif ohlcv_age_days is not None and ohlcv_age_days > max_stale_days:
+            degraded_reasons.append(f"STALE_OHLCV_{ohlcv_age_days}D")
+        if latest_factors is None:
+            degraded_reasons.append("MISSING_FACTORS")
+        elif factors_age_days is not None and factors_age_days > max_stale_days:
+            degraded_reasons.append(f"STALE_FACTORS_{factors_age_days}D")
+
+        from src.api.security import is_cloud_production
+        if is_cloud_production() and durable_state_status == "LOCAL_ONLY":
+            degraded_reasons.append("DURABLE_STATE_LOCAL_ONLY")
+
+        ohlcv_stale = ohlcv_age_days is not None and ohlcv_age_days > max_stale_days
+        factors_stale = factors_age_days is not None and factors_age_days > max_stale_days
+        is_stale = bool(latest_ohlcv is None or latest_factors is None or ohlcv_stale or factors_stale)
+
+        if db_refresh_error:
+            freshness_status = "UNAVAILABLE"
+        elif latest_ohlcv is None or active_count == 0:
+            freshness_status = "EMPTY"
+        elif ohlcv_stale or factors_stale or latest_factors is None:
+            freshness_status = "STALE"
+        else:
+            freshness_status = "FRESH"
+
+        db_state_label = (
+            "error"
+            if db_refresh_error
+            else ("connected (WAL mode)" if hydration_status == "READY" else "hydrating_background")
+        )
+
         return sanitize_for_json({
-            "status": "healthy",
+            "status": "degraded" if degraded_reasons else "healthy",
+            "freshness_status": freshness_status,
+            "is_stale": is_stale,
+            "ohlcv_age_days": ohlcv_age_days,
+            "factors_age_days": factors_age_days,
+            "max_stale_days": max_stale_days,
+            "degraded_reasons": degraded_reasons,
+            "db_error": db_refresh_error,
             "hydration_status": hydration_status,
-            "database": "connected (WAL mode)" if hydration_status == "READY" else "hydrating_background",
-            "latest_ohlcv_date": _health_db_cache.get("latest_ohlcv"),
-            "latest_factors_date": _health_db_cache.get("latest_factors"),
-            "active_universe_count": _health_db_cache.get("active_count", 0),
+            "database": db_state_label,
+            "latest_ohlcv_date": latest_ohlcv,
+            "latest_factors_date": latest_factors,
+            "active_universe_count": active_count,
             "user_watchlist_count": _health_db_cache.get("watchlist_count", 0),
             "rss_mb": rss_mb,
             "memory_headroom_mb": memory_headroom_mb,
@@ -444,7 +530,7 @@ def health_check():
             "durable_state_status": durable_state_status,
             "durable_backends_active": durable_backends_active,
             "active_champion_model": active_champion,
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+            "timestamp": now_utc.isoformat()
         })
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database health check failed: {str(e)}")

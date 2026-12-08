@@ -29,6 +29,11 @@ interface SystemLogsResponse {
 
 interface HealthTelemetry {
   status: string;
+  freshness_status?: string;
+  is_stale?: boolean;
+  ohlcv_age_days?: number | null;
+  factors_age_days?: number | null;
+  degraded_reasons?: string[];
   database: string;
   latest_ohlcv_date?: string;
   latest_factors_date?: string;
@@ -454,6 +459,19 @@ export default function SystemLogsDrawer() {
             {/* Tab 2: Container Health & Memory Headroom */}
             {activeTab === "health" && (
               <div className="flex-1 p-4 overflow-y-auto space-y-4 select-text">
+                {health && (health.status !== "healthy" || health.is_stale) && (
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs font-mono text-amber-200 space-y-1">
+                    <div className="font-bold uppercase tracking-wider">
+                      Degraded / Stale Data ({health.freshness_status || health.status})
+                    </div>
+                    <div className="text-[11px] text-amber-300/90">
+                      {(health.degraded_reasons && health.degraded_reasons.length > 0)
+                        ? health.degraded_reasons.join(", ")
+                        : "Market data freshness threshold exceeded."}
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 gap-3">
                   <div className="p-4 rounded-xl bg-[#020409] border border-white/[0.08] space-y-1">
                     <span className="text-[10px] text-slate-400 font-bold uppercase">Container RSS Memory</span>
@@ -472,16 +490,18 @@ export default function SystemLogsDrawer() {
                   <div className="p-4 rounded-xl bg-[#020409] border border-white/[0.08] space-y-1">
                     <span className="text-[10px] text-slate-400 font-bold uppercase">Memory Headroom</span>
                     <div className="text-xl font-bold font-mono text-emerald-400 tabular-nums">
-                      {health?.memory_headroom_mb ? `+${health.memory_headroom_mb.toFixed(1)} MB` : "—"}
+                      {health?.memory_headroom_mb != null ? `+${health.memory_headroom_mb.toFixed(1)} MB` : "—"}
                     </div>
-                    <span className="text-[10px] text-emerald-300 font-mono block pt-3">Safe OOM margin maintained</span>
+                    <span className="text-[10px] text-slate-400 font-mono block pt-3">
+                      {health ? (health.memory_headroom_mb > 50 ? "Safe OOM margin" : "Low memory headroom") : "Health telemetry unavailable"}
+                    </span>
                   </div>
 
                   <div className="p-4 rounded-xl bg-[#020409] border border-white/[0.08] space-y-1">
                     <span className="text-[10px] text-slate-400 font-bold uppercase">Durable Cloud Sync</span>
                     <div className="text-base font-bold font-mono text-cyan-300 flex items-center gap-1.5 pt-1">
                       <ShieldCheck className="w-4 h-4 text-cyan-400" />
-                      <span>{health?.durable_state_status || "IN_SYNC"}</span>
+                      <span>{health?.durable_state_status ?? "UNKNOWN"}</span>
                     </div>
                     <span className="text-[10px] text-slate-500 font-mono block pt-2">Dual-cloud durable state (Azure Blob + Private GitHub failover)</span>
                   </div>
@@ -489,7 +509,7 @@ export default function SystemLogsDrawer() {
                   <div className="p-4 rounded-xl bg-[#020409] border border-white/[0.08] space-y-1">
                     <span className="text-[10px] text-slate-400 font-bold uppercase">Active Universe</span>
                     <div className="text-xl font-bold font-mono text-white tabular-nums">
-                      {health?.active_universe_count || 1153}
+                      {health?.active_universe_count ?? "—"}
                     </div>
                     <span className="text-[10px] text-slate-500 font-mono block pt-1">NSE Equities (WAL Mode)</span>
                   </div>
@@ -498,7 +518,13 @@ export default function SystemLogsDrawer() {
                 <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.06] space-y-2 text-xs font-mono">
                   <div className="flex items-center justify-between">
                     <span className="text-slate-400">Database Engine:</span>
-                    <span className="text-white font-semibold">{health?.database || "connected (WAL mode)"}</span>
+                    <span className="text-white font-semibold">{health?.database ?? "UNKNOWN"}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">Freshness Status:</span>
+                    <span className={`font-semibold ${health?.is_stale ? "text-amber-300" : "text-emerald-300"}`}>
+                      {health?.freshness_status ?? "UNKNOWN"}
+                    </span>
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-slate-400">Latest OHLCV Session:</span>
@@ -510,7 +536,7 @@ export default function SystemLogsDrawer() {
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-slate-400">User Watchlist Equities:</span>
-                    <span className="text-white font-semibold">{health?.user_watchlist_count || 0}</span>
+                    <span className="text-white font-semibold">{health?.user_watchlist_count ?? 0}</span>
                   </div>
                 </div>
               </div>

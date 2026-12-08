@@ -6,10 +6,12 @@ and streams line-formatted JSON.gz (< 4.5 MB compressed).
 """
 
 import gzip
+import hashlib
 import json
 import logging
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from src.storage.database import DatabaseManager
@@ -17,12 +19,34 @@ from src.storage.hydration import SNAPSHOT_PATH
 
 logger = logging.getLogger(__name__)
 
+PRIVATE_USER_TABLES = {
+    "user_watchlists",
+    "portfolio_accounts",
+    "portfolio_positions",
+    "portfolio_orders",
+    "rebalance_proposals",
+    "backtest_runs",
+    "backtest_equity_curve",
+    "real_closed_roundtrips",
+    "real_open_holdings",
+    "real_capital_ledger",
+    "real_dp_charges",
+    "real_trade_executions",
+    "real_tradebook_audit_log",
+    "push_subscriptions",
+    "copilot_memory_episodes",
+    "copilot_distillation_corpus",
+    "llm_usage_telemetry",
+    "external_api_telemetry",
+    "telegram_config",
+}
+
+# Strictly public market, reference, and model-registry tables (never user/account/secret state)
 EXPORTABLE_TABLES = [
     "securities_master",
     "screener_latest_mv",
     "ohlcv_daily",
     "quant_factors_daily",
-    "user_watchlists",
     "market_catalysts",
     "index_daily",
     "fundamental_factors_daily",
@@ -33,20 +57,14 @@ EXPORTABLE_TABLES = [
     "corporate_actions",
     "corporate_action_adjustments",
     "shareholding_patterns",
-    "portfolio_accounts",
-    "portfolio_positions",
-    "portfolio_orders",
-    "backtest_runs",
     "model_registry",
     "model_horizon_deployments",
     "supervisor_state",
     "ml_training_runs",
-    "llm_usage_telemetry",
-    "copilot_distillation_corpus",
-    "external_api_telemetry",
-    "telegram_config",
 ]
 
+PUBLIC_SNAPSHOT_ALLOWLIST = frozenset(EXPORTABLE_TABLES)
+SNAPSHOT_SCHEMA_VERSION = 22
 COLUMNAR_TABLES = {"ohlcv_daily", "quant_factors_daily", "index_daily"}
 
 
@@ -62,17 +80,6 @@ def _get_active_symbol_set(conn) -> List[str]:
         ).fetchall()
         if r and r[0]
     }
-    for tbl in ("user_watchlists", "portfolio_positions", "real_open_holdings"):
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
-        ).fetchone()
-        if exists:
-            try:
-                for r in conn.execute(f"SELECT DISTINCT symbol FROM {tbl}").fetchall():
-                    if r and r[0]:
-                        syms.add(str(r[0]))
-            except Exception:
-                pass
     return sorted(syms)
 
 
@@ -88,7 +95,10 @@ def export_cloud_snapshot(
     """
     target = output_path or SNAPSHOT_PATH
     os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-    target_tables = [t for t in (tables or EXPORTABLE_TABLES) if t != "factors_daily"]
+    target_tables = [
+        t for t in (tables or EXPORTABLE_TABLES)
+        if t in PUBLIC_SNAPSHOT_ALLOWLIST
+    ]
 
     t0 = time.time()
     min_ohlcv_date: Optional[str] = None
@@ -115,6 +125,8 @@ def export_cloud_snapshot(
                 min_factor_date = f_dates[-1]
 
         tmp_target = target + f".tmp_{os.getpid()}"
+        row_counts: Dict[str, int] = {}
+        table_hashes: Dict[str, str] = {}
         with gzip.open(tmp_target, "wt", encoding="utf-8") as gz:
             gz.write("{\n")
             first_table = True
@@ -188,10 +200,13 @@ def export_cloud_snapshot(
                     count = 0
                     first_row = True
                     chunk_size = 5000
+                    tbl_hasher = hashlib.sha256()
 
                     if tbl in COLUMNAR_TABLES:
                         gz.write(f'  "{tbl}": {{\n')
-                        gz.write(f'    "__cols__": {json.dumps(col_names)},\n')
+                        cols_json = json.dumps(col_names)
+                        tbl_hasher.update(cols_json.encode("utf-8"))
+                        gz.write(f'    "__cols__": {cols_json},\n')
                         gz.write('    "__rows__": [\n')
                         while True:
                             rows = row_cur.fetchmany(chunk_size)
@@ -201,7 +216,9 @@ def export_cloud_snapshot(
                                 if not first_row:
                                     gz.write(",\n")
                                 first_row = False
-                                gz.write("      " + json.dumps(list(r), separators=(",", ":"), default=str))
+                                row_json = json.dumps(list(r), separators=(",", ":"), default=str)
+                                tbl_hasher.update(row_json.encode("utf-8"))
+                                gz.write("      " + row_json)
                                 count += 1
                         gz.write("\n    ]\n  }")
                     else:
@@ -215,15 +232,50 @@ def export_cloud_snapshot(
                                     gz.write(",\n")
                                 first_row = False
                                 row_dict = {k: v for k, v in zip(col_names, r) if v is not None}
-                                gz.write("    " + json.dumps(row_dict, separators=(",", ":"), default=str))
+                                row_json = json.dumps(row_dict, separators=(",", ":"), default=str)
+                                tbl_hasher.update(row_json.encode("utf-8"))
+                                gz.write("    " + row_json)
                                 count += 1
                         gz.write("\n  ]")
 
+                    row_counts[tbl] = count
+                    table_hashes[tbl] = tbl_hasher.hexdigest()
                     logger.info(f"Exported {count} records from {tbl} to snapshot.")
                 except Exception as e:
                     logger.warning(f"Skipping table {tbl} during snapshot export: {e}")
 
-            gz.write("\n}\n")
+            max_ohlcv_row = conn.execute("SELECT MIN(trading_date), MAX(trading_date) FROM ohlcv_daily").fetchone()
+            max_fac_row = conn.execute("SELECT MIN(trading_date), MAX(trading_date) FROM quant_factors_daily").fetchone()
+            schema_ver = SNAPSHOT_SCHEMA_VERSION
+            try:
+                mig_row = conn.execute(
+                    "SELECT MAX(CAST(SUBSTR(migration_id, 1, 4) AS INTEGER)) FROM schema_migrations WHERE status = 'APPLIED'"
+                ).fetchone()
+                if mig_row and mig_row[0]:
+                    schema_ver = int(mig_row[0])
+            except Exception:
+                pass
+
+            content_checksum = hashlib.sha256(
+                json.dumps(table_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            metadata = {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "schema_version": schema_ver,
+                "source_date_range": {
+                    "min_ohlcv_date": min_ohlcv_date or (max_ohlcv_row[0] if max_ohlcv_row else None),
+                    "max_ohlcv_date": max_ohlcv_row[1] if max_ohlcv_row else None,
+                    "min_factors_date": min_factor_date or (max_fac_row[0] if max_fac_row else None),
+                    "max_factors_date": max_fac_row[1] if max_fac_row else None,
+                },
+                "row_counts": row_counts,
+                "table_hashes": table_hashes,
+                "checksum": content_checksum,
+            }
+            if not first_table:
+                gz.write(",\n")
+            gz.write(f'  "__metadata__": {json.dumps(metadata, separators=(",", ":"), default=str)}\n')
+            gz.write("}\n")
 
     if os.path.exists(tmp_target):
         os.replace(tmp_target, target)
