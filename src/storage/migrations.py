@@ -1813,6 +1813,29 @@ def _migration_0022(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA user_version = 22;")
 
 
+def _migration_0023(conn: sqlite3.Connection) -> None:
+    """Creates shareholding_patterns table for point-in-time promoter/FII/DII ownership."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS shareholding_patterns (
+            symbol TEXT NOT NULL,
+            period_end_date TEXT NOT NULL,
+            eligible_from_date TEXT NOT NULL,
+            promoter_pct REAL DEFAULT 0.0,
+            fii_pct REAL DEFAULT 0.0,
+            dii_pct REAL DEFAULT 0.0,
+            promoter_pledge_pct REAL DEFAULT 0.0,
+            source TEXT DEFAULT 'yfinance_pit',
+            retrieval_timestamp TEXT,
+            PRIMARY KEY (symbol, period_end_date)
+        );
+    """)
+
+
+def _migration_0024(conn: sqlite3.Connection) -> None:
+    """Synchronizes SQLite PRAGMA user_version with the numbered migration ledger."""
+    conn.execute("PRAGMA user_version = 24;")
+
+
 ALL_MIGRATIONS: List[Tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("0001_baseline_schema", _migration_0001),
     ("0002_truth_layer_invariants", _migration_0002),
@@ -1836,6 +1859,8 @@ ALL_MIGRATIONS: List[Tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("0020_real_tax_lots_and_ca", _migration_0020),
     ("0021_one_champion_per_horizon", _migration_0021),
     ("0022_features_alerts_and_presets", _migration_0022),
+    ("0023_shareholding_patterns_table", _migration_0023),
+    ("0024_sync_user_version", _migration_0024),
 ]
 
 

@@ -66,6 +66,10 @@ MUTABLE_USER_TABLES: List[str] = [
     "model_registry",
     "model_horizon_deployments",
     "supervisor_state",
+    "supervisor_jobs",
+    "job_runs",
+    "job_checkpoints",
+    "backfill_sync_checkpoints",
 ]
 
 DEFAULT_TRADEBOOK_ENC_PATHS = [

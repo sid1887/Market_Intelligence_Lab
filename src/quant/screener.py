@@ -17,6 +17,7 @@ import pandas as pd
 import numpy as np
 
 from src.storage.database import DatabaseManager
+from src.data.price_policy import sql_verified_live_analytics_filter
 
 logger = logging.getLogger(__name__)
 
@@ -426,9 +427,7 @@ class FactorScreener:
                   ON q.symbol = w.symbol
                 WHERE q.trading_date = ?
                   AND COALESCE(q.is_orphaned, 0) = 0
-                  AND (o.series IN ('EQ', 'BE', 'SM', 'ST') OR w.symbol IS NOT NULL)
-                  AND COALESCE(o.is_synthetic, 0) = 0
-                  AND (o.is_eligible_for_live_analytics = 1 OR w.symbol IS NOT NULL)
+                  AND {sql_verified_live_analytics_filter(alias="o")}
                 {extra_where}
                 ORDER BY q.symbol ASC;
                 """
@@ -473,9 +472,7 @@ class FactorScreener:
                   ON q.symbol = s.symbol
                 LEFT JOIN user_watchlists w 
                   ON q.symbol = w.symbol
-                WHERE (o.series IN ('EQ', 'BE', 'SM', 'ST') OR w.symbol IS NOT NULL)
-                  AND COALESCE(o.is_synthetic, 0) = 0
-                  AND (o.is_eligible_for_live_analytics = 1 OR w.symbol IS NOT NULL)
+                WHERE {sql_verified_live_analytics_filter(alias="o")}
                 {extra_where}
                 ORDER BY q.symbol ASC;
                 """

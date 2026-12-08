@@ -61,16 +61,27 @@ def sql_verified_research_filter(alias: str = "", eligibility_col: str = "is_eli
 def sql_verified_live_analytics_filter(alias: str = "") -> str:
     """
     Canonical SQL WHERE predicate for live analytics, factors, screener, forecasting,
-    and feedback evaluation. Permits EXCHANGE_OFFICIAL and unadjusted VENDOR_OBSERVED
-    bars while excluding synthetic, quarantined, non-EQ, and VENDOR_ADJUSTED rows.
+    and feedback evaluation. Permits only explicit canonical official/vendor sources
+    with matching provenance_class, RAW_EXCHANGE basis, valid data_status,
+    is_synthetic = 0, and is_eligible_for_live_analytics = 1 (NULL fails closed).
     """
     p = f"{alias}." if alias else ""
+    official_sql = ", ".join(f"'{s}'" for s in sorted(OFFICIAL_EXCHANGE_SOURCES))
+    vendor_sql = ", ".join(f"'{s}'" for s in sorted(VENDOR_SOURCES - {"exchange_eod"}))
     return (
         f"{p}series = 'EQ' "
         f"AND COALESCE({p}is_synthetic, 0) = 0 "
-        f"AND COALESCE({p}is_eligible_for_live_analytics, 1) = 1 "
-        f"AND COALESCE({p}price_basis, 'RAW_EXCHANGE') != 'VENDOR_ADJUSTED' "
-        f"AND COALESCE({p}data_status, '') != 'QUARANTINED'"
+        f"AND {p}is_eligible_for_live_analytics = 1 "
+        f"AND COALESCE({p}price_basis, '') = 'RAW_EXCHANGE' "
+        f"AND ("
+        f"  (COALESCE({p}source, '') IN ({official_sql}) "
+        f"   AND COALESCE({p}provenance_class, '') = 'EXCHANGE_OFFICIAL' "
+        f"   AND COALESCE({p}data_status, '') IN ('final_settled', 'VERIFIED')) "
+        f"  OR "
+        f"  (COALESCE({p}source, '') IN ({vendor_sql}) "
+        f"   AND COALESCE({p}provenance_class, '') = 'VENDOR_OBSERVED' "
+        f"   AND COALESCE({p}data_status, '') = 'provisional_vendor')"
+        f")"
     )
 
 

@@ -256,7 +256,7 @@ def repair_null_ret_20d(target: Any) -> int:
 
 def validate_snapshot_integrity(
     snapshot_path: str,
-    max_schema_version: int = 22,
+    max_schema_version: int = 24,
 ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
     """
     Validates snapshot __metadata__ (schema_version, row_counts, and SHA-256 checksum).
@@ -358,9 +358,14 @@ def validate_snapshot_integrity(
         if expected_counts != row_counts:
             return False, "SNAPSHOT_ROW_COUNT_MISMATCH", metadata
 
+        expected_hashes = metadata.get("table_hashes")
+        if expected_hashes != table_hashes:
+            return False, "SNAPSHOT_TABLE_HASH_MISMATCH", metadata
+
+        metadata_body = {k: v for k, v in metadata.items() if k != "checksum"}
         expected_checksum = str(metadata.get("checksum") or "")
         actual_checksum = hashlib.sha256(
-            json.dumps(table_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            json.dumps(metadata_body, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
         ).hexdigest()
         if not expected_checksum or not hmac.compare_digest(expected_checksum, actual_checksum):
             return False, "INVALID_SNAPSHOT_CHECKSUM", metadata
@@ -552,25 +557,6 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                             time.sleep(0.005)
                             if chunk_counter % 20 == 0:
                                 gc.collect()
-                if not is_streamable and isinstance(snap, dict):
-                    tourney_summary = snap.pop("tournament_summary", None)
-                    if tourney_summary:
-                        tourney_path = os.path.join(ROOT_DIR, "data", "models", "tournament_summary.json")
-                        if not os.path.exists(tourney_path):
-                            os.makedirs(os.path.dirname(tourney_path), exist_ok=True)
-                            with open(tourney_path, "w", encoding="utf-8") as f:
-                                json.dump(tourney_summary, f, indent=2)
-                            logger.info("Generated data/models/tournament_summary.json on server from snapshot.")
-
-                    macro_telemetry = snap.pop("macro_telemetry", None)
-                    if macro_telemetry:
-                        macro_path = os.path.join(ROOT_DIR, "data", "macro_telemetry.json")
-                        if not os.path.exists(macro_path):
-                            os.makedirs(os.path.dirname(macro_path), exist_ok=True)
-                            with open(macro_path, "w", encoding="utf-8") as f:
-                                json.dump(macro_telemetry, f, indent=2)
-                            logger.info("Generated data/macro_telemetry.json on server from snapshot.")
-
                 del snap
                 gc.collect()
 
@@ -709,19 +695,7 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
                 success = hydrate_from_snapshot(db, SNAPSHOT_PATH)
                 if success:
                     stats["hydrated_from_snapshot"] = True
-                    with db.get_connection() as conn:
-                        stats["securities_seeded"] = conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0]
-                        stats["watchlists_seeded"] = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
-                        stats["catalysts_seeded"] = conn.execute("SELECT COUNT(*) FROM market_catalysts").fetchone()[0]
-
-                    # Verify active ML model deployments point to valid artifacts on disk
-                    verify_model_deployments(db)
-
-                    # Mark READY immediately once core market snapshot is in SQLite so /screener
-                    # does not block with 503s while durable user state syncs from Azure/GitHub.
-                    set_hydration_status("READY")
-
-                    # Phase 1: Restore durable user state from Azure Blob Storage if configured
+                    # Restore durable user state BEFORE verifying model deployments & default watchlists
                     try:
                         from src.storage.durable_state import DurableStateManager
                         durable_res = DurableStateManager.get_instance(db=db).restore_on_startup()
@@ -729,9 +703,35 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
                     except Exception as e:
                         logger.warning(f"Durable state restore non-fatal notice: {e}")
 
-                    return stats
+                    # Seed default watchlists only if durable restore did not supply any
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    with db.get_connection() as conn:
+                        wl_count = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
+                        if wl_count == 0:
+                            logger.info("No durable watchlist restored; seeding default user watchlists...")
+                            for w in DEFAULT_WATCHLIST_SEED:
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO user_watchlists (
+                                        symbol, company_name, sector, added_date, notes
+                                    ) VALUES (?, ?, ?, ?, ?)
+                                    """,
+                                    (w["symbol"], w["company_name"], w["sector"], now_iso[:10], "Initial institutional seed"),
+                                )
+                            conn.commit()
+                        stats["securities_seeded"] = conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0]
+                        stats["watchlists_seeded"] = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
+                        stats["catalysts_seeded"] = conn.execute("SELECT COUNT(*) FROM market_catalysts").fetchone()[0]
 
-            # Fallback to programmatic universe seed if snapshot missing
+                    # Verify active ML model deployments after durable state restore
+                    verify_model_deployments(db)
+
+                    set_hydration_status("READY")
+                    return stats
+            else:
+                set_hydration_degraded_reason("MISSING_SNAPSHOT_FILE")
+
+            # Fallback to programmatic universe seed if snapshot missing or rejected
             logger.info("Snapshot unavailable; falling back to programmatic universe expander seed...")
             expander = UniverseExpander(db)
             max_seed = 500 if is_cloud_lightweight_mode() else 1000

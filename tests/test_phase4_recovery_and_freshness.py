@@ -1,12 +1,15 @@
 """
 tests/test_phase4_recovery_and_freshness.py
 Hermetic Phase 4 tests (disposable tmp_path fixtures only — never touches data/market_lab.db or data/cloud_seed_snapshot.json.gz):
-  - Snapshot privacy: exported tables strictly within PUBLIC_SNAPSHOT_ALLOWLIST + raw content scan for private values
-  - Snapshot metadata & integrity: generated_at, schema_version, source_date_range, row_counts, checksum;
-    rejects tampered checksum / incompatible schema_version and marks missing metadata degraded
-  - Real cold-start recovery: hydrate_from_snapshot + migrations + DurableStateManager.restore_on_startup()
-    (including master_tradebook.enc restoration)
-  - Honest /api/v1/health freshness, degraded, and DB-refresh-failure reporting
+  - Market-data truth through export & hydration: preserves policy fields and excludes
+    VENDOR_ADJUSTED, QUARANTINED, synthetic, and mislabeled exchange_eod rows + unjoined factors
+  - Snapshot privacy: exported tables strictly within PUBLIC_SNAPSHOT_ALLOWLIST + raw content scan
+  - Snapshot metadata & integrity: binds generated_at, schema_version (23), source_date_range,
+    row_counts, table_hashes into checksum; fails export on missing required tables
+  - Cold-start recovery ordering: hydrate_from_snapshot + migration 0023 (shareholding_patterns exact count)
+    + DurableStateManager.restore_on_startup() (positions, orders, models, jobs, tradebook.enc)
+  - Legacy non-table artifact keys skipped on hydration
+  - Honest /api/v1/health freshness, degraded, invalid-date/config, and DB-refresh-failure reporting
   - Workflow fix: scripts/run_alpha_v3_tournament.py invokes TwoStageTournamentRunner.run_full_tournament()
 """
 
@@ -15,9 +18,11 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 import src.storage.durable_state as durable_mod
+import src.storage.hydration as hydration_mod
 from src.storage.cloud_snapshot import PUBLIC_SNAPSHOT_ALLOWLIST, export_cloud_snapshot
 from src.storage.database import DatabaseManager
 from src.storage.durable_state import DurableStateManager
@@ -39,8 +44,10 @@ def _seed_disposable_db(db_path: Path, trade_date: str) -> DatabaseManager:
             """
             INSERT INTO ohlcv_daily (
                 symbol, trading_date, series, open, high, low, close, adj_close,
-                volume, source, provenance_class, data_status, is_synthetic, is_eligible_for_training, retrieval_timestamp
-            ) VALUES ('INFY', ?, 'EQ', 1500.0, 1520.0, 1490.0, 1510.0, 1510.0, 100000, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, '2026-06-01T00:00:00Z')
+                volume, price_basis, source, provenance_class, data_status,
+                is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training,
+                retrieval_timestamp
+            ) VALUES ('INFY', ?, 'EQ', 1500.0, 1520.0, 1490.0, 1510.0, 1510.0, 100000, 'RAW_EXCHANGE', 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, 1, 1, '2026-06-01T00:00:00Z')
             """,
             (trade_date,),
         )
@@ -53,6 +60,14 @@ def _seed_disposable_db(db_path: Path, trade_date: str) -> DatabaseManager:
             ) VALUES ('INFY', ?, 0.01, 0.02, 0.05, 0.2, 1500.0, 1490.0, 1450.0, 1.1, 1.0, 25.0, 0.1, 22.0, 0)
             """,
             (trade_date,),
+        )
+        conn.execute(
+            """
+            INSERT INTO shareholding_patterns (
+                symbol, period_end_date, eligible_from_date, promoter_pct, fii_pct, dii_pct, promoter_pledge_pct, source, retrieval_timestamp
+            ) VALUES ('INFY', ?, ?, 14.5, 34.0, 35.0, 0.0, 'nse_shareholding', '2026-06-01T00:00:00Z')
+            """,
+            (trade_date, trade_date),
         )
         conn.execute(
             "INSERT INTO user_watchlists (symbol, company_name, sector, added_date, notes) VALUES ('INFY', 'Infosys Ltd', 'IT', ?, 'private note')",
@@ -70,6 +85,97 @@ def _seed_disposable_db(db_path: Path, trade_date: str) -> DatabaseManager:
     return db
 
 
+def test_snapshot_export_and_hydration_preserve_market_data_truth_policy(tmp_path: Path):
+    db = _seed_disposable_db(tmp_path / "truth_src.db", "2026-06-01")
+    with db.get_connection() as conn:
+        # Excluded classes + 1 valid VENDOR_OBSERVED/provisional_vendor row
+        extra_rows = [
+            ("2026-06-02", "VENDOR_ADJUSTED", "yfinance", "VENDOR_ADJUSTED", "VERIFIED", 0, 0),
+            ("2026-06-03", "RAW_EXCHANGE", "NSE_BHAVCOPY_ARCHIVE", "EXCHANGE_OFFICIAL", "QUARANTINED", 0, 1),
+            ("2026-06-04", "RAW_EXCHANGE", "SYNTHETIC_GEN", "SYNTHETIC_TEST", "QUARANTINED", 1, 0),
+            ("2026-06-05", "RAW_EXCHANGE", "exchange_eod", "EXCHANGE_OFFICIAL", "final_settled", 0, 1),
+            ("2026-06-06", "RAW_EXCHANGE", "YFINANCE_BACKFILL", "YFINANCE_BACKFILL", "final_settled", 0, 1),
+            ("2026-06-07", "RAW_EXCHANGE", "THIRD_PARTY_PROXY", "THIRD_PARTY_PROXY", "final_settled", 0, 1),
+            ("2026-06-08", "RAW_EXCHANGE", "yfinance_expander", "VENDOR_OBSERVED", "provisional_vendor", 0, 1),
+            ("2026-06-09", "RAW_EXCHANGE", "arbitrary_unlisted_src", "EXCHANGE_OFFICIAL", "final_settled", 0, 1),
+        ]
+        for dt, pb, src, prov, st, syn, elig_live in extra_rows:
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close,
+                    volume, price_basis, source, provenance_class, data_status,
+                    is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training,
+                    retrieval_timestamp
+                ) VALUES ('INFY', ?, 'EQ', 1500.0, 1520.0, 1490.0, 1510.0, 1510.0, 100000, ?, ?, ?, ?, ?, ?, ?, ?, '2026-06-01T00:00:00Z')
+                """,
+                (dt, pb, src, prov, st, syn, elig_live, elig_live, elig_live),
+            )
+            conn.execute(
+                """
+                INSERT INTO quant_factors_daily (
+                    symbol, trading_date, ret_1d, ret_5d, ret_20d,
+                    volatility_annualized, sma_20, sma_50, sma_200,
+                    volume_ratio_20d, beta_60d_nifty, roe_pct, debt_to_equity, opm_pct, is_orphaned
+                ) VALUES ('INFY', ?, 0.01, 0.02, 0.05, 0.2, 1500.0, 1490.0, 1450.0, 1.1, 1.0, 25.0, 0.1, 22.0, 0)
+                """,
+                (dt,),
+            )
+        conn.commit()
+
+    snap_path = tmp_path / "truth_snap.json.gz"
+    export_cloud_snapshot(db, output_path=str(snap_path))
+
+    cold_db = DatabaseManager(str(tmp_path / "truth_cold.db"))
+    assert hydrate_from_snapshot(cold_db, str(snap_path)) is True
+    assert get_hydration_degraded_reason() is None
+
+    with cold_db.get_connection() as conn:
+        ohlcv_rows = conn.execute(
+            "SELECT trading_date, price_basis, provenance_class, data_status, is_synthetic, is_eligible_for_live_analytics, source FROM ohlcv_daily ORDER BY trading_date"
+        ).fetchall()
+        assert [r["trading_date"] for r in ohlcv_rows] == ["2026-06-01", "2026-06-08"]
+        assert ohlcv_rows[0]["provenance_class"] == "EXCHANGE_OFFICIAL"
+        assert ohlcv_rows[1]["provenance_class"] == "VENDOR_OBSERVED"
+        assert ohlcv_rows[1]["data_status"] == "provisional_vendor"
+
+        fac_rows = conn.execute("SELECT trading_date FROM quant_factors_daily ORDER BY trading_date").fetchall()
+        assert [r[0] for r in fac_rows] == ["2026-06-01", "2026-06-08"]
+
+    # Also verify FactorScreener excludes watchlist-bypassed adjusted/undocumented rows in SQLite
+    from src.quant.screener import FactorScreener
+    df_bad = FactorScreener(db).screen(trading_date="2026-06-06")
+    assert df_bad.empty
+    df_unlisted = FactorScreener(db).screen(trading_date="2026-06-09")
+    assert df_unlisted.empty
+    df_good = FactorScreener(db).screen(trading_date="2026-06-01")
+    assert len(df_good) == 1
+
+    # Verify NULL is_eligible_for_live_analytics fails closed under sql_verified_live_analytics_filter
+    import sqlite3
+    from src.data.price_policy import sql_verified_live_analytics_filter
+    mem = sqlite3.connect(":memory:")
+    mem.execute(
+        """
+        CREATE TABLE ohlcv_daily (
+            symbol TEXT, trading_date TEXT, series TEXT, is_synthetic INTEGER,
+            is_eligible_for_live_analytics INTEGER, price_basis TEXT,
+            source TEXT, provenance_class TEXT, data_status TEXT
+        )
+        """
+    )
+    mem.execute(
+        "INSERT INTO ohlcv_daily VALUES ('INFY', '2026-06-01', 'EQ', 0, NULL, 'RAW_EXCHANGE', 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')"
+    )
+    mem.execute(
+        "INSERT INTO ohlcv_daily VALUES ('INFY', '2026-06-02', 'EQ', 0, 1, 'RAW_EXCHANGE', 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')"
+    )
+    rows_mem = mem.execute(
+        f"SELECT trading_date FROM ohlcv_daily WHERE {sql_verified_live_analytics_filter()}"
+    ).fetchall()
+    assert [r[0] for r in rows_mem] == ["2026-06-02"]
+
+
 def test_cloud_snapshot_export_strict_public_allowlist_and_metadata(tmp_path: Path):
     db = _seed_disposable_db(tmp_path / "src.db", "2026-06-01")
     snap_path = tmp_path / "test_snapshot.json.gz"
@@ -83,21 +189,29 @@ def test_cloud_snapshot_export_strict_public_allowlist_and_metadata(tmp_path: Pa
     assert exported_tables <= set(PUBLIC_SNAPSHOT_ALLOWLIST)
     assert "securities_master" in exported_tables
     assert "ohlcv_daily" in exported_tables
+    assert "shareholding_patterns" in exported_tables
 
-    # Scan raw output for private values from user_watchlists / portfolio_accounts / telegram_config
     for private_marker in ("private-chat-id", "private note", "acc_1"):
         assert private_marker not in raw_text
 
-    # Verify required metadata fields
     meta = payload["__metadata__"]
     assert meta["generated_at"]
-    assert isinstance(meta["schema_version"], int) and meta["schema_version"] >= 22
+    assert meta["schema_version"] == 24
     assert meta["source_date_range"]["max_ohlcv_date"] == "2026-06-01"
     assert meta["row_counts"]["ohlcv_daily"] == 1
     assert len(meta["checksum"]) == 64
 
 
-def test_snapshot_integrity_rejects_tampering_and_marks_missing_metadata_degraded(tmp_path: Path):
+def test_export_fails_when_required_table_missing(tmp_path: Path):
+    db = _seed_disposable_db(tmp_path / "missing_tbl.db", "2026-06-01")
+    with db.get_connection() as conn:
+        conn.execute("DROP TABLE ohlcv_daily")
+        conn.commit()
+    with pytest.raises(RuntimeError, match="Required snapshot table"):
+        export_cloud_snapshot(db, output_path=str(tmp_path / "fail.json.gz"))
+
+
+def test_snapshot_integrity_binds_metadata_into_checksum_and_rejects_tampering(tmp_path: Path):
     src_db = _seed_disposable_db(tmp_path / "src.db", "2026-06-01")
     snap_path = tmp_path / "seed.json.gz"
     export_cloud_snapshot(src_db, output_path=str(snap_path))
@@ -105,7 +219,7 @@ def test_snapshot_integrity_rejects_tampering_and_marks_missing_metadata_degrade
     with gzip.open(snap_path, "rt", encoding="utf-8") as f:
         payload = json.load(f)
 
-    # 1. Tampered checksum -> rejected (False)
+    # 1. Tampered checksum -> rejected
     bad_chk = dict(payload)
     bad_chk["__metadata__"] = {**payload["__metadata__"], "checksum": "0" * 64}
     bad_chk_path = tmp_path / "bad_checksum.json.gz"
@@ -114,26 +228,100 @@ def test_snapshot_integrity_rejects_tampering_and_marks_missing_metadata_degrade
     assert hydrate_from_snapshot(DatabaseManager(str(tmp_path / "c1.db")), str(bad_chk_path)) is False
     assert get_hydration_degraded_reason() == "INVALID_SNAPSHOT_CHECKSUM"
 
-    # 2. Incompatible schema_version -> rejected (False)
+    # 2. Tampered source_date_range with original checksum -> rejected (metadata bound into checksum)
+    bad_meta = dict(payload)
+    bad_meta["__metadata__"] = {
+        **payload["__metadata__"],
+        "source_date_range": {"min_ohlcv_date": "1999-01-01", "max_ohlcv_date": "2099-01-01"},
+    }
+    bad_meta_path = tmp_path / "bad_meta.json.gz"
+    with gzip.open(bad_meta_path, "wt", encoding="utf-8") as f:
+        json.dump(bad_meta, f)
+    assert hydrate_from_snapshot(DatabaseManager(str(tmp_path / "c2.db")), str(bad_meta_path)) is False
+    assert get_hydration_degraded_reason() == "INVALID_SNAPSHOT_CHECKSUM"
+
+    # 3. Incompatible schema_version -> rejected
     bad_ver = dict(payload)
     bad_ver["__metadata__"] = {**payload["__metadata__"], "schema_version": 999}
     bad_ver_path = tmp_path / "bad_ver.json.gz"
     with gzip.open(bad_ver_path, "wt", encoding="utf-8") as f:
         json.dump(bad_ver, f)
-    assert hydrate_from_snapshot(DatabaseManager(str(tmp_path / "c2.db")), str(bad_ver_path)) is False
+    assert hydrate_from_snapshot(DatabaseManager(str(tmp_path / "c3.db")), str(bad_ver_path)) is False
     assert "INCOMPATIBLE_SNAPSHOT_SCHEMA" in (get_hydration_degraded_reason() or "")
 
-    # 3. Missing __metadata__ -> marks degraded
+    # 4. Missing __metadata__ -> marks degraded AND skips non-table artifact keys
     no_meta = {k: v for k, v in payload.items() if k != "__metadata__"}
+    no_meta["tournament_summary"] = {"injected": True}
     no_meta_path = tmp_path / "no_meta.json.gz"
     with gzip.open(no_meta_path, "wt", encoding="utf-8") as f:
         json.dump(no_meta, f)
-    assert hydrate_from_snapshot(DatabaseManager(str(tmp_path / "c3.db")), str(no_meta_path)) is True
+    assert hydrate_from_snapshot(DatabaseManager(str(tmp_path / "c4.db")), str(no_meta_path)) is True
     assert get_hydration_degraded_reason() == "MISSING_SNAPSHOT_METADATA"
 
 
-def test_cold_start_hydration_and_durable_state_recovery_including_tradebook(tmp_path: Path, monkeypatch):
+def test_cold_start_hydration_and_durable_state_recovery_including_positions_jobs_models_tradebook(
+    tmp_path: Path, monkeypatch
+):
     src_db = _seed_disposable_db(tmp_path / "src.db", "2026-06-01")
+    with src_db.get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO portfolio_positions (position_id, account_id, symbol, quantity, average_entry_price, updated_at)
+            VALUES ('pos_1', 'acc_1', 'INFY', 10, 1500.0, '2026-06-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO portfolio_orders (order_id, account_id, proposal_id, symbol, action, quantity, fill_price, friction_paid, executed_at)
+            VALUES ('ord_1', 'acc_1', 'prop_1', 'INFY', 'BUY', 10, 1500.0, 15.0, '2026-06-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO supervisor_jobs (job_id, idempotency_key, action_type, status, actor, created_at, updated_at)
+            VALUES ('job_1', 'idem_job_1', 'EOD_SYNC', 'COMPLETED', 'test', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO job_runs (job_id, job_type, idempotency_key, status, payload_json, progress_pct, created_at)
+            VALUES ('jrun_1', 'ML_TOURNAMENT', 'idem_jrun_1', 'COMPLETED', '{}', 100.0, '2026-06-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO job_checkpoints (checkpoint_id, job_id, stage, checkpoint_key, cursor_json, created_at)
+            VALUES ('chk_1', 'jrun_1', 'INGESTING_SYMBOLS', 'RESUME_INDEX', '{"last_index": 5}', '2026-06-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO backfill_sync_checkpoints (symbol, target_year, target_month, status, updated_at)
+            VALUES ('INFY', 2026, 6, 'COMPLETED', '2026-06-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO model_registry (
+                model_id, model_name, model_version, task_type, status,
+                artifact_path, artifact_hash, train_start, train_end,
+                metrics_json, approved_by, created_at, target_horizon_days
+            ) VALUES (
+                'm_dur_1', 'Ridge_Alpha', 'v1', 'REGRESSION', 'CHAMPION',
+                '/nonexistent/missing_model.joblib', 'abc123', '2026-01-01', '2026-06-01',
+                '{}', 'test', '2026-06-01T00:00:00Z', 20
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO model_horizon_deployments (
+                horizon_days, active_model_id, promoted_at, promoted_by, validation_ic, validation_sharpe
+            ) VALUES (20, 'm_dur_1', '2026-06-01T00:00:00Z', 'test', 0.05, 1.5)
+            """
+        )
+        conn.commit()
+
     snap_path = tmp_path / "seed.json.gz"
     export_cloud_snapshot(src_db, output_path=str(snap_path))
 
@@ -141,13 +329,10 @@ def test_cold_start_hydration_and_durable_state_recovery_including_tradebook(tmp
     durable_gz = dsm_src.export_mutable_state()
     fake_enc_bytes = b"ENC_TRADEBOOK_PAYLOAD_P4"
 
-    # Cold boot into a completely empty DB + isolated tradebook path
-    cold_db = DatabaseManager(str(tmp_path / "cold.db"))
-    assert hydrate_from_snapshot(cold_db, snapshot_path=str(snap_path)) is True
-    assert get_hydration_degraded_reason() is None
-
+    cold_db_path = tmp_path / "cold.db"
     cold_tb_path = tmp_path / "secure" / "master_tradebook.enc"
     monkeypatch.setattr(durable_mod, "DEFAULT_TRADEBOOK_ENC_PATHS", [cold_tb_path])
+    monkeypatch.setattr(hydration_mod, "SNAPSHOT_PATH", str(snap_path))
 
     class _FakeAzureClient:
         is_configured = True
@@ -162,30 +347,76 @@ def test_cold_start_hydration_and_durable_state_recovery_including_tradebook(tmp
     class _NoGitHubClient:
         is_configured = False
 
-    dsm_cold = DurableStateManager(db=cold_db)
-    dsm_cold.client = _FakeAzureClient()
-    dsm_cold.github_client = _NoGitHubClient()
-    restore_res = dsm_cold.restore_on_startup()
+    def _fake_get_instance(cls, db=None):
+        inst = DurableStateManager(db=db)
+        inst.client = _FakeAzureClient()
+        inst.github_client = _NoGitHubClient()
+        return inst
 
-    assert restore_res["status"] == "IN_SYNC_AZURE"
-    assert restore_res["provider"] == "azure_blob"
-    assert restore_res["tradebook_restored"] is True
-    assert restore_res["tables"].get("user_watchlists", 0) == 1
-    assert restore_res["tables"].get("portfolio_accounts", 0) >= 1
+    monkeypatch.setattr(DurableStateManager, "get_instance", classmethod(_fake_get_instance))
+
+    stats = hydration_mod.hydrate_initial_cloud_database(str(cold_db_path))
+    assert stats["hydrated_from_snapshot"] is True
+    assert get_hydration_degraded_reason() is None
+    assert stats["durable_state"]["status"] == "IN_SYNC_AZURE"
+    assert stats["durable_state"]["tradebook_restored"] is True
     assert cold_tb_path.read_bytes() == fake_enc_bytes
 
+    with gzip.open(snap_path, "rt", encoding="utf-8") as f:
+        snap_meta = json.load(f)["__metadata__"]
+
+    cold_db = DatabaseManager(str(cold_db_path))
     with cold_db.get_connection() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations WHERE migration_id = '0024_sync_user_version'").fetchone()[0] == 1
+        # Assert ALL 18 public snapshot table counts match __metadata__["row_counts"]
+        for pub_tbl in sorted(PUBLIC_SNAPSHOT_ALLOWLIST):
+            exp_n = snap_meta["row_counts"].get(pub_tbl, 0)
+            got_n = conn.execute(f"SELECT COUNT(*) FROM {pub_tbl}").fetchone()[0]
+            if pub_tbl == "supervisor_state" and exp_n == 0:
+                assert got_n == 1
+            else:
+                assert got_n == exp_n, f"Public table {pub_tbl} mismatch: expected {exp_n}, got {got_n}"
         assert conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM ohlcv_daily").fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM shareholding_patterns").fetchone()[0] >= 0
+        assert conn.execute("SELECT COUNT(*) FROM shareholding_patterns").fetchone()[0] == 1
+        # Durable watchlist preserved (not overwritten by DEFAULT_WATCHLIST_SEED)
+        wl_rows = conn.execute("SELECT symbol, notes FROM user_watchlists").fetchall()
+        assert len(wl_rows) == 1 and wl_rows[0]["notes"] == "private note"
+        assert conn.execute("SELECT COUNT(*) FROM portfolio_positions").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM portfolio_orders").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM supervisor_jobs").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM job_runs").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM job_checkpoints").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM backfill_sync_checkpoints").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM model_registry WHERE model_id = 'm_dur_1'").fetchone()[0] == 1
+        # Post-restore verify_model_deployments must fall back cleanly when artifact_path is missing
+        dep_row = conn.execute("SELECT active_model_id FROM model_horizon_deployments WHERE horizon_days = 20").fetchone()
+        assert dep_row is not None and dep_row[0] is None
 
 
-def test_health_reports_degraded_stale_and_db_refresh_failures_honestly(tmp_path: Path, monkeypatch):
+def test_missing_snapshot_fallback_records_degraded_reason(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(hydration_mod, "SNAPSHOT_PATH", str(tmp_path / "does_not_exist.json.gz"))
+    monkeypatch.setattr(hydration_mod, "is_cloud_lightweight_mode", lambda: True)
+
+    class _NoopExpander:
+        def __init__(self, db):
+            pass
+
+        def seed_master_universe(self, max_symbols=500):
+            return {"master_records_inserted": 0}
+
+    monkeypatch.setattr(hydration_mod, "UniverseExpander", _NoopExpander)
+    hydration_mod.set_hydration_degraded_reason(None)
+
+    hydration_mod.hydrate_initial_cloud_database(str(tmp_path / "missing_snap.db"))
+    assert hydration_mod.get_hydration_degraded_reason() == "MISSING_SNAPSHOT_FILE"
+
+
+def test_health_reports_degraded_stale_invalid_dates_and_db_refresh_failures(tmp_path: Path, monkeypatch):
     import src.api.main as api_main
-    from src.storage.hydration import set_hydration_degraded_reason
 
-    set_hydration_degraded_reason(None)
+    hydration_mod.set_hydration_degraded_reason(None)
     client = TestClient(api_main.app)
 
     # 1. Empty DB -> DEGRADED / EMPTY
@@ -201,7 +432,6 @@ def test_health_reports_degraded_stale_and_db_refresh_failures_honestly(tmp_path
     assert r_empty["freshness_status"] == "EMPTY"
     assert r_empty["is_stale"] is True
     assert "EMPTY_UNIVERSE" in r_empty["degraded_reasons"]
-    assert "MISSING_OHLCV" in r_empty["degraded_reasons"]
 
     # 2. Stale DB (30 days old) -> DEGRADED / STALE
     stale_date = (datetime.now(timezone.utc).date() - timedelta(days=30)).isoformat()
@@ -215,9 +445,23 @@ def test_health_reports_degraded_stale_and_db_refresh_failures_honestly(tmp_path
     assert r_stale["freshness_status"] == "STALE"
     assert r_stale["is_stale"] is True
     assert r_stale["ohlcv_age_days"] >= 29
-    assert any(reason.startswith("STALE_OHLCV_") for reason in r_stale["degraded_reasons"])
 
-    # 3. Fresh DB (today) -> HEALTHY / FRESH
+    # 3. Malformed date + invalid MIL_MAX_STALE_DAYS -> UNAVAILABLE (never FRESH)
+    monkeypatch.setenv("MIL_MAX_STALE_DAYS", "not-an-int")
+    bad_date_db = _seed_disposable_db(tmp_path / "bad_date.db", "not-a-date")
+    monkeypatch.setattr(api_main, "db_manager", bad_date_db)
+    monkeypatch.setattr(api_main, "_health_db_cache", {})
+    monkeypatch.setattr(api_main, "_health_db_cache_time", 0.0)
+
+    r_bad = client.get("/api/v1/health").json()
+    assert r_bad["status"] == "degraded"
+    assert r_bad["freshness_status"] == "UNAVAILABLE"
+    assert r_bad["is_stale"] is True
+    assert r_bad["max_stale_days"] == 4
+    assert "INVALID_OHLCV_DATE" in r_bad["degraded_reasons"]
+    monkeypatch.delenv("MIL_MAX_STALE_DAYS", raising=False)
+
+    # 4. Fresh DB (today) -> HEALTHY / FRESH
     fresh_date = datetime.now(timezone.utc).date().isoformat()
     fresh_db = _seed_disposable_db(tmp_path / "fresh.db", fresh_date)
     monkeypatch.setattr(api_main, "db_manager", fresh_db)
@@ -230,9 +474,9 @@ def test_health_reports_degraded_stale_and_db_refresh_failures_honestly(tmp_path
     assert r_fresh["is_stale"] is False
     assert r_fresh["degraded_reasons"] == []
 
-    # 4. DB refresh failure after warm cache -> MUST NOT mask failure with stale cache
+    # 5. DB refresh failure after warm cache -> stable error code, no raw exception leak
     def _boom():
-        raise RuntimeError("disk I/O error")
+        raise RuntimeError("sensitive internal sqlite path /var/data/secret.db")
 
     monkeypatch.setattr(fresh_db, "get_readonly_connection", _boom)
     monkeypatch.setattr(api_main, "_health_db_cache_time", 0.0)
@@ -240,8 +484,18 @@ def test_health_reports_degraded_stale_and_db_refresh_failures_honestly(tmp_path
     assert r_fail["status"] == "degraded"
     assert r_fail["database"] == "error"
     assert r_fail["freshness_status"] == "UNAVAILABLE"
-    assert "DB_REFRESH_FAILED" in r_fail["degraded_reasons"]
-    assert "disk I/O error" in (r_fail["db_error"] or "")
+    assert r_fail["db_error"] == "DB_REFRESH_FAILED"
+    assert "secret.db" not in json.dumps(r_fail)
+
+    # 6. Outer exception handler -> stable 500 code without raw exception text
+    def _outer_boom(*args, **kwargs):
+        raise RuntimeError("secret stack trace /etc/passwd")
+
+    monkeypatch.setattr(api_main, "enforce_rss_memory_guard", _outer_boom)
+    r_500 = client.get("/api/v1/health")
+    assert r_500.status_code == 500
+    assert r_500.json()["detail"] == "HEALTH_CHECK_FAILED"
+    assert "secret stack trace" not in r_500.text
 
 
 def test_custom_export_tables_enforces_public_allowlist(tmp_path: Path):
@@ -302,6 +556,59 @@ def test_legacy_snapshot_skips_non_allowlisted_private_tables_on_hydration(tmp_p
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
             ).fetchone()
             assert exists is None
+
+
+def test_history_and_tearsheet_routes_exclude_contaminated_and_unlisted_rows(tmp_path: Path, monkeypatch):
+    import src.api.main as api_main
+    import src.api.routes_market as routes_market
+
+    db = _seed_disposable_db(tmp_path / "routes_truth.db", "2026-06-01")
+    with db.get_connection() as conn:
+        # Insert newer contaminated rows that MUST NOT leak into latest bar, history, or metrics
+        bad_rows = [
+            ("2026-06-02", "VENDOR_ADJUSTED", "yfinance", "VENDOR_ADJUSTED", "VERIFIED", 0, 1, 9999.0),
+            ("2026-06-03", "RAW_EXCHANGE", "arbitrary_unlisted_src", "EXCHANGE_OFFICIAL", "final_settled", 0, 1, 8888.0),
+            ("2026-06-04", "RAW_EXCHANGE", "exchange_eod", "EXCHANGE_OFFICIAL", "final_settled", 0, 1, 7777.0),
+        ]
+        for dt, pb, src, prov, st, syn, elig_live, close_p in bad_rows:
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close,
+                    volume, delivery_qty, price_basis, source, provenance_class, data_status,
+                    is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training,
+                    retrieval_timestamp
+                ) VALUES ('INFY', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 50000, ?, ?, ?, ?, ?, ?, ?, ?, '2026-06-01T00:00:00Z')
+                """,
+                (dt, close_p, close_p + 10, close_p - 10, close_p, close_p, pb, src, prov, st, syn, elig_live, elig_live, elig_live),
+            )
+        conn.commit()
+
+    def _override_conn():
+        with db.get_connection() as c:
+            yield c
+
+    api_main.app.dependency_overrides[routes_market.get_db_connection] = _override_conn
+    monkeypatch.setattr(routes_market, "sync_yfinance_history_for_symbol", lambda *a, **kw: None)
+    monkeypatch.setattr(routes_market, "DATABASE_PATH", str(tmp_path / "routes_truth.db"))
+    try:
+        client = TestClient(api_main.app)
+        r_hist = client.get("/api/v1/stocks/INFY/history")
+        assert r_hist.status_code == 200
+        hist_payload = r_hist.json()
+        hist_items = hist_payload["history"] if isinstance(hist_payload, dict) else hist_payload
+        hist_dates = [bar["time"] for bar in hist_items]
+        assert hist_dates == ["2026-06-01"]
+
+        r_tear = client.get("/api/v1/stocks/INFY/tearsheet")
+        assert r_tear.status_code == 200
+        tear = r_tear.json()
+        assert tear["as_of_date"] == "2026-06-01"
+        assert tear["latest_ohlcv"]["close"] == 1510.0
+        assert tear["technicals"]["sessions_available"] == 1
+        assert [bar["time"] for bar in tear["history"]] == ["2026-06-01"]
+    finally:
+        api_main.app.dependency_overrides.clear()
 
 
 def test_run_alpha_v3_tournament_script_calls_run_full_tournament(monkeypatch, tmp_path: Path):

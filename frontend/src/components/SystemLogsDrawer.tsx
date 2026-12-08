@@ -462,7 +462,9 @@ export default function SystemLogsDrawer() {
                 {health && (health.status !== "healthy" || health.is_stale) && (
                   <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs font-mono text-amber-200 space-y-1">
                     <div className="font-bold uppercase tracking-wider">
-                      Degraded / Stale Data ({health.freshness_status || health.status})
+                      {health.is_stale
+                        ? `Stale / Unavailable Data (${health.freshness_status || "UNAVAILABLE"})`
+                        : `Degraded Subsystem (${health.status.toUpperCase()})`}
                     </div>
                     <div className="text-[11px] text-amber-300/90">
                       {(health.degraded_reasons && health.degraded_reasons.length > 0)
@@ -522,7 +524,15 @@ export default function SystemLogsDrawer() {
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-slate-400">Freshness Status:</span>
-                    <span className={`font-semibold ${health?.is_stale ? "text-amber-300" : "text-emerald-300"}`}>
+                    <span
+                      className={`font-semibold ${
+                        health?.freshness_status === "FRESH"
+                          ? "text-emerald-300"
+                          : !health?.freshness_status || health.freshness_status === "UNKNOWN"
+                          ? "text-slate-400"
+                          : "text-amber-300"
+                      }`}
+                    >
                       {health?.freshness_status ?? "UNKNOWN"}
                     </span>
                   </div>

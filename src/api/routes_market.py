@@ -26,6 +26,7 @@ from src.client.symbol_resolver import SymbolResolver
 from src.pipeline.dynamic_ingestion import DynamicIngestionManager, _INGESTION_STATE
 from src.api.utils import get_db_connection, sanitize_for_json, safe_float, safe_int, DATABASE_PATH
 from src.api.security import verify_admin_or_sync_auth, verify_ui_session_or_api_key
+from src.data.price_policy import sql_verified_live_analytics_filter
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +278,7 @@ def get_stock_status(
         cur.execute("SELECT 1 FROM user_watchlists WHERE symbol = ?", (sym,))
         in_sec = cur.fetchone() is not None
 
-    cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND series = 'EQ'", (sym,))
+    cur.execute(f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}", (sym,))
     ohlcv_count = cur.fetchone()[0]
     if ohlcv_count == 0:
         cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ?", (sym,))
@@ -475,13 +476,13 @@ def get_stock_tearsheet(
 
     # Check OHLCV presence and bar count (reading only necessary columns)
     cur.execute(
-        "SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty FROM ohlcv_daily WHERE symbol = ? AND series = 'EQ' ORDER BY trading_date DESC LIMIT 1",
+        f"SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()} ORDER BY trading_date DESC LIMIT 1",
         (sym,)
     )
     ohlcv_row = cur.fetchone()
 
     cur.execute(
-        "SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND series = 'EQ'",
+        f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}",
         (sym,)
     )
     ohlcv_count = cur.fetchone()[0]
@@ -505,7 +506,7 @@ def get_stock_tearsheet(
         if in_memory_candles:
             ohlcv_count = len(in_memory_candles)
             cur.execute(
-                "SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty FROM ohlcv_daily WHERE symbol = ? AND series = 'EQ' ORDER BY trading_date DESC LIMIT 1",
+                f"SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()} ORDER BY trading_date DESC LIMIT 1",
                 (sym,)
             )
             latest_row = cur.fetchone()
@@ -651,14 +652,12 @@ def get_stock_tearsheet(
         history = in_memory_candles
     else:
         cur.execute(
-            """
+            f"""
             SELECT trading_date as time, open, high, low, close, volume,
                    COALESCE(provenance_class, 'EXCHANGE_OFFICIAL') as provenance_class,
                    COALESCE(is_synthetic, 0) as is_synthetic
             FROM ohlcv_daily 
-            WHERE symbol = ? AND series = 'EQ'
-              AND COALESCE(is_synthetic, 0) = 0
-              AND COALESCE(is_eligible_for_live_analytics, 1) = 1
+            WHERE symbol = ? AND {sql_verified_live_analytics_filter()}
             ORDER BY trading_date ASC
             """,
             (sym,)
@@ -842,9 +841,9 @@ def get_stock_tearsheet(
     # If volatility_annualized is still None, compute 20D annualized volatility from the last 21 ohlcv_daily closes
     if volatility_annualized is None:
         cur.execute(
-            """
+            f"""
             SELECT close FROM ohlcv_daily
-            WHERE symbol = ? AND (series = 'EQ' OR series IS NULL OR series = '')
+            WHERE symbol = ? AND {sql_verified_live_analytics_filter()}
             ORDER BY trading_date DESC LIMIT 22
             """,
             (sym,)
@@ -938,9 +937,9 @@ def get_stock_tearsheet(
     if delivery_pct is None:
         try:
             cur.execute(
-                """
+                f"""
                 SELECT delivery_qty, volume FROM ohlcv_daily
-                WHERE symbol = ? AND delivery_qty > 0 AND volume > 0
+                WHERE symbol = ? AND delivery_qty > 0 AND volume > 0 AND {sql_verified_live_analytics_filter()}
                 ORDER BY trading_date DESC LIMIT 1
                 """,
                 (sym,)
@@ -966,10 +965,10 @@ def get_stock_tearsheet(
     # Compute missing liquidity, 52W, and 200-SMA metrics directly from ohlcv_daily history
     try:
         cur.execute(
-            """
+            f"""
             SELECT close, high, low, volume
             FROM ohlcv_daily
-            WHERE symbol = ? AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0
+            WHERE symbol = ? AND {sql_verified_live_analytics_filter()}
             ORDER BY trading_date DESC LIMIT 252
             """,
             (sym,)
@@ -1115,23 +1114,21 @@ def get_stock_history(
     """
     sym = symbol.upper().strip()
     cur = conn.cursor()
-    cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0", (sym,))
+    cur.execute(f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}", (sym,))
     ohlcv_total_count = cur.fetchone()[0]
 
     if ohlcv_total_count < 60:
         sync_yfinance_history_for_symbol(sym)
 
     cur.execute(
-        """
+        f"""
         SELECT trading_date as time, open, high, low, close, volume,
                COALESCE(provenance_class, 'EXCHANGE_OFFICIAL') as provenance_class,
                COALESCE(is_synthetic, 0) as is_synthetic
         FROM (
             SELECT trading_date, open, high, low, close, volume, provenance_class, is_synthetic
             FROM ohlcv_daily 
-            WHERE symbol = ? AND series = 'EQ'
-              AND COALESCE(is_synthetic, 0) = 0
-              AND COALESCE(is_eligible_for_live_analytics, 1) = 1
+            WHERE symbol = ? AND {sql_verified_live_analytics_filter()}
             ORDER BY trading_date DESC 
             LIMIT ?
         )
@@ -1217,7 +1214,7 @@ def get_stock_forecast(
     cur.execute("SELECT 1 FROM user_watchlists WHERE symbol = ?", (sym,))
     wl_row = cur.fetchone()
 
-    cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND series = 'EQ'", (sym,))
+    cur.execute(f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}", (sym,))
     ohlcv_count = cur.fetchone()[0]
     if ohlcv_count == 0:
         cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ?", (sym,))
@@ -1852,7 +1849,7 @@ def get_stock_bundle(
         raise HTTPException(status_code=400, detail=f"Invalid symbol format: '{sym}'.")
 
     cur = conn.cursor()
-    cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND series = 'EQ'", (sym,))
+    cur.execute(f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}", (sym,))
     ohlcv_count = cur.fetchone()[0]
 
     if ohlcv_count < 60:

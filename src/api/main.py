@@ -426,7 +426,7 @@ def health_check():
                     _health_db_cache_time = now_ts
                     db_refresh_error = None
             except Exception as db_query_err:
-                db_refresh_error = str(db_query_err)
+                db_refresh_error = "DB_REFRESH_FAILED"
                 _health_db_cache["last_error"] = db_refresh_error
                 _health_db_cache["latest_ohlcv"] = None
                 _health_db_cache["latest_factors"] = None
@@ -463,9 +463,14 @@ def health_check():
         latest_ohlcv = _health_db_cache.get("latest_ohlcv")
         latest_factors = _health_db_cache.get("latest_factors")
         active_count = int(_health_db_cache.get("active_count", 0) or 0)
-        max_stale_days = int(os.getenv("MIL_MAX_STALE_DAYS", "4"))
+        try:
+            max_stale_days = max(1, int(os.getenv("MIL_MAX_STALE_DAYS", "4")))
+        except (TypeError, ValueError):
+            max_stale_days = 4
         ohlcv_age_days = _compute_session_age_days(latest_ohlcv, now_utc)
         factors_age_days = _compute_session_age_days(latest_factors, now_utc)
+        invalid_ohlcv_date = latest_ohlcv is not None and ohlcv_age_days is None
+        invalid_factors_date = latest_factors is not None and factors_age_days is None
 
         degraded_reasons: List[str] = []
         if db_refresh_error:
@@ -479,10 +484,14 @@ def health_check():
             degraded_reasons.append("EMPTY_UNIVERSE")
         if latest_ohlcv is None:
             degraded_reasons.append("MISSING_OHLCV")
+        elif invalid_ohlcv_date:
+            degraded_reasons.append("INVALID_OHLCV_DATE")
         elif ohlcv_age_days is not None and ohlcv_age_days > max_stale_days:
             degraded_reasons.append(f"STALE_OHLCV_{ohlcv_age_days}D")
         if latest_factors is None:
             degraded_reasons.append("MISSING_FACTORS")
+        elif invalid_factors_date:
+            degraded_reasons.append("INVALID_FACTORS_DATE")
         elif factors_age_days is not None and factors_age_days > max_stale_days:
             degraded_reasons.append(f"STALE_FACTORS_{factors_age_days}D")
 
@@ -492,9 +501,16 @@ def health_check():
 
         ohlcv_stale = ohlcv_age_days is not None and ohlcv_age_days > max_stale_days
         factors_stale = factors_age_days is not None and factors_age_days > max_stale_days
-        is_stale = bool(latest_ohlcv is None or latest_factors is None or ohlcv_stale or factors_stale)
+        is_stale = bool(
+            latest_ohlcv is None
+            or latest_factors is None
+            or invalid_ohlcv_date
+            or invalid_factors_date
+            or ohlcv_stale
+            or factors_stale
+        )
 
-        if db_refresh_error:
+        if db_refresh_error or invalid_ohlcv_date or invalid_factors_date:
             freshness_status = "UNAVAILABLE"
         elif latest_ohlcv is None or active_count == 0:
             freshness_status = "EMPTY"
@@ -533,7 +549,8 @@ def health_check():
             "timestamp": now_utc.isoformat()
         })
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Database health check failed: {str(e)}")
+        logger.error(f"Database health check failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="HEALTH_CHECK_FAILED")
 
 
 _supervisor_status_cache: Dict[str, Any] = {}
