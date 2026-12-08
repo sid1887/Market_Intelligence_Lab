@@ -188,7 +188,11 @@ interface ScreenerWorkspaceProps {
   loading?: boolean;
   totalCandidatesCount?: number;
   activeUniverseCount?: number;
+  sameSessionVerifiedCount?: number;
+  latestAvailableCount?: number;
   verifiedCoverageCount?: number;
+  screenMode?: "common_session" | "latest_available";
+  onScreenModeChange?: (mode: "common_session" | "latest_available") => void;
   isScreenerStale?: boolean;
   coverageNote?: string | null;
   isStreamingMore?: boolean;
@@ -258,6 +262,14 @@ const DesktopScreenerRow = React.memo(function DesktopScreenerRow({
           <span className="font-bold tracking-tight text-slate-100">
             {cand.symbol}
           </span>
+          {cand.trading_date && (cand.age_days ?? 0) > 0 && (
+            <span
+              className="px-1 py-0.2 rounded text-[9px] font-mono bg-amber-950/60 text-amber-300 border border-amber-500/30"
+              title={`Row session: ${cand.trading_date} (${cand.age_days}d older than latest session)`}
+            >
+              {cand.trading_date} (-{cand.age_days}d)
+            </span>
+          )}
           {Boolean(cand.is_watchlist) && (
             <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" title="Watchlist" />
           )}
@@ -497,7 +509,11 @@ function ScreenerWorkspaceComponent({
   loading = false,
   totalCandidatesCount,
   activeUniverseCount,
+  sameSessionVerifiedCount,
+  latestAvailableCount,
   verifiedCoverageCount,
+  screenMode = "common_session",
+  onScreenModeChange,
   isScreenerStale = false,
   coverageNote,
   isStreamingMore = false,
@@ -1160,6 +1176,36 @@ function ScreenerWorkspaceComponent({
               )}
             </div>
 
+            {onScreenModeChange && (
+              <div className="flex items-center bg-[#040711] p-0.5 rounded border border-white/[0.06] text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => onScreenModeChange("common_session")}
+                  className={cn(
+                    "px-2 py-0.5 rounded transition-colors",
+                    screenMode === "common_session"
+                      ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/30"
+                      : "text-slate-400 hover:text-slate-200"
+                  )}
+                  title="Strict single-session verified symbols only"
+                >
+                  Same Session
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onScreenModeChange("latest_available")}
+                  className={cn(
+                    "px-2 py-0.5 rounded transition-colors",
+                    screenMode === "latest_available"
+                      ? "bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                      : "text-slate-400 hover:text-slate-200"
+                  )}
+                  title="Mixed-date latest-available verified row per symbol"
+                >
+                  Latest Available
+                </button>
+              </div>
+            )}
             {asOfDate && (
               <span
                 className={cn(
@@ -1977,13 +2023,20 @@ function ScreenerWorkspaceComponent({
           <div className="shrink-0 border-t border-white/[0.08] px-3.5 py-2 flex items-center justify-between gap-2 text-xs font-mono bg-[#050811] text-slate-400">
             <span className="text-[11px] truncate flex items-center gap-2">
               <span>
-                Virtual Grid: <strong className="text-cyan-400">{filteredCandidates.length}</strong> /{" "}
-                {totalCandidatesCount && totalCandidatesCount > candidates.length
-                  ? `${candidates.length} (${totalCandidatesCount} total)`
-                  : `${verifiedCoverageCount ?? candidates.length}`}{" "}
-                Verified
+                Shown: <strong className="text-cyan-400">{filteredCandidates.length}</strong>
+                {" · "}
+                Candidates:{" "}
+                <strong className="text-slate-200">
+                  {totalCandidatesCount && totalCandidatesCount > candidates.length
+                    ? `${candidates.length}/${totalCandidatesCount}`
+                    : `${candidates.length}`}
+                </strong>
+                {" · "}
+                {screenMode === "latest_available"
+                  ? `Latest-Avail: ${latestAvailableCount ?? verifiedCoverageCount ?? candidates.length}`
+                  : `Same-Session: ${sameSessionVerifiedCount ?? verifiedCoverageCount ?? candidates.length}`}
                 {activeUniverseCount && activeUniverseCount > 0
-                  ? ` of ${activeUniverseCount} active`
+                  ? ` / ${activeUniverseCount} active`
                   : ""}
                 {asOfDate ? ` · As of ${asOfDate}` : ""}
               </span>

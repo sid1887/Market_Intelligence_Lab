@@ -122,16 +122,25 @@ interface TearsheetData {
     opm_pct: number | null;
   };
   ml_forecast?: {
+    valid?: boolean;
+    status?: string;
+    reason?: string | null;
+    as_of_date?: string;
+    champion_model?: string;
+    conviction_score?: number;
+    conviction_tier?: string;
     forecast_horizon_days?: number;
     predicted_excess_return?: number;
-    conviction_score?: number;
     signal?: string;
     primary_driver?: string;
-    horizons?: {
-      "5d"?: { return?: number; conviction?: number; active?: boolean };
-      "20d"?: { return?: number; conviction?: number };
-      "60d"?: { return?: number; conviction?: number };
-    };
+    forecasts?: Record<string, {
+      expected_return_pct?: number | null;
+      expected_excess_bps?: number | null;
+      model?: string;
+      valid?: boolean;
+      status?: string;
+      reason?: string | null;
+    }>;
   } | null;
   catalyst?: unknown;
   recent_disclosures: Disclosure[];
@@ -991,12 +1000,25 @@ export default function StockTearsheetPage() {
                   <span className="text-xs font-mono font-semibold text-white uppercase tracking-wider">
                     ML Multi-Horizon Alpha
                   </span>
-                  <span className="text-xs font-mono font-bold text-cyan-300 px-2.5 py-0.5 rounded-lg bg-cyan-950/80 border border-cyan-500/40">
-                    {data.ml_forecast?.signal || "CALIBRATED"}
+                  <span
+                    className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-lg border ${
+                      data.ml_forecast?.valid === false
+                        ? "text-amber-300 bg-amber-950/60 border-amber-500/40"
+                        : "text-cyan-300 bg-cyan-950/80 border-cyan-500/40"
+                    }`}
+                  >
+                    {data.ml_forecast?.valid === false
+                      ? data.ml_forecast?.status || "UNAVAILABLE"
+                      : data.ml_forecast?.conviction_tier || data.ml_forecast?.signal || "UNAVAILABLE"}
                   </span>
                 </div>
 
-                <div className="space-y-3 pt-3 font-mono">
+                {data.ml_forecast?.valid === false ? (
+                  <div className="pt-3 text-[11px] font-mono text-amber-300/90">
+                    Forecast withheld ({data.ml_forecast?.reason || data.ml_forecast?.status || "UNAVAILABLE"}).
+                  </div>
+                ) : (
+                <>
                   {/* 20D Tactical Horizon */}
                   <div>
                     <div className="flex items-center justify-between text-xs mb-1">
@@ -1004,19 +1026,24 @@ export default function StockTearsheetPage() {
                         <span className="px-1.5 py-0.2 rounded text-[9px] bg-cyan-950/80 text-cyan-300 border border-cyan-500/40 font-bold">
                           20D Tactical
                         </span>
-                        <span className="text-slate-500 text-[10px]">(62.5% weight)</span>
+                        <span className="text-slate-500 text-[10px]">
+                          ({data.ml_forecast?.forecasts?.["20D"]?.model || "Model"})
+                        </span>
                       </span>
                       <span className="text-cyan-300 font-semibold tabular-nums text-xs">
-                        {data.ml_forecast?.predicted_excess_return !== undefined
-                          ? `${(data.ml_forecast.predicted_excess_return * 100).toFixed(1)}%`
-                          : "Active"}
+                        {data.ml_forecast?.forecasts?.["20D"]?.valid === false
+                          ? data.ml_forecast?.forecasts?.["20D"]?.status || "Withheld"
+                          : data.ml_forecast?.forecasts?.["20D"]?.expected_return_pct !== null &&
+                            data.ml_forecast?.forecasts?.["20D"]?.expected_return_pct !== undefined
+                          ? `${data.ml_forecast.forecasts["20D"].expected_return_pct >= 0 ? "+" : ""}${data.ml_forecast.forecasts["20D"].expected_return_pct.toFixed(2)}%`
+                          : "Unavailable"}
                       </span>
                     </div>
                     <div className="h-1.5 w-full bg-slate-900/80 rounded-full overflow-hidden border border-white/[0.06]">
                       <div
                         className="h-full bg-gradient-to-r from-cyan-600 to-cyan-400 rounded-full shadow-[0_0_8px_rgba(6,182,212,0.6)] transition-all duration-300"
                         style={{
-                          width: `${Math.min(100, Math.max(12, 50 + ((data.ml_forecast?.predicted_excess_return ?? 0) * 1000)))}%`,
+                          width: `${Math.min(100, Math.max(12, 50 + ((data.ml_forecast?.forecasts?.["20D"]?.expected_return_pct ?? 0) * 4)))}%`,
                         }}
                       />
                     </div>
@@ -1029,28 +1056,32 @@ export default function StockTearsheetPage() {
                         <span className="px-1.5 py-0.2 rounded text-[9px] bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 font-bold">
                           60D Trend
                         </span>
-                        <span className="text-slate-500 text-[10px]">(37.5% weight)</span>
+                        <span className="text-slate-500 text-[10px]">
+                          ({data.ml_forecast?.forecasts?.["60D"]?.model || "Model"})
+                        </span>
                       </span>
                       <span className="text-emerald-300 font-semibold tabular-nums text-xs">
-                        {data.technicals.sma_200 && data.latest_ohlcv.close > data.technicals.sma_200
-                          ? "Bullish Drift"
-                          : "Neutral/Defensive"}
+                        {data.ml_forecast?.forecasts?.["60D"]?.valid === false
+                          ? data.ml_forecast?.forecasts?.["60D"]?.status || "Withheld"
+                          : data.ml_forecast?.forecasts?.["60D"]?.expected_return_pct !== null &&
+                            data.ml_forecast?.forecasts?.["60D"]?.expected_return_pct !== undefined
+                          ? `${data.ml_forecast.forecasts["60D"].expected_return_pct >= 0 ? "+" : ""}${data.ml_forecast.forecasts["60D"].expected_return_pct.toFixed(2)}%`
+                          : "Unavailable"}
                       </span>
                     </div>
                     <div className="h-1.5 w-full bg-slate-900/80 rounded-full overflow-hidden border border-white/[0.06]">
                       <div
                         className="h-full bg-gradient-to-r from-emerald-600 to-emerald-400 rounded-full shadow-[0_0_8px_rgba(16,185,129,0.6)] transition-all duration-300"
                         style={{
-                          width: `${
-                            data.technicals.sma_200 && data.latest_ohlcv.close > data.technicals.sma_200
-                              ? Math.min(100, Math.max(35, 65 + (((data.latest_ohlcv.close - data.technicals.sma_200) / data.technicals.sma_200) * 100)))
-                              : 30
-                          }%`,
+                          width: `${Math.min(100, Math.max(12, 50 + ((data.ml_forecast?.forecasts?.["60D"]?.expected_return_pct ?? 0) * 2)))}%`,
                         }}
                       />
                     </div>
                   </div>
+                </>
+                )}
 
+                <div className="space-y-3 pt-3 font-mono">
                   {/* 5D Gate */}
                   <div className="p-2.5 rounded-xl bg-white/[0.02] border border-white/[0.05] flex items-center justify-between text-[11px]">
                     <span className="text-slate-400">5D Mean-Reversion Gate:</span>

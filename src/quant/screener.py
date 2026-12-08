@@ -246,7 +246,8 @@ class FactorScreener:
         offset: int = 0,
         criteria: Optional[Dict[str, Any]] = None,
         universe: Optional[List[str]] = None,
-        include_watchlists: bool = True
+        include_watchlists: bool = True,
+        mode: str = "common_session",
     ) -> pd.DataFrame:
         """
         Performs point-in-time multi-factor screen on `trading_date` (or `as_of_date`).
@@ -272,10 +273,19 @@ class FactorScreener:
             - min_price: float
             - max_price: float
         """
+        normalized_mode = "latest_available" if mode == "latest_available" else "common_session"
         effective_date = trading_date or as_of_date
         if not effective_date:
             with self.db.get_connection() as conn:
-                cur = conn.execute("SELECT MAX(trading_date) FROM quant_factors_daily WHERE COALESCE(is_orphaned, 0) = 0")
+                cur = conn.execute(
+                    f"""
+                    SELECT MAX(q.trading_date)
+                    FROM quant_factors_daily q
+                    JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                    WHERE COALESCE(q.is_orphaned, 0) = 0
+                      AND {sql_verified_live_analytics_filter(alias="o")}
+                    """
+                )
                 row = cur.fetchone()
                 effective_date = str(row[0]) if row and row[0] else None
 
@@ -406,54 +416,48 @@ class FactorScreener:
                 placeholders = ",".join("?" for _ in universe)
                 extra_where += f" AND q.symbol IN ({placeholders})"
 
-            # Tier 1: Fast direct session match (3.8ms lookup via covering indexes)
+            # Common-session mode: strict single-session query (no silent mixed-date fallback).
+            # Latest-available mode: explicit per-symbol latest verified row <= effective_date.
             df = pd.DataFrame()
-            if effective_date:
-                exact_sql = f"""
-                WITH {ldeliv_cte}
-                SELECT {select_cols}
-                FROM quant_factors_daily q
-                JOIN ohlcv_daily o 
-                  ON q.symbol = o.symbol AND q.trading_date = o.trading_date
-                LEFT JOIN ldeliv
-                  ON q.symbol = ldeliv.symbol
-                {fd_join}
-                {qf_join}
-                {fa_join}
-                {ff_join}
-                LEFT JOIN securities_master s 
-                  ON q.symbol = s.symbol
-                LEFT JOIN user_watchlists w 
-                  ON q.symbol = w.symbol
-                WHERE q.trading_date = ?
-                  AND COALESCE(q.is_orphaned, 0) = 0
-                  AND {sql_verified_live_analytics_filter(alias="o")}
-                {extra_where}
-                ORDER BY q.symbol ASC;
-                """
-                exact_params = [effective_date, effective_date, effective_date] if effective_date else [effective_date]
-                if universe:
-                    exact_params.extend(universe)
-                df = pd.read_sql_query(exact_sql, conn, params=exact_params)
-
-            # Determine Tier 1 completeness threshold (require >= 98% of active universe so partial EOD days fall back to full latest-per-symbol universe)
-            if universe:
-                min_threshold = max(1, int(len(universe) * 0.98))
+            if normalized_mode == "common_session":
+                if effective_date:
+                    exact_sql = f"""
+                    WITH {ldeliv_cte}
+                    SELECT {select_cols}
+                    FROM quant_factors_daily q
+                    JOIN ohlcv_daily o
+                      ON q.symbol = o.symbol AND q.trading_date = o.trading_date
+                    LEFT JOIN ldeliv
+                      ON q.symbol = ldeliv.symbol
+                    {fd_join}
+                    {qf_join}
+                    {fa_join}
+                    {ff_join}
+                    LEFT JOIN securities_master s
+                      ON q.symbol = s.symbol
+                    LEFT JOIN user_watchlists w
+                      ON q.symbol = w.symbol
+                    WHERE q.trading_date = ?
+                      AND COALESCE(q.is_orphaned, 0) = 0
+                      AND {sql_verified_live_analytics_filter(alias="o")}
+                    {extra_where}
+                    ORDER BY q.symbol ASC;
+                    """
+                    exact_params = [effective_date, effective_date, effective_date]
+                    if universe:
+                        exact_params.extend(universe)
+                    df = pd.read_sql_query(exact_sql, conn, params=exact_params)
             else:
-                cur = conn.execute("SELECT COUNT(*) FROM securities_master WHERE is_active = 1")
-                row = cur.fetchone()
-                active_universe_count = row[0] if row and row[0] else 1153
-                min_threshold = max(200, int(active_universe_count * 0.98))
-
-            # Tier 2: Fall back to grouped max-date scan if session is empty or partial (< min_threshold)
-            if df.empty or len(df) < min_threshold:
                 fallback_sql = f"""
                 WITH max_dates AS (
-                    SELECT symbol, MAX(trading_date) as max_date
-                    FROM quant_factors_daily
-                    WHERE (? IS NULL OR trading_date <= ?)
-                      AND COALESCE(is_orphaned, 0) = 0
-                    GROUP BY symbol
+                    SELECT q2.symbol, MAX(q2.trading_date) as max_date
+                    FROM quant_factors_daily q2
+                    JOIN ohlcv_daily o2
+                      ON q2.symbol = o2.symbol AND q2.trading_date = o2.trading_date
+                    WHERE (? IS NULL OR q2.trading_date <= ?)
+                      AND COALESCE(q2.is_orphaned, 0) = 0
+                      AND {sql_verified_live_analytics_filter(alias="o2")}
+                    GROUP BY q2.symbol
                 ),
                 {ldeliv_cte}
                 SELECT {select_cols}
@@ -487,6 +491,14 @@ class FactorScreener:
 
         if df.empty:
             return pd.DataFrame()
+
+        if effective_date and "trading_date" in df.columns:
+            ref_ts = pd.to_datetime(effective_date, errors="coerce")
+            row_ts = pd.to_datetime(df["trading_date"], errors="coerce")
+            df["age_days"] = (ref_ts - row_ts).dt.days.fillna(0).astype(int)
+        else:
+            df["age_days"] = 0
+        df["screen_mode"] = normalized_mode
 
         # Coerce numeric columns from SQLite to float to safely handle NULLs/None
         numeric_cols = [

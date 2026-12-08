@@ -617,6 +617,8 @@ def _serialize_screener_dataframe(df: pd.DataFrame, start_rank: int = 1) -> List
         results.append({
             "rank": rank,
             "symbol": sym,
+            "trading_date": str(row["trading_date"]) if row.get("trading_date") else None,
+            "age_days": int(row["age_days"]) if row.get("age_days") is not None else 0,
             "company_name": str(row.get("company_name", sym)),
             "sector": str(row.get("sector", "Unclassified")),
             "sebi_cap_tier": str(row["sebi_cap_tier"]) if row.get("sebi_cap_tier") else None,
@@ -669,7 +671,8 @@ def _compute_screener_coverage(db: DatabaseManager) -> Dict[str, Any]:
     """Computes latest verified factor+OHLCV date, active EQ universe count, and SQL verified symbol coverage."""
     live_ohlcv_pred = sql_verified_live_analytics_filter("o")
     active_universe_count = 0
-    verified_coverage_count = 0
+    same_session_verified_count = 0
+    latest_available_count = 0
     with db.get_connection() as conn:
         cur = conn.execute(
             f"""
@@ -703,12 +706,29 @@ def _compute_screener_coverage(db: DatabaseManager) -> Dict[str, Any]:
                 """,
                 (latest_date,),
             ).fetchone()
-            verified_coverage_count = int(vf_row[0] or 0) if vf_row else 0
+            same_session_verified_count = int(vf_row[0] or 0) if vf_row else 0
+            la_row = conn.execute(
+                f"""
+                SELECT COUNT(DISTINCT q.symbol)
+                FROM quant_factors_daily q
+                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                JOIN securities_master s ON s.symbol = q.symbol
+                WHERE q.trading_date <= ?
+                  AND COALESCE(q.is_orphaned, 0) = 0
+                  AND s.is_active = 1
+                  AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+                  AND {live_ohlcv_pred}
+                """,
+                (latest_date,),
+            ).fetchone()
+            latest_available_count = int(la_row[0] or 0) if la_row else 0
 
     if not latest_date:
         return {
             "latest_date": None,
             "active_universe_count": active_universe_count,
+            "same_session_verified_count": 0,
+            "latest_available_count": 0,
             "verified_coverage_count": 0,
             "is_stale": True,
             "coverage_note": "No verified market data available.",
@@ -718,18 +738,60 @@ def _compute_screener_coverage(db: DatabaseManager) -> Dict[str, Any]:
         days_old = (datetime.date.today() - datetime.date.fromisoformat(str(latest_date)[:10])).days
     except Exception:
         days_old = 999
-    is_stale = days_old > 3 or (active_universe_count > 0 and verified_coverage_count < active_universe_count * 0.5)
+    is_stale = days_old > 3 or (active_universe_count > 0 and same_session_verified_count < active_universe_count * 0.5)
     coverage_note = (
-        f"Showing {verified_coverage_count} verified symbols of {active_universe_count} active equities (as of {latest_date})."
+        f"Showing {same_session_verified_count} same-session verified symbols of {active_universe_count} active equities (as of {latest_date})."
         if is_stale and active_universe_count > 0
         else None
     )
     return {
         "latest_date": latest_date,
         "active_universe_count": active_universe_count,
-        "verified_coverage_count": verified_coverage_count,
+        "same_session_verified_count": same_session_verified_count,
+        "latest_available_count": latest_available_count,
+        "verified_coverage_count": same_session_verified_count,
         "is_stale": is_stale,
         "coverage_note": coverage_note,
+    }
+
+
+def _build_screener_payload(
+    *,
+    latest_date: Optional[str],
+    screen_mode: str,
+    total_candidates: int,
+    cov: Dict[str, Any],
+    items: List[Dict[str, Any]],
+    offset: int,
+    limit: int,
+    cached: bool,
+) -> Dict[str, Any]:
+    """Builds a uniform /screener response envelope across cached, paginated, filtered, and empty paths."""
+    coverage_note = cov.get("coverage_note")
+    if screen_mode == "latest_available" and latest_date:
+        coverage_note = (
+            f"Mixed-date latest-available mode: {cov.get('latest_available_count', total_candidates)} "
+            f"verified symbols <= {latest_date} ({cov.get('same_session_verified_count', 0)} on {latest_date}, "
+            f"{cov.get('active_universe_count', 0)} active)."
+        )
+    return {
+        "trading_date": latest_date,
+        "as_of_date": latest_date,
+        "screen_mode": screen_mode,
+        "total_candidates": total_candidates,
+        "active_universe_count": cov.get("active_universe_count", 0),
+        "same_session_verified_count": cov.get("same_session_verified_count", 0),
+        "latest_available_count": cov.get("latest_available_count", 0),
+        "verified_coverage_count": cov.get("verified_coverage_count", 0),
+        "is_stale": bool(cov.get("is_stale", False)),
+        "coverage_note": coverage_note,
+        "returned_count": len(items),
+        "offset": offset,
+        "limit": limit,
+        "candidates": items,
+        "results": items,
+        "items": items,
+        "cached": cached,
     }
 
 
@@ -743,6 +805,7 @@ def get_screener(
     exclude_financials: bool = Query(False, description="Exclude Financial Services sector"),
     include_watchlists: bool = Query(True, description="Include onboarded user watchlists"),
     sort_by: Optional[str] = Query(None, description="Sort column (e.g. composite_score or blended_score)"),
+    screen_mode: str = Query("common_session", description="Screening mode: common_session or latest_available"),
     limit: int = Query(1500, ge=1, le=2500, description="Max results to return"),
     offset: int = Query(0, ge=0, description="Pagination offset")
 ):
@@ -761,7 +824,9 @@ def get_screener(
         )
     enforce_rss_memory_guard(threshold_mb=365.0)
     try:
+        normalized_mode = "latest_available" if screen_mode == "latest_available" else "common_session"
         is_default_query = (
+            normalized_mode == "common_session" and
             min_roe is None and
             max_de is None and
             price_above_sma200 is None and
@@ -794,22 +859,16 @@ def get_screener(
                             return Response(content=gzip.decompress(_screener_cached_gzip), media_type="application/json")
 
                     sliced_items = cached_items[offset: offset + limit]
-                    payload = {
-                        "trading_date": cached_date,
-                        "as_of_date": cached_date,
-                        "total_candidates": len(cached_items),
-                        "active_universe_count": _screener_snapshot_cache.get("active_universe_count", 0),
-                        "verified_coverage_count": _screener_snapshot_cache.get("verified_coverage_count", len(cached_items)),
-                        "is_stale": _screener_snapshot_cache.get("is_stale", False),
-                        "coverage_note": _screener_snapshot_cache.get("coverage_note"),
-                        "returned_count": len(sliced_items),
-                        "offset": offset,
-                        "limit": limit,
-                        "candidates": sliced_items,
-                        "results": sliced_items,
-                        "items": sliced_items,
-                        "cached": True
-                    }
+                    payload = _build_screener_payload(
+                        latest_date=cached_date,
+                        screen_mode="common_session",
+                        total_candidates=len(cached_items),
+                        cov=_screener_snapshot_cache.get("cov", _screener_snapshot_cache),
+                        items=sliced_items,
+                        offset=offset,
+                        limit=limit,
+                        cached=True,
+                    )
                     chunk_bytes = json.dumps(payload).encode("utf-8")
                     if accepts_gzip:
                         return Response(content=gzip.compress(chunk_bytes, compresslevel=4), media_type="application/json", headers={"Content-Encoding": "gzip"})
@@ -820,22 +879,19 @@ def get_screener(
                 live_ohlcv_pred = sql_verified_live_analytics_filter("o")
                 cov = _compute_screener_coverage(db)
                 latest_date = cov["latest_date"]
-                active_universe_count = cov["active_universe_count"]
                 verified_coverage_count = cov["verified_coverage_count"]
-                is_stale = cov["is_stale"]
-                coverage_note = cov["coverage_note"]
 
                 if not latest_date:
-                    return sanitize_for_json({
-                        "as_of_date": None,
-                        "total_count": 0,
-                        "total_candidates": 0,
-                        "active_universe_count": active_universe_count,
-                        "verified_coverage_count": 0,
-                        "is_stale": True,
-                        "coverage_note": coverage_note,
-                        "results": [],
-                    })
+                    return sanitize_for_json(_build_screener_payload(
+                        latest_date=None,
+                        screen_mode="common_session",
+                        total_candidates=0,
+                        cov=cov,
+                        items=[],
+                        offset=offset,
+                        limit=limit,
+                        cached=False,
+                    ))
 
                 # Fast read-only materialized view check (< 25ms) validated against same-date verified factors & OHLCV
                 results = None
@@ -859,6 +915,11 @@ def get_screener(
                         ).fetchall()
                         if mv_rows and len(mv_rows) >= 100 and len(mv_rows) == verified_coverage_count:
                             results = [json.loads(r[0]) for r in mv_rows]
+                            for item in results:
+                                if not item.get("trading_date"):
+                                    item["trading_date"] = latest_date
+                                if item.get("age_days") is None:
+                                    item["age_days"] = 0
                 except Exception:
                     results = None
 
@@ -871,56 +932,48 @@ def get_screener(
                         criteria={"sort_by": "composite_score"},
                         include_watchlists=include_watchlists,
                         limit=2500,
-                        offset=0
+                        offset=0,
+                        mode="common_session",
                     )
                     results = _serialize_screener_dataframe(df, start_rank=1)
 
                 total_candidates = len(results)
-                payload = {
-                    "trading_date": latest_date,
-                    "as_of_date": latest_date,
-                    "total_candidates": total_candidates,
-                    "active_universe_count": active_universe_count,
-                    "verified_coverage_count": verified_coverage_count,
-                    "is_stale": is_stale,
-                    "coverage_note": coverage_note,
-                    "returned_count": len(results),
-                    "offset": 0,
-                    "limit": len(results),
-                    "candidates": results,
-                    "results": results,
-                    "items": results,
-                    "cached": True
-                }
+                payload = _build_screener_payload(
+                    latest_date=latest_date,
+                    screen_mode="common_session",
+                    total_candidates=total_candidates,
+                    cov=cov,
+                    items=results,
+                    offset=0,
+                    limit=len(results),
+                    cached=True,
+                )
                 raw_bytes = json.dumps(payload).encode("utf-8")
                 raw_gzip = gzip.compress(raw_bytes, compresslevel=6)
                 sliced_1000 = results[:1000]
-                raw_1000_bytes = json.dumps({
-                    "trading_date": latest_date,
-                    "as_of_date": latest_date,
-                    "total_candidates": total_candidates,
-                    "active_universe_count": active_universe_count,
-                    "verified_coverage_count": verified_coverage_count,
-                    "is_stale": is_stale,
-                    "coverage_note": coverage_note,
-                    "returned_count": len(sliced_1000),
-                    "offset": 0,
-                    "limit": 1000,
-                    "candidates": sliced_1000,
-                    "results": sliced_1000,
-                    "items": sliced_1000,
-                    "cached": True
-                }).encode("utf-8")
+                raw_1000_bytes = json.dumps(_build_screener_payload(
+                    latest_date=latest_date,
+                    screen_mode="common_session",
+                    total_candidates=total_candidates,
+                    cov=cov,
+                    items=sliced_1000,
+                    offset=0,
+                    limit=1000,
+                    cached=True,
+                )).encode("utf-8")
                 raw_1000_gzip = gzip.compress(raw_1000_bytes, compresslevel=6)
 
                 _screener_snapshot_cache = {
                     "trading_date": latest_date,
                     "as_of_date": latest_date,
-                    "total_candidates": len(results),
-                    "active_universe_count": active_universe_count,
-                    "verified_coverage_count": verified_coverage_count,
-                    "is_stale": is_stale,
-                    "coverage_note": coverage_note,
+                    "total_candidates": total_candidates,
+                    "cov": cov,
+                    "active_universe_count": cov["active_universe_count"],
+                    "same_session_verified_count": cov["same_session_verified_count"],
+                    "latest_available_count": cov["latest_available_count"],
+                    "verified_coverage_count": cov["verified_coverage_count"],
+                    "is_stale": cov["is_stale"],
+                    "coverage_note": cov["coverage_note"],
                     "items": results
                 }
                 _screener_cached_bytes = None
@@ -944,45 +997,35 @@ def get_screener(
                     return Response(content=gzip.decompress(raw_gzip), media_type="application/json")
 
                 sliced_results = results[offset: offset + limit]
-                sliced_payload = {
-                    "trading_date": latest_date,
-                    "as_of_date": latest_date,
-                    "total_candidates": total_candidates,
-                    "active_universe_count": active_universe_count,
-                    "verified_coverage_count": verified_coverage_count,
-                    "is_stale": is_stale,
-                    "coverage_note": coverage_note,
-                    "returned_count": len(sliced_results),
-                    "offset": offset,
-                    "limit": limit,
-                    "candidates": sliced_results,
-                    "results": sliced_results,
-                    "items": sliced_results,
-                    "cached": True
-                }
+                sliced_payload = _build_screener_payload(
+                    latest_date=latest_date,
+                    screen_mode="common_session",
+                    total_candidates=total_candidates,
+                    cov=cov,
+                    items=sliced_results,
+                    offset=offset,
+                    limit=limit,
+                    cached=True,
+                )
                 return Response(content=json.dumps(sliced_payload).encode("utf-8"), media_type="application/json")
 
-        # Non-default query with explicit filters: execute dynamic screen
+        # Non-default query (explicit filters or latest_available mode): execute dynamic screen
         db = DatabaseManager(DATABASE_PATH)
         screener = FactorScreener(db)
         cov = _compute_screener_coverage(db)
         latest_date = cov["latest_date"]
-        active_universe_count = cov["active_universe_count"]
-        verified_coverage_count = cov["verified_coverage_count"]
-        is_stale = cov["is_stale"]
-        coverage_note = cov["coverage_note"]
 
         if not latest_date:
-            return sanitize_for_json({
-                "as_of_date": None,
-                "total_count": 0,
-                "total_candidates": 0,
-                "active_universe_count": active_universe_count,
-                "verified_coverage_count": 0,
-                "is_stale": True,
-                "coverage_note": coverage_note,
-                "results": [],
-            })
+            return sanitize_for_json(_build_screener_payload(
+                latest_date=None,
+                screen_mode=normalized_mode,
+                total_candidates=0,
+                cov=cov,
+                items=[],
+                offset=offset,
+                limit=limit,
+                cached=False,
+            ))
 
         criteria: Dict[str, Any] = {}
         if min_roe is not None:
@@ -1000,28 +1043,23 @@ def get_screener(
             criteria=criteria,
             include_watchlists=include_watchlists,
             limit=2500,
-            offset=0
+            offset=0,
+            mode=normalized_mode,
         )
         all_results = _serialize_screener_dataframe(df, start_rank=1)
         total_candidates = len(all_results)
         results = all_results[offset: offset + limit]
 
-        return sanitize_for_json({
-            "trading_date": latest_date,
-            "as_of_date": latest_date,
-            "total_candidates": total_candidates,
-            "active_universe_count": active_universe_count,
-            "verified_coverage_count": verified_coverage_count,
-            "is_stale": is_stale,
-            "coverage_note": coverage_note,
-            "returned_count": len(results),
-            "offset": offset,
-            "limit": limit,
-            "candidates": results,
-            "results": results,
-            "items": results,
-            "cached": False
-        })
+        return sanitize_for_json(_build_screener_payload(
+            latest_date=latest_date,
+            screen_mode=normalized_mode,
+            total_candidates=total_candidates,
+            cov=cov,
+            items=results,
+            offset=offset,
+            limit=limit,
+            cached=False,
+        ))
     except Exception as e:
         logger.error(f"Screener execution error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Screener execution error: {str(e)}")

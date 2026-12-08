@@ -128,15 +128,24 @@ interface ChatMessage {
 
 export interface MLForecastData {
   symbol?: string;
+  as_of_date?: string;
+  price_source?: string;
+  feature_schema_version?: string;
+  valid?: boolean;
+  status?: string;
+  reason?: string | null;
   champion_model?: string;
   overall_rank_ic?: number;
   conviction_score?: number;
   conviction_tier?: string;
   forecasts?: Record<string, {
-    expected_excess_bps?: number;
-    expected_return_pct?: number;
+    expected_excess_bps?: number | null;
+    expected_return_pct?: number | null;
     model?: string;
     rank_ic?: number;
+    valid?: boolean;
+    status?: string;
+    reason?: string | null;
   }>;
   feature_attributions?: Array<{
     feature: string;
@@ -636,6 +645,34 @@ export default function CopilotDrawer({
   const [prompt, setPrompt] = useState("");
   const [isExpanded, setIsExpanded] = useState(false);
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const threadStoreRef = useRef<Record<string, ChatMessage[]>>({});
+  const prevSymbolRef = useRef<string>(effectiveSymbol);
+  const chatHistoryRef = useRef<ChatMessage[]>([]);
+  chatHistoryRef.current = chatHistory;
+
+  // Per-symbol thread isolation: save outgoing symbol history and restore/reset incoming symbol thread
+  useEffect(() => {
+    const prevSym = prevSymbolRef.current;
+    if (prevSym && prevSym !== effectiveSymbol) {
+      threadStoreRef.current[prevSym] = chatHistoryRef.current;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      setIsDebateActive(false);
+      setChatHistory(threadStoreRef.current[effectiveSymbol] || []);
+      setState({
+        stage: "idle",
+        statusText: `Ready for multi-agent quantitative deliberation (${effectiveSymbol}).`,
+        progressPct: 0,
+        conversationalText: "",
+        bullText: "",
+        bearText: "",
+        judgeText: "",
+      });
+      prevSymbolRef.current = effectiveSymbol;
+    }
+  }, [effectiveSymbol]);
   const [expandedSections, setExpandedSections] = useState<{ bull: boolean; bear: boolean; judge: boolean }>({
     bull: true,
     bear: true,
@@ -1914,10 +1951,16 @@ export default function CopilotDrawer({
                       </div>
 
                       {/* Multi-Horizon Return Grid */}
+                      {mlForecast.valid === false && Object.keys(mlForecast.forecasts || {}).length === 0 ? (
+                        <div className="bg-amber-950/30 border border-amber-500/30 rounded-lg p-2.5 text-[11px] text-amber-200">
+                          Forecast unavailable ({mlForecast.reason || mlForecast.status || "UNAVAILABLE"}).
+                        </div>
+                      ) : (
                       <div className="grid grid-cols-3 gap-2">
                         {(["5D", "20D", "60D"] as const).map((horizon) => {
                           const fc = mlForecast.forecasts?.[horizon];
                           if (!fc) return null;
+                          const isInvalid = fc.valid === false || fc.expected_return_pct === null || fc.expected_return_pct === undefined;
                           const isPos = (fc.expected_return_pct ?? 0) >= 0;
                           return (
                             <div
@@ -1928,16 +1971,30 @@ export default function CopilotDrawer({
                                 <span className="font-semibold text-slate-300">{horizon}</span>
                                 <span className="text-[9px] text-indigo-400/80 truncate max-w-[60px]">{fc.model}</span>
                               </div>
-                              <div className={`text-xs font-bold my-0.5 ${isPos ? "text-emerald-400" : "text-rose-400"}`}>
-                                {isPos ? "+" : ""}{(fc.expected_return_pct ?? 0).toFixed(2)}%
-                              </div>
-                              <div className="text-[9px] text-slate-500">
-                                {isPos ? "+" : ""}{(fc.expected_excess_bps ?? 0).toFixed(1)} bps
-                              </div>
+                              {isInvalid ? (
+                                <>
+                                  <div className="text-[11px] font-bold my-0.5 text-amber-400">
+                                    {fc.status || "Withheld"}
+                                  </div>
+                                  <div className="text-[9px] text-slate-500 truncate max-w-full" title={fc.reason || undefined}>
+                                    {fc.reason || "Unavailable"}
+                                  </div>
+                                </>
+                              ) : (
+                                <>
+                                  <div className={`text-xs font-bold my-0.5 ${isPos ? "text-emerald-400" : "text-rose-400"}`}>
+                                    {isPos ? "+" : ""}{(fc.expected_return_pct ?? 0).toFixed(2)}%
+                                  </div>
+                                  <div className="text-[9px] text-slate-500">
+                                    {isPos ? "+" : ""}{(fc.expected_excess_bps ?? 0).toFixed(1)} bps
+                                  </div>
+                                </>
+                              )}
                             </div>
                           );
                         })}
                       </div>
+                      )}
 
                       <div className="flex items-center justify-between pt-1 text-[10px] border-t border-indigo-900/40">
                         <span className="text-slate-400">
@@ -2213,11 +2270,11 @@ export default function CopilotDrawer({
                       <span className="font-bold">ML Forecast</span>
                       {(() => {
                         const fc20 = mlForecast.forecasts?.["20D"];
-                        const ret20 = fc20?.expected_return_pct;
-                        const retStr = ret20 !== undefined ? `${ret20 >= 0 ? "+" : ""}${ret20.toFixed(2)}%` : null;
+                        const ret20 = fc20?.valid === false ? null : fc20?.expected_return_pct;
+                        const retStr = ret20 !== null && ret20 !== undefined ? `${ret20 >= 0 ? "+" : ""}${ret20.toFixed(2)}%` : (mlForecast.valid === false ? (mlForecast.status || "Unavailable") : null);
                         return (
                           <span className="text-[10px] text-indigo-200 font-semibold px-1 py-0.2 rounded bg-indigo-900/50">
-                            {retStr ? `20D: ${retStr}` : ""} · {mlForecast.conviction_score ?? 70}/100
+                            {retStr ? `20D: ${retStr}` : ""} {mlForecast.valid === false ? "" : `· ${mlForecast.conviction_score ?? 70}/100`}
                           </span>
                         );
                       })()}

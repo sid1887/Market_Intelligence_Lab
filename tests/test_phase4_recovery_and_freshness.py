@@ -917,3 +917,500 @@ def test_screener_coverage_preserved_across_paginated_filtered_and_empty_paths(m
     assert empty["active_universe_count"] == 0
     assert empty["is_stale"] is True
     assert empty["coverage_note"] is not None
+
+
+def test_screener_common_session_vs_latest_available_3_symbol_gate(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+
+    db_path = tmp_path / "b1_b3_gate.db"
+    db = DatabaseManager(str(db_path))
+    with db.write_transaction() as conn:
+        for sym in ("TCS", "INFY", "WIPRO"):
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, f"{sym} Ltd", f"INE_{sym}"),
+            )
+        # 1. Same-session complete symbol (TCS on 2026-11-20)
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+            ) VALUES (
+                'TCS', '2026-11-20', 'EQ', 4000.0, 4020.0, 3990.0, 4010.0, 4010.0, 100000,
+                'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, ret_20d, is_orphaned) VALUES ('TCS', '2026-11-20', 4010.0, 0.01, 0.03, 0)"
+        )
+        # 2. Valid older-only symbol (INFY on 2026-11-17)
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+            ) VALUES (
+                'INFY', '2026-11-17', 'EQ', 1500.0, 1520.0, 1490.0, 1510.0, 1510.0, 100000,
+                'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, ret_20d, is_orphaned) VALUES ('INFY', '2026-11-17', 1510.0, 0.01, 0.02, 0)"
+        )
+        # 3. Unverified symbol (WIPRO on 2026-11-20, VENDOR_ADJUSTED)
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+            ) VALUES (
+                'WIPRO', '2026-11-20', 'EQ', 500.0, 510.0, 495.0, 505.0, 505.0, 100000,
+                'VENDOR_ADJUSTED', 0, 0, 'exchange_eod', 'VENDOR_ADJUSTED', 'final_settled'
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, ret_20d, is_orphaned) VALUES ('WIPRO', '2026-11-20', 505.0, 0.01, 0.01, 0)"
+        )
+
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    api_main._screener_snapshot_cache = None
+    client = TestClient(api_main.app)
+
+    # Default common_session mode: only TCS, no silent fallback to INFY
+    r_common = client.get("/api/v1/screener")
+    assert r_common.status_code == 200
+    c_body = r_common.json()
+    assert c_body["screen_mode"] == "common_session"
+    assert [r["symbol"] for r in c_body["results"]] == ["TCS"]
+    assert c_body["results"][0]["trading_date"] == "2026-11-20"
+    assert c_body["results"][0]["age_days"] == 0
+    assert c_body["same_session_verified_count"] == 1
+    assert c_body["latest_available_count"] == 2
+    assert c_body["active_universe_count"] == 3
+    assert c_body["total_candidates"] == 1
+
+    # Explicit latest_available mode: TCS + INFY (with date & age), WIPRO excluded
+    r_latest = client.get("/api/v1/screener?screen_mode=latest_available")
+    assert r_latest.status_code == 200
+    l_body = r_latest.json()
+    assert l_body["screen_mode"] == "latest_available"
+    by_sym = {r["symbol"]: r for r in l_body["results"]}
+    assert set(by_sym.keys()) == {"TCS", "INFY"}
+    assert by_sym["INFY"]["trading_date"] == "2026-11-17"
+    assert by_sym["INFY"]["age_days"] == 3
+    assert l_body["total_candidates"] == 2
+    assert l_body["same_session_verified_count"] == 1
+    assert l_body["latest_available_count"] == 2
+    assert "Mixed-date latest-available" in (l_body["coverage_note"] or "")
+
+
+def test_ml_train_serve_parity_artifact_roundtrip_and_fail_closed_gates(tmp_path: Path):
+    import joblib
+    import numpy as np
+    import pandas as pd
+    from sklearn.linear_model import Ridge
+    from src.quant.ml_trainer import (
+        FEATURE_COLUMNS_8,
+        FEATURE_SCHEMA_VERSION,
+        WalkForwardMLTrainer,
+        apply_cross_sectional_rank_transform,
+        build_raw_ml_features_df,
+        invalidate_forecast_cache,
+        validate_forecast_plausibility,
+    )
+
+    invalidate_forecast_cache()
+
+    # 1. Plausibility gate rejects unranked rsi_regime=96.82 and +267.51% / +851.45%
+    ok_range, reason_range = validate_forecast_plausibility(
+        20, 1.5, {"rsi_regime": 96.82}, FEATURE_SCHEMA_VERSION
+    )
+    assert ok_range is False
+    assert "TRANSFORM_RANGE_VIOLATION" in (reason_range or "")
+
+    ok_20, reason_20 = validate_forecast_plausibility(20, 267.51, {"rsi_regime": 0.9}, FEATURE_SCHEMA_VERSION)
+    assert ok_20 is False
+    assert reason_20 == "PLAUSIBILITY_BOUND_EXCEEDED:20D"
+
+    ok_60, reason_60 = validate_forecast_plausibility(60, 851.45, {"rsi_regime": 0.9}, FEATURE_SCHEMA_VERSION)
+    assert ok_60 is False
+    assert reason_60 == "PLAUSIBILITY_BOUND_EXCEEDED:60D"
+
+    # 2. Build deterministic 8-symbol verified DB panel
+    db = DatabaseManager(str(tmp_path / "ml_parity.db"))
+    syms = ["TCS", "INFY", "WIPRO", "HCLTECH", "TECHM", "LTIM", "MPHASIS", "COFORGE"]
+    with db.write_transaction() as conn:
+        for idx, sym in enumerate(syms):
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, f"{sym} Ltd", f"INE_{sym}"),
+            )
+            close_px = 1000.0 + idx * 100.0
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+                ) VALUES (
+                    ?, '2026-11-20', 'EQ', ?, ?, ?, ?, ?, 100000,
+                    'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+                )
+                """,
+                (sym, close_px, close_px + 10, close_px - 10, close_px, close_px),
+            )
+            conn.execute(
+                """
+                INSERT INTO quant_factors_daily (
+                    symbol, trading_date, close_cache, sma_20, sma_50, sma_200,
+                    ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, is_orphaned
+                ) VALUES (?, '2026-11-20', ?, ?, ?, ?, 0.005, ?, ?, 0.25, 0.25, 0)
+                """,
+                (sym, close_px, close_px * 0.98, close_px * 0.96, close_px * 0.92, 0.01 * (idx + 1), 0.02 * (idx + 1)),
+            )
+
+    trainer = WalkForwardMLTrainer(
+        db,
+        summary_path=str(tmp_path / "summary.json"),
+        archive_path=tmp_path / "none.milz",
+        models_dir=tmp_path,
+    )
+
+    # 3. No promoted champion -> NOT_PROMOTED
+    res_no_champ = trainer.predict_for_symbol("TCS")
+    assert res_no_champ["valid"] is False
+    assert res_no_champ["status"] == "NOT_PROMOTED"
+
+    # Insert a row with is_champion=1 but Rank-IC-only (no PROMOTED verdict) -> must fail closed as NOT_PROMOTED
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO ml_training_runs (
+                run_id, trained_at, model_family, horizon_days, train_start_date, train_end_date,
+                total_samples, unique_symbols, oos_ic_mean, oos_rank_ic_mean, oos_ic_ir,
+                oos_hit_rate_pct, top_decile_spread_bps, feature_weights_json, hyperparameters_json, is_champion
+            ) VALUES (
+                'run_test_20d', '2026-11-20T00:00:00Z', 'Ridge', 20, '2026-01-01', '2026-11-20',
+                100, 8, 0.03, 0.035, 0.8, 55.0, 120.0, '{"tactical_20d": 0.5, "low_vol_quality": 0.5}', '{}', 1
+            )
+            """
+        )
+    invalidate_forecast_cache()
+    res_unpromoted = trainer.predict_for_symbol("TCS")
+    assert res_unpromoted["valid"] is False
+    assert res_unpromoted["status"] == "NOT_PROMOTED"
+
+    # Now mark promotion_verdict = PROMOTED without artifact -> ARTIFACT_MISSING
+    with db.write_transaction() as conn:
+        conn.execute(
+            "UPDATE ml_training_runs SET hyperparameters_json = '{\"promotion_verdict\": \"PROMOTED\"}' WHERE run_id = 'run_test_20d'"
+        )
+
+    invalidate_forecast_cache()
+    res_no_art = trainer.predict_for_symbol("TCS")
+    assert res_no_art["valid"] is False
+    assert res_no_art["forecasts"]["20D"]["reason"] == "ARTIFACT_MISSING"
+
+    # 4. Fit & serialize Ridge artifact using exact same train feature builder -> valid round-trip
+    panel_df = pd.read_sql_query(
+        """
+        SELECT q.symbol, q.trading_date, o.close, q.sma_200,
+               COALESCE(q.ret_20d, 0.0) AS ret_20d, COALESCE(q.ret_5d, 0.0) AS ret_5d,
+               COALESCE(q.ret_20d * 3.0, 0.0) AS ret_60d,
+               COALESCE(q.vol_20d_annualized / 15.87, 0.20) AS volatility_20d, 50.0 AS rsi_14
+        FROM quant_factors_daily q
+        JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+        WHERE q.trading_date = '2026-11-20'
+        """,
+        db.get_connection(),
+    )
+    ranked_panel = apply_cross_sectional_rank_transform(build_raw_ml_features_df(panel_df), FEATURE_COLUMNS_8)
+    X = ranked_panel[FEATURE_COLUMNS_8].values
+    y = np.linspace(-0.02, 0.03, len(ranked_panel))
+    model = Ridge(alpha=1.0).fit(X, y)
+
+    art_path = tmp_path / "ml_champion_20d.joblib"
+    joblib.dump({"model": model, "feature_cols": list(FEATURE_COLUMNS_8), "feature_schema_version": FEATURE_SCHEMA_VERSION}, art_path)
+    from src.quant.ml_trainer import _compute_file_sha256
+    (tmp_path / "ml_champion_20d.sha256").write_text(_compute_file_sha256(art_path), encoding="utf-8")
+
+    invalidate_forecast_cache()
+    res_ok = trainer.predict_for_symbol("TCS")
+    assert res_ok["valid"] is True
+    assert res_ok["status"] == "VALID"
+    assert res_ok["feature_schema_version"] == FEATURE_SCHEMA_VERSION
+    tcs_vec = ranked_panel[ranked_panel["symbol"] == "TCS"][FEATURE_COLUMNS_8].values
+    expected_pct = round(float(model.predict(tcs_vec)[0]) * 100.0, 2)
+    assert res_ok["forecasts"]["20D"]["expected_return_pct"] == expected_pct
+    assert abs(expected_pct) <= 30.0
+
+    # 5. Tampered checksum fails closed
+    (tmp_path / "ml_champion_20d.sha256").write_text("0" * 64, encoding="utf-8")
+    invalidate_forecast_cache()
+    res_bad_sha = trainer.predict_for_symbol("TCS")
+    assert res_bad_sha["valid"] is False
+    assert res_bad_sha["forecasts"]["20D"]["reason"] == "ARTIFACT_CHECKSUM_MISMATCH"
+
+
+def test_copilot_grounding_global_coverage_committee_history_and_shell_lock(monkeypatch, tmp_path: Path):
+    import asyncio
+    from src.copilot.deliberation import MultiAgentDeliberationEngine
+
+    db = DatabaseManager(str(tmp_path / "copilot_grounding.db"))
+    with db.write_transaction() as conn:
+        for sym in ("TCS", "INFY", "WIPRO"):
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, f"{sym} Ltd", f"INE_{sym}"),
+            )
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+            ) VALUES (
+                'TCS', '2026-11-20', 'EQ', 4000.0, 4020.0, 3990.0, 4010.0, 4010.0, 100000,
+                'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, ret_20d, is_orphaned) VALUES ('TCS', '2026-11-20', 4010.0, 0.01, 0.03, 0)"
+        )
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+            ) VALUES (
+                'INFY', '2026-11-17', 'EQ', 1500.0, 1520.0, 1490.0, 1510.0, 1510.0, 100000,
+                'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, ret_20d, is_orphaned) VALUES ('INFY', '2026-11-17', 1510.0, 0.01, 0.02, 0)"
+        )
+
+    engine = MultiAgentDeliberationEngine(db)
+    grounded = engine._build_grounded_context(["TCS"])
+    assert grounded["global_coverage"]["active_universe_count"] == 3
+    assert grounded["global_coverage"]["same_session_verified_count"] == 1
+    assert grounded["global_coverage"]["latest_available_count"] == 2
+    assert grounded["global_coverage"]["latest_verified_date"] == "2026-11-20"
+    assert grounded["price_evidence"]["settled_eod_close"] == 4010.0
+    assert grounded["price_evidence"]["settled_eod_date"] == "2026-11-20"
+    assert grounded["price_evidence"]["settled_eod_source"] == "NSE_BHAVCOPY_ARCHIVE"
+
+    # Verify DEBATE_THESIS forwards history into _stream_3_agent_committee
+    received = {}
+
+    async def _fake_committee(symbol, user_prompt, context, history=None):
+        received["history"] = history
+        yield 'data: {"stage": "complete", "progress": 100}\n\n'
+
+    monkeypatch.setattr(engine, "_stream_3_agent_committee", _fake_committee)
+
+    async def _run():
+        chunks = []
+        async for c in engine.run_deliberation_stream(
+            symbol="TCS",
+            user_prompt="Debate Bull vs Bear Thesis for TCS",
+            history=[{"role": "user", "content": "Prior question"}],
+        ):
+            chunks.append(c)
+        return chunks
+
+    asyncio.run(_run())
+    assert received["history"] == [{"role": "user", "content": "Prior question"}]
+
+    # Verify SessionUnlockGate no longer uses fixed bottom-left overlay and Navbar/page.tsx host Lock Session
+    gate_src = Path("frontend/src/components/SessionUnlockGate.tsx").read_text(encoding="utf-8")
+    assert "fixed bottom-3 left-3" not in gate_src
+    assert "useSessionLock" in gate_src
+    assert "useSessionLock" in Path("frontend/src/components/Navbar.tsx").read_text(encoding="utf-8")
+    assert "useSessionLock" in Path("frontend/src/app/page.tsx").read_text(encoding="utf-8")
+    assert "threadStoreRef" in Path("frontend/src/components/CopilotDrawer.tsx").read_text(encoding="utf-8")
+
+
+def test_backtest_compare_uses_canonical_research_filter_and_inspector_honesty():
+    bt_src = Path("src/api/routes_backtest.py").read_text(encoding="utf-8")
+    assert "sql_verified_research_filter" in bt_src
+    assert "COALESCE(is_eligible_for_live_analytics, 1)" not in bt_src
+
+    stock_page_src = Path("frontend/src/app/stocks/[symbol]/page.tsx").read_text(encoding="utf-8")
+    assert '"CALIBRATED"' not in stock_page_src
+    assert "Forecast withheld" in stock_page_src
+
+
+def test_extract_training_dataset_matches_predict_for_symbol_feature_vector_and_promotion_artifact_gate(monkeypatch, tmp_path: Path):
+    import joblib
+    import numpy as np
+    import pandas as pd
+    from sklearn.linear_model import Ridge
+    from src.quant.ml_trainer import (
+        FEATURE_COLUMNS_8,
+        FEATURE_SCHEMA_VERSION,
+        WalkForwardMLTrainer,
+        _attach_news_sentiment_feature,
+        _compute_file_sha256,
+        _load_verified_factor_panel_sqlite,
+        build_raw_ml_features_df,
+        invalidate_forecast_cache,
+    )
+
+    invalidate_forecast_cache()
+    db = DatabaseManager(str(tmp_path / "parity_full.db"))
+    syms = ["TCS", "INFY", "WIPRO", "HCLTECH", "TECHM", "LTIM"]
+    dates = pd.bdate_range("2026-07-01", periods=85).strftime("%Y-%m-%d").tolist()
+
+    with db.write_transaction() as conn:
+        for sym in syms + ["BADSYM"]:
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, f"{sym} Ltd", f"INE_{sym}"),
+            )
+        for d_idx, dt in enumerate(dates):
+            for s_idx, sym in enumerate(syms):
+                px = 1000.0 + s_idx * 100.0 + d_idx * (1.0 + s_idx * 0.3)
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        source, provenance_class, data_status
+                    ) VALUES (
+                        ?, ?, 'EQ', ?, ?, ?, ?, ?, 100000,
+                        'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+                    )
+                    """,
+                    (sym, dt, px, px + 5, px - 5, px, px),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO quant_factors_daily (
+                        symbol, trading_date, close_cache, sma_20, sma_50, sma_200,
+                        ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, rsi_14, is_orphaned
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0.004, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        sym, dt, px, px * 0.99, px * 0.97, px * 0.93,
+                        0.005 * (s_idx + 1), 0.015 * (s_idx + 1),
+                        0.18 + 0.02 * s_idx, 0.18 + 0.02 * s_idx, 40.0 + 5.0 * s_idx,
+                    ),
+                )
+            # Ineligible adjusted symbol that must be excluded by BOTH training and serving
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    source, provenance_class, data_status
+                ) VALUES (
+                    'BADSYM', ?, 'EQ', 500.0, 505.0, 495.0, 500.0, 500.0, 100000,
+                    'VENDOR_ADJUSTED', 0, 0, 0, 'exchange_eod', 'VENDOR_ADJUSTED', 'final_settled'
+                )
+                """,
+                (dt,),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_5d, ret_20d, rsi_14, is_orphaned) VALUES ('BADSYM', ?, 500.0, 0.09, 0.25, 70.0, 0)",
+                (dt,),
+            )
+
+    trainer = WalkForwardMLTrainer(
+        db,
+        summary_path=str(tmp_path / "summary.json"),
+        archive_path=tmp_path / "none.milz",
+        models_dir=tmp_path,
+    )
+    train_df = trainer.extract_training_dataset(horizon_days=20, feature_set="base_8f")
+    assert not train_df.empty
+    assert "BADSYM" not in set(train_df["symbol"])
+
+    # Pick a date >= 60 sessions in (so LAG(o.close, 60) is active) with a matured 20D forward_close
+    target_date = dates[64]
+    train_row = train_df[(train_df["symbol"] == "TCS") & (train_df["trading_date"] == target_date)].iloc[0]
+
+    # Compare raw (pre-ranking) features between full training SQLite panel and serving panel on target_date
+    with db.connection_scope(read_only=True) as conn:
+        full_raw = build_raw_ml_features_df(_attach_news_sentiment_feature(_load_verified_factor_panel_sqlite(conn), db))
+        serve_raw = build_raw_ml_features_df(_attach_news_sentiment_feature(_load_verified_factor_panel_sqlite(conn, trading_date=target_date), db))
+    tr_raw_row = full_raw[(full_raw["symbol"] == "TCS") & (full_raw["trading_date"] == target_date)].iloc[0]
+    sv_raw_row = serve_raw[(serve_raw["symbol"] == "TCS") & (serve_raw["trading_date"] == target_date)].iloc[0]
+    for feat in FEATURE_COLUMNS_8:
+        assert abs(float(tr_raw_row[feat]) - float(sv_raw_row[feat])) < 1e-6, f"Raw pre-rank mismatch on {feat}"
+    assert abs(float(tr_raw_row["ret_60d"]) - float(sv_raw_row["ret_60d"])) < 1e-6
+    assert abs(float(tr_raw_row["ret_60d"]) - float(tr_raw_row["ret_20d"]) * 3.0) > 1e-4
+
+    # Restrict DB query to <= target_date by deleting later dates so predict_for_symbol evaluates target_date
+    with db.write_transaction() as conn:
+        conn.execute("DELETE FROM quant_factors_daily WHERE trading_date > ?", (target_date,))
+        conn.execute("DELETE FROM ohlcv_daily WHERE trading_date > ?", (target_date,))
+
+    X = train_df[FEATURE_COLUMNS_8].values
+    y = train_df["forward_return"].values
+    model = Ridge(alpha=1.0).fit(X, y)
+    art_path = tmp_path / "ml_champion_20d.joblib"
+    joblib.dump({"model": model, "feature_cols": list(FEATURE_COLUMNS_8), "feature_schema_version": FEATURE_SCHEMA_VERSION}, art_path)
+    (tmp_path / "ml_champion_20d.sha256").write_text(_compute_file_sha256(art_path), encoding="utf-8")
+
+    # Equal non-zero weights so all 8 features appear in feature_attributions
+    eq_weights = json.dumps({f: 0.125 for f in FEATURE_COLUMNS_8})
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO ml_training_runs (
+                run_id, trained_at, model_family, horizon_days, train_start_date, train_end_date,
+                total_samples, unique_symbols, oos_ic_mean, oos_rank_ic_mean, oos_ic_ir,
+                oos_hit_rate_pct, top_decile_spread_bps, feature_weights_json, hyperparameters_json, is_champion
+            ) VALUES (
+                'run_parity_20d', '2026-11-20T00:00:00Z', 'Ridge', 20, ?, ?,
+                100, 6, 0.03, 0.04, 0.8, 55.0, 120.0, ?, '{"promotion_verdict": "PROMOTED"}', 1
+            )
+            """,
+            (dates[0], target_date, eq_weights),
+        )
+
+    invalidate_forecast_cache()
+    res = trainer.predict_for_symbol("TCS")
+    assert res["valid"] is True
+    assert res["as_of_date"] == target_date
+    attr_map = {a["feature"]: a["ranked_value"] for a in res["feature_attributions"]}
+    for feat in FEATURE_COLUMNS_8:
+        assert abs(attr_map[feat] - float(train_row[feat])) < 1e-2, f"Mismatch on {feat}: serve={attr_map[feat]} vs train={train_row[feat]}"
+
+    # Verify promotion invokes Phase 2 evaluate_executable_portfolio and failed artifact write blocks promotion
+    import src.ml.training.tournament as tourn_mod
+    exec_calls = []
+    orig_eval = tourn_mod.evaluate_executable_portfolio
+
+    def _spy_eval(*args, **kwargs):
+        exec_calls.append(kwargs.get("horizon_days"))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(tourn_mod, "evaluate_executable_portfolio", _spy_eval)
+    with db.write_transaction() as conn:
+        conn.execute("DELETE FROM ml_training_runs")
+    monkeypatch.setattr(joblib, "dump", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
+    trainer.run_training_tournament(horizons=[5])
+    assert 5 in exec_calls
+    with db.connection_scope(read_only=True) as conn:
+        champs = conn.execute("SELECT COUNT(*) FROM ml_training_runs WHERE is_champion = 1").fetchone()[0]
+        assert champs == 0

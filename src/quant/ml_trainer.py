@@ -11,6 +11,7 @@ import time
 import json
 import uuid
 import math
+import hashlib
 import logging
 import sqlite3
 import gc
@@ -73,6 +74,137 @@ FEATURE_COLUMNS_8 = [
 FEATURE_COLUMNS_FLOW = FLOW_FEATURE_COLUMNS
 FEATURE_COLUMNS_PEAD = PEAD_FEATURE_COLUMNS
 FEATURE_COLUMNS_ALPHA_V2 = FEATURE_COLUMNS_8 + FEATURE_COLUMNS_FLOW + FEATURE_COLUMNS_PEAD
+FEATURE_SCHEMA_VERSION = "v2_xs_rank_8f"
+HORIZON_PLAUSIBILITY_BOUNDS_PCT: Dict[int, float] = {5: 15.0, 20: 30.0, 60: 50.0}
+MIN_XS_PANEL_SIZE = 5
+
+
+def build_raw_ml_features_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Computes the canonical raw 8-feature matrix shared identically by training and serving."""
+    out = df.copy()
+    safe_vol = np.maximum(pd.to_numeric(out["volatility_20d"], errors="coerce").fillna(0.20), 0.05)
+    ret_20d = pd.to_numeric(out["ret_20d"], errors="coerce").fillna(0.0)
+    ret_5d = pd.to_numeric(out["ret_5d"], errors="coerce").fillna(0.0)
+    ret_60d = pd.to_numeric(out["ret_60d"], errors="coerce").fillna(ret_20d * 3.0)
+    close = pd.to_numeric(out["close"], errors="coerce").fillna(1.0)
+    sma200 = np.maximum(pd.to_numeric(out.get("sma_200"), errors="coerce").fillna(close), 1.0)
+    rsi_series = pd.to_numeric(out["rsi_14"], errors="coerce").fillna(50.0) if "rsi_14" in out.columns else pd.Series(50.0, index=out.index)
+
+    out["tactical_20d"] = ret_20d / safe_vol
+    out["trend_60d"] = ret_60d / safe_vol
+    out["structural_200d"] = (close - sma200) / sma200
+    out["rsi_regime"] = 100.0 - np.abs(rsi_series - 62.0) * 2.0
+    out["low_vol_quality"] = 1.0 / safe_vol
+    out["volume_accumulation"] = ret_5d * np.sign(ret_5d)
+    if "trading_date" in out.columns:
+        med_20d = ret_20d.groupby(out["trading_date"]).transform("median")
+    else:
+        med_20d = ret_20d.median()
+    out["relative_strength_nifty"] = ret_20d - med_20d
+    if "news_sentiment_7d" not in out.columns:
+        out["news_sentiment_7d"] = 50.0 + (ret_5d * 45.0)
+    else:
+        out["news_sentiment_7d"] = pd.to_numeric(out["news_sentiment_7d"], errors="coerce").fillna(50.0 + (ret_5d * 45.0))
+    return out
+
+
+def apply_cross_sectional_rank_transform(
+    df: pd.DataFrame,
+    feature_cols: List[str] = FEATURE_COLUMNS_8,
+) -> pd.DataFrame:
+    """Applies cross-sectional percentile ranking in [0, 1] per trading_date."""
+    out = df.copy()
+    for feat in feature_cols:
+        if "trading_date" in out.columns:
+            out[feat] = out.groupby("trading_date")[feat].rank(pct=True).fillna(0.5).astype(np.float32)
+        else:
+            out[feat] = out[feat].rank(pct=True).fillna(0.5).astype(np.float32)
+    return out
+
+
+def validate_forecast_plausibility(
+    horizon_days: int,
+    expected_return_pct: float,
+    feature_vector: Optional[Dict[str, float]] = None,
+    feature_schema_version: str = FEATURE_SCHEMA_VERSION,
+) -> Tuple[bool, Optional[str]]:
+    """Fail-closed plausibility gate rejecting non-finite, unranked, or implausibly large forecasts."""
+    if expected_return_pct is None or not math.isfinite(float(expected_return_pct)):
+        return False, "NON_FINITE_OUTPUT"
+    if feature_vector is not None and feature_schema_version == FEATURE_SCHEMA_VERSION:
+        for k, v in feature_vector.items():
+            if v is None or not math.isfinite(float(v)) or float(v) < 0.0 or float(v) > 1.0:
+                return False, f"TRANSFORM_RANGE_VIOLATION:{k}"
+    max_abs_pct = HORIZON_PLAUSIBILITY_BOUNDS_PCT.get(int(horizon_days), 50.0)
+    if abs(float(expected_return_pct)) > max_abs_pct:
+        return False, f"PLAUSIBILITY_BOUND_EXCEEDED:{horizon_days}D"
+    return True, None
+
+
+def _attach_news_sentiment_feature(df: pd.DataFrame, db: DatabaseManager) -> pd.DataFrame:
+    """Computes news_sentiment_7d identically for training and inference."""
+    out = df.copy()
+    try:
+        from src.tasks.news_daemon import NewsSentimentDaemon
+        daemon = NewsSentimentDaemon(db)
+        sent_map = daemon.get_universe_sentiment_7d()
+        base_sent = out["symbol"].map(sent_map).fillna(50.0)
+    except Exception as e:
+        logger.debug(f"Sentiment daemon fallback: {e}")
+        base_sent = 50.0
+    ret_5d = pd.to_numeric(out["ret_5d"], errors="coerce").fillna(0.0)
+    out["news_sentiment_7d"] = base_sent + (ret_5d * 45.0)
+    return out
+
+
+def _load_verified_factor_panel_sqlite(
+    conn: sqlite3.Connection,
+    trading_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """Shared SQLite panel loader enforcing identical eligible population & columns for train and serve."""
+    from src.data.price_policy import sql_verified_research_filter
+    tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+    date_clause = "AND q.trading_date <= ?" if trading_date else ""
+    params: Tuple[Any, ...] = (trading_date,) if trading_date else ()
+    sql = f"""
+    SELECT
+        q.symbol,
+        q.trading_date,
+        o.close,
+        o.source AS price_source,
+        q.sma_20,
+        q.sma_50,
+        q.sma_200,
+        COALESCE(q.ret_20d, 0.0) AS ret_20d,
+        COALESCE(q.ret_5d, 0.0) AS ret_5d,
+        COALESCE(
+            (o.close / NULLIF(LAG(o.close, 60) OVER (PARTITION BY q.symbol ORDER BY q.trading_date ASC), 0)) - 1.0,
+            q.ret_20d * 3.0,
+            0.0
+        ) AS ret_60d,
+        COALESCE(q.vol_20d_annualized / 15.87, q.volatility_annualized / 15.87, 0.20) AS volatility_20d,
+        COALESCE(q.rsi_14, 50.0) AS rsi_14
+    FROM quant_factors_daily q
+    JOIN ohlcv_daily o ON q.symbol = o.symbol AND q.trading_date = o.trading_date
+    WHERE COALESCE(q.is_orphaned, 0) = 0
+      AND o.close IS NOT NULL AND o.close > 0
+      AND o.is_eligible_for_live_analytics = 1
+      AND {tr_filter}
+      {date_clause}
+    ORDER BY q.symbol, q.trading_date ASC
+    """
+    df = pd.read_sql_query(sql, conn, params=params)
+    if trading_date and not df.empty:
+        df = df[df["trading_date"] == trading_date].reset_index(drop=True)
+    return df
+
+
+def _compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def get_canonical_roundtrip_friction_rate(ticket: float = 5000.0, profile: str = PROFILE_ZERO) -> float:
@@ -167,11 +299,13 @@ class WalkForwardMLTrainer:
         self,
         db: DatabaseManager,
         summary_path: str = "data/models/tournament_summary.json",
-        archive_path: Union[str, Path] = DEFAULT_ARCHIVE_PATH
+        archive_path: Union[str, Path] = DEFAULT_ARCHIVE_PATH,
+        models_dir: Optional[Union[str, Path]] = None,
     ):
         self.db = db
         self.summary_path = Path(summary_path)
         self.archive_path = Path(archive_path)
+        self.models_dir = Path(models_dir) if models_dir is not None else self.summary_path.parent
 
     def extract_training_dataset(self, horizon_days: int = 20, feature_set: str = "alpha_v2_flow_pead") -> pd.DataFrame:
         """
@@ -346,21 +480,8 @@ class WalkForwardMLTrainer:
                         bench_fwd = df["raw_fwd"].groupby(df["trading_date"]).transform("median")
                         df["forward_return"] = (df["raw_fwd"] - bench_fwd) - friction_drag  # Full-universe excess return net of Angel One fee drag
 
-                        safe_vol = np.maximum(df["volatility_20d"], 0.05)
-                        df["tactical_20d"] = df["ret_20d"] / safe_vol
-                        df["trend_60d"] = df["ret_60d"] / safe_vol
-                        safe_sma200 = np.maximum(df["sma_200"].fillna(df["close"]), 1.0)
-                        df["structural_200d"] = (df["close"] - safe_sma200) / safe_sma200
-                        rsi_series = df["rsi_14"] if "rsi_14" in df.columns else pd.Series(50.0, index=df.index)
-                        df["rsi_regime"] = 100.0 - np.abs(rsi_series.fillna(50.0) - 62.0) * 2.0
-                        df["low_vol_quality"] = 1.0 / safe_vol
-                        df["volume_accumulation"] = df["ret_5d"] * np.sign(df["ret_5d"])
-                        med_20d = df.groupby("trading_date")["ret_20d"].transform("median")
-                        df["relative_strength_nifty"] = df["ret_20d"] - med_20d
-                        df["news_sentiment_7d"] = 50.0 + (df["ret_5d"].fillna(0.0) * 45.0)
-
-                        for feat in FEATURE_COLUMNS_8:
-                            df[feat] = df.groupby("trading_date")[feat].rank(pct=True).fillna(0.5).astype(np.float32)
+                        df = build_raw_ml_features_df(df)
+                        df = apply_cross_sectional_rank_transform(df, FEATURE_COLUMNS_8)
 
                         if feature_set in ("alpha_v2_flow_pead", "alpha_v3_multimodal"):
                             df = self.enrich_flow_and_pead_features(df)
@@ -408,28 +529,9 @@ class WalkForwardMLTrainer:
                   AND {tr_filter}
                 ORDER BY f.symbol, f.trading_date ASC
                 """
+                df = pd.read_sql_query(sql, conn)
             else:
-                # Resilient fallback to canonical quant_factors_daily joined with ohlcv_daily
-                tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
-                sql = f"""
-                SELECT 
-                    q.symbol,
-                    q.trading_date,
-                    o.close,
-                    q.sma_50,
-                    q.sma_200,
-                    COALESCE(q.ret_20d, 0.0) as ret_20d,
-                    COALESCE(q.ret_5d, 0.0) as ret_5d,
-                    COALESCE(q.ret_20d * 3.0, 0.0) as ret_60d,
-                    COALESCE(q.vol_20d_annualized / 15.87, q.volatility_annualized / 15.87, 0.20) as volatility_20d,
-                    50.0 as rsi_14
-                FROM quant_factors_daily q
-                JOIN ohlcv_daily o ON q.symbol = o.symbol AND q.trading_date = o.trading_date
-                WHERE o.close IS NOT NULL AND o.close > 0
-                  AND {tr_filter}
-                ORDER BY q.symbol, q.trading_date ASC
-                """
-            df = pd.read_sql_query(sql, conn)
+                df = _load_verified_factor_panel_sqlite(conn)
 
         if df.empty or len(df) < 100:
             return pd.DataFrame()
@@ -440,34 +542,10 @@ class WalkForwardMLTrainer:
         bench_fwd = raw_fwd.groupby(df["trading_date"]).transform("median")
         df["forward_return"] = (raw_fwd - bench_fwd) - friction_drag
 
-        # Construct 8 standardized features
-        safe_vol = np.maximum(df["volatility_20d"], 0.05)
-        df["tactical_20d"] = df["ret_20d"] / safe_vol
-        df["trend_60d"] = df["ret_60d"] / safe_vol
-        safe_sma200 = np.maximum(df["sma_200"].fillna(df["close"]), 1.0)
-        df["structural_200d"] = (df["close"] - safe_sma200) / safe_sma200
-        df["rsi_regime"] = 100.0 - np.abs(df["rsi_14"] - 62.0) * 2.0
-        df["low_vol_quality"] = 1.0 / safe_vol
-        df["volume_accumulation"] = df["ret_5d"] * np.sign(df["ret_5d"])
-        med_20d = df.groupby("trading_date")["ret_20d"].transform("median")
-        df["relative_strength_nifty"] = df["ret_20d"] - med_20d
-
-        # Construct active news_sentiment_7d feature with cross-sectional variance
-        try:
-            from src.tasks.news_daemon import NewsSentimentDaemon
-            daemon = NewsSentimentDaemon(self.db)
-            sent_map = daemon.get_universe_sentiment_7d()
-            base_sent = df["symbol"].map(sent_map).fillna(50.0)
-        except Exception as e:
-            logger.debug(f"Sentiment daemon fallback: {e}")
-            base_sent = 50.0
-
-        # Dynamic sentiment combining sector baseline with 5D return momentum
-        df["news_sentiment_7d"] = base_sent + (df["ret_5d"].fillna(0.0) * 45.0)
-
-        # Cross-sectional percentile ranking per trading date
-        for feat in FEATURE_COLUMNS_8:
-            df[feat] = df.groupby("trading_date")[feat].rank(pct=True).fillna(0.5)
+        # Shared train/serve sentiment + feature builder + cross-sectional percentile ranking [0, 1] per trading date
+        df = _attach_news_sentiment_feature(df, self.db)
+        df = build_raw_ml_features_df(df)
+        df = apply_cross_sectional_rank_transform(df, FEATURE_COLUMNS_8)
 
         if feature_set in ("alpha_v2_flow_pead", "alpha_v3_multimodal"):
             df = self.enrich_flow_and_pead_features(df)
@@ -577,12 +655,15 @@ class WalkForwardMLTrainer:
                 fold_rank_ics = []
                 fold_hit_rates = []
                 fold_spreads_bps = []
+                fold_net_returns = []
+                oos_signal_chunks = []
                 total_samples = 0
                 feature_importances_accum = np.zeros(len(FEATURE_COLUMNS_8))
+                purged_embargo = max(embargo_buffer, int(h))
 
                 for fold in range(n_folds):
                     train_end_idx = (fold + 1) * fold_size
-                    test_start_idx = train_end_idx + embargo_buffer
+                    test_start_idx = train_end_idx + purged_embargo
                     test_end_idx = min(test_start_idx + fold_size, n_dates)
 
                     if test_start_idx >= n_dates:
@@ -632,6 +713,7 @@ class WalkForwardMLTrainer:
                     # Daily out-of-sample Rank IC and decile spread evaluation
                     test_df_eval = test_df.copy()
                     test_df_eval["pred"] = y_pred
+                    oos_signal_chunks.append(test_df_eval[["symbol", "trading_date", "pred"]].copy())
 
                     # Subsample trading dates if large to keep validation fast (<200 dates per fold)
                     all_eval_dates = test_df_eval["trading_date"].unique()
@@ -660,6 +742,7 @@ class WalkForwardMLTrainer:
                             top_picks_idx = np.argsort(pred_vals)[-k_top:]
                             hit_rate = np.mean(fwd_vals[top_picks_idx] > med)
                             fold_hit_rates.append(hit_rate)
+                            fold_net_returns.append(float(np.mean(fwd_vals[top_picks_idx])))
 
                             # Top vs Bottom Decile spread
                             k_decile = max(1, len(d_group) // 10)
@@ -676,6 +759,35 @@ class WalkForwardMLTrainer:
                 oos_ic_ir = round(oos_rank_ic_mean / oos_rank_ic_std, 2) if (oos_rank_ic_mean is not None and oos_rank_ic_std is not None and oos_rank_ic_std > 0) else None
                 oos_hit_rate_pct = round(float(np.mean(fold_hit_rates) * 100.0), 2) if fold_hit_rates else None
                 top_decile_spread_bps = round(float(np.mean(fold_spreads_bps)), 1) if fold_spreads_bps else None
+
+                from src.ml.training.tournament import evaluate_executable_portfolio, MIN_HAC_DSR
+
+                oos_signals = (
+                    pd.concat(oos_signal_chunks, ignore_index=True)
+                    if oos_signal_chunks
+                    else pd.DataFrame(columns=["symbol", "trading_date", "pred"])
+                )
+                port_eval = evaluate_executable_portfolio(
+                    self.db,
+                    oos_signals,
+                    horizon_days=h,
+                    n_trials=len(models),
+                )
+                oos_net_sharpe = round(float(port_eval.get("portfolio_sharpe", 0.0)), 4)
+                oos_dsr = round(float(port_eval.get("hac_dsr", 0.0)), 4)
+
+                gate_passed = (
+                    oos_rank_ic_mean is not None
+                    and oos_rank_ic_mean >= 0.015
+                    and total_samples >= 50
+                    and bool(port_eval.get("evaluation_valid", False))
+                    and int(port_eval.get("n_missing_benchmark_days", 0)) == 0
+                    and int(port_eval.get("n_unresolved_trades", 0)) == 0
+                    and bool(port_eval.get("dsr_valid", False))
+                    and oos_dsr >= MIN_HAC_DSR
+                    and oos_net_sharpe > 0.0
+                )
+                promotion_verdict = "CANDIDATE_PASSED_GATES" if gate_passed else "NOT_PROMOTED"
 
                 # Normalize accumulated feature weights
                 total_w = feature_importances_accum.sum()
@@ -705,7 +817,10 @@ class WalkForwardMLTrainer:
                     "hyperparameters": {
                         "alpha": getattr(model_inst, "alpha", None),
                         "l1_ratio": getattr(model_inst, "l1_ratio", None),
-                        "max_depth": getattr(model_inst, "max_depth", None)
+                        "max_depth": getattr(model_inst, "max_depth", None),
+                        "oos_net_sharpe": oos_net_sharpe,
+                        "oos_dsr": oos_dsr,
+                        "promotion_verdict": promotion_verdict,
                     }
                 }
                 all_results.append(run_payload)
@@ -749,18 +864,73 @@ class WalkForwardMLTrainer:
                         logger.warning(f"Could not persist run {run_id} to ml_training_runs: {ex}")
                         break
 
-        # Designate Champion Models per Horizon (Highest oos_rank_ic_mean >= 0.015)
+        # Designate Champion Models per Horizon ONLY when executable promotion gates AND artifact integrity pass
         champions = {}
         for h in horizons:
-            h_runs = [r for r in all_results if r["horizon_days"] == h and r.get("oos_rank_ic_mean") is not None and r["oos_rank_ic_mean"] >= 0.015]
+            h_runs = [
+                r for r in all_results
+                if r["horizon_days"] == h
+                and (r.get("hyperparameters") or {}).get("promotion_verdict") == "CANDIDATE_PASSED_GATES"
+            ]
             if h_runs:
-                best_run = max(h_runs, key=lambda x: x["oos_rank_ic_mean"])
+                best_run = max(
+                    h_runs,
+                    key=lambda x: (
+                        float((x.get("hyperparameters") or {}).get("oos_net_sharpe") or 0.0),
+                        float(x.get("oos_rank_ic_mean") or 0.0),
+                    ),
+                )
+                # Refit, serialize, and verify SHA-256 BEFORE promoting in DB (failed artifact write/checksum fails promotion)
+                artifact_verified = False
+                try:
+                    import joblib
+                    from sklearn.base import clone
+                    champ_model = clone(models[best_run["model_family"]])
+                    champ_model.fit(df[FEATURE_COLUMNS_8].values, df["forward_return"].values)
+                    self.models_dir.mkdir(parents=True, exist_ok=True)
+                    art_path = self.models_dir / f"ml_champion_{h}d.joblib"
+                    artifact_payload = {
+                        "model": champ_model,
+                        "feature_cols": list(FEATURE_COLUMNS_8),
+                        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                        "run_id": best_run["run_id"],
+                        "horizon_days": h,
+                        "model_family": best_run["model_family"],
+                        "train_start_date": best_run["train_start_date"],
+                        "train_end_date": best_run["train_end_date"],
+                        "total_samples": best_run["total_samples"],
+                        "oos_rank_ic_mean": best_run["oos_rank_ic_mean"],
+                        "oos_net_sharpe": (best_run.get("hyperparameters") or {}).get("oos_net_sharpe"),
+                        "oos_dsr": (best_run.get("hyperparameters") or {}).get("oos_dsr"),
+                        "trained_at": best_run["trained_at"],
+                    }
+                    joblib.dump(artifact_payload, art_path)
+                    sha = _compute_file_sha256(art_path)
+                    (self.models_dir / f"ml_champion_{h}d.sha256").write_text(sha, encoding="utf-8")
+                    loaded_art, load_err = self._load_verified_champion_artifact(h)
+                    if loaded_art is not None and load_err is None:
+                        best_run["artifact_path"] = str(art_path)
+                        best_run["artifact_checksum"] = sha
+                        best_run["hyperparameters"]["promotion_verdict"] = "PROMOTED"
+                        artifact_verified = True
+                    else:
+                        logger.error(f"[ML-TRAINER] Artifact verification failed for {h}D ({load_err}); failing promotion.")
+                except Exception as art_err:
+                    logger.error(f"[ML-TRAINER] Failed to serialize/verify champion artifact for {h}D: {art_err}; failing promotion.")
+
+                if not artifact_verified:
+                    best_run["hyperparameters"]["promotion_verdict"] = "ARTIFACT_VERIFICATION_FAILED"
+                    continue
+
                 champions[h] = best_run
                 for attempt in range(3):
                     try:
                         with self.db.get_connection() as conn:
                             conn.execute("UPDATE ml_training_runs SET is_champion = 0 WHERE horizon_days = ?", (h,))
-                            conn.execute("UPDATE ml_training_runs SET is_champion = 1 WHERE run_id = ?", (best_run["run_id"],))
+                            conn.execute(
+                                "UPDATE ml_training_runs SET is_champion = 1, hyperparameters_json = ? WHERE run_id = ?",
+                                (json.dumps(best_run["hyperparameters"]), best_run["run_id"]),
+                            )
                         break
                     except sqlite3.OperationalError as oe:
                         if "locked" in str(oe).lower() and attempt < 2:
@@ -910,51 +1080,124 @@ class WalkForwardMLTrainer:
             "training_runs": runs
         }
 
+    def _load_verified_champion_artifact(self, horizon_days: int) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Loads and verifies checksum + feature_schema_version of the persisted champion artifact."""
+        art_path = self.models_dir / f"ml_champion_{int(horizon_days)}d.joblib"
+        sha_path = self.models_dir / f"ml_champion_{int(horizon_days)}d.sha256"
+        if not art_path.exists() or not sha_path.exists():
+            return None, "ARTIFACT_MISSING"
+        try:
+            expected_sha = sha_path.read_text(encoding="utf-8").strip()
+            actual_sha = _compute_file_sha256(art_path)
+            if not expected_sha or expected_sha != actual_sha:
+                return None, "ARTIFACT_CHECKSUM_MISMATCH"
+            import joblib
+            payload = joblib.load(art_path)
+            if not isinstance(payload, dict) or payload.get("feature_schema_version") != FEATURE_SCHEMA_VERSION:
+                return None, "ARTIFACT_SCHEMA_MISMATCH"
+            if payload.get("model") is None:
+                return None, "ARTIFACT_MODEL_MISSING"
+            payload["artifact_checksum"] = actual_sha
+            return payload, None
+        except Exception as e:
+            logger.warning(f"[ML-TRAINER] Artifact load failed for {horizon_days}D: {e}")
+            return None, "ARTIFACT_LOAD_ERROR"
+
     def predict_for_symbol(self, symbol: str) -> Dict[str, Any]:
         """
-        Computes real-time multi-horizon machine learning forward excess return predictions
-        for an individual stock using the champion feature weights and latest factors.
+        Computes verified multi-horizon ML predictions using the exact same cross-sectional
+        feature builder and serialized champion model artifact as training. Fails closed on
+        missing artifacts, unranked/panel mismatches, or implausible magnitudes.
         """
-        import math
+        from src.data.price_policy import sql_verified_live_analytics_filter
         sym = symbol.strip().upper()
 
-        # 1. Fast-path: Check in-memory precomputed forecast from 7GB worker (< 1ms)
+        # 1. Fast-path precomputed cache ONLY if schema-matched and plausibility-validated
         with _precomputed_forecasts_lock:
             if sym in _precomputed_forecasts:
-                return dict(_precomputed_forecasts[sym])
+                pre = dict(_precomputed_forecasts[sym])
+                if pre.get("valid") is True and pre.get("feature_schema_version") == FEATURE_SCHEMA_VERSION:
+                    fcs = pre.get("forecasts") or {}
+                    all_ok = bool(fcs) and all(
+                        validate_forecast_plausibility(
+                            int(v.get("horizon_days", 20)),
+                            v.get("expected_return_pct"),
+                            feature_schema_version=FEATURE_SCHEMA_VERSION,
+                        )[0]
+                        for v in fcs.values()
+                        if isinstance(v, dict)
+                    )
+                    if all_ok:
+                        return pre
 
+        from src.data.price_policy import sql_verified_research_filter
+        tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
         with self.db.get_connection() as conn:
-            row = conn.execute("""
-                SELECT f.symbol, f.trading_date, f.close, f.sma_20, f.sma_50, f.sma_200,
-                       COALESCE(f.ret_20d, 0.0) as ret_20d,
-                       COALESCE(f.ret_5d, 0.0) as ret_5d,
-                       COALESCE(f.momentum_1y, f.ret_20d * 3.0, 0.0) as ret_60d,
-                       COALESCE(f.volatility_20d, 0.20) as volatility_20d,
-                       COALESCE(f.rsi_14, 50.0) as rsi_14
-                FROM factors_daily f
-                WHERE f.symbol = ?
-                ORDER BY f.trading_date DESC
+            row = conn.execute(
+                f"""
+                SELECT q.symbol, q.trading_date, o.close, o.source AS price_source, q.sma_200
+                FROM quant_factors_daily q
+                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                WHERE q.symbol = ?
+                  AND COALESCE(q.is_orphaned, 0) = 0
+                  AND o.close IS NOT NULL AND o.close > 0
+                  AND o.is_eligible_for_live_analytics = 1
+                  AND {tr_filter}
+                ORDER BY q.trading_date DESC
                 LIMIT 1
-            """, (sym,)).fetchone()
+                """,
+                (sym,),
+            ).fetchone()
 
-            news_row = conn.execute("""
-                SELECT sentiment_score FROM stock_news_articles
-                WHERE symbol = ? ORDER BY published_at DESC LIMIT 1
-            """, (sym,)).fetchone()
+            if not row:
+                return {
+                    "symbol": sym,
+                    "valid": False,
+                    "status": "UNAVAILABLE",
+                    "reason": "NO_VERIFIED_FACTORS",
+                    "error": f"No verified factors/OHLCV found for {sym}",
+                    "forecasts": {},
+                }
 
-            # Active champions
-            champ_rows = conn.execute("""
-                SELECT horizon_days, model_family, oos_rank_ic_mean, oos_hit_rate_pct,
-                       top_decile_spread_bps, feature_weights_json
+            trading_date = str(row["trading_date"])
+            close = float(row["close"])
+            price_source = str(row["price_source"] or "EXCHANGE_OFFICIAL")
+            sma200 = float(row["sma_200"]) if row["sma_200"] else close
+
+            # Active champions (must pass executable promotion gate, not Rank IC alone)
+            raw_champs = conn.execute(
+                """
+                SELECT run_id, horizon_days, model_family, train_start_date, train_end_date,
+                       total_samples, oos_rank_ic_mean, oos_hit_rate_pct,
+                       top_decile_spread_bps, feature_weights_json, hyperparameters_json
                 FROM ml_training_runs
                 WHERE is_champion = 1
                 ORDER BY horizon_days ASC
-            """).fetchall()
+                """
+            ).fetchall()
+            champ_rows = []
+            for cr in raw_champs:
+                hp = json.loads(cr["hyperparameters_json"]) if cr["hyperparameters_json"] else {}
+                if hp.get("promotion_verdict") == "PROMOTED":
+                    champ_rows.append(cr)
 
-        if not row:
-            return {"symbol": sym, "error": f"No factors found for {sym}"}
+            if not champ_rows:
+                return {
+                    "symbol": sym,
+                    "as_of_date": trading_date,
+                    "current_price": close,
+                    "price_source": price_source,
+                    "valid": False,
+                    "status": "NOT_PROMOTED",
+                    "reason": "NO_PROMOTED_CHAMPION",
+                    "error": "No promoted ML champion passed executable evaluation gates.",
+                    "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                    "forecasts": {},
+                }
 
-        trading_date = str(row["trading_date"])
+            # Contemporaneous cross-sectional panel on trading_date using exact shared train loader
+            panel_df = _load_verified_factor_panel_sqlite(conn, trading_date=trading_date)
+
         cache_key = (sym, trading_date)
         now = time.time()
         with _forecast_cache_lock:
@@ -963,72 +1206,114 @@ class WalkForwardMLTrainer:
                 if (now - ts) < FORECAST_CACHE_TTL_SECONDS:
                     return cached_res
 
-        close = float(row["close"])
-        vol = max(float(row["volatility_20d"]), 0.05)
-        sma200 = float(row["sma_200"]) if row["sma_200"] else close
-        ret_5d = float(row["ret_5d"])
-        ret_20d = float(row["ret_20d"])
-        ret_60d = float(row["ret_60d"])
-        rsi_14 = float(row["rsi_14"])
-        sentiment = float(news_row["sentiment_score"]) if news_row else 0.0
+        if panel_df.empty or len(panel_df) < MIN_XS_PANEL_SIZE:
+            return {
+                "symbol": sym,
+                "as_of_date": trading_date,
+                "current_price": close,
+                "price_source": price_source,
+                "valid": False,
+                "status": "UNAVAILABLE",
+                "reason": "INSUFFICIENT_CROSS_SECTIONAL_PANEL",
+                "error": f"Cross-sectional panel has {len(panel_df)} symbols (< {MIN_XS_PANEL_SIZE} required for rank parity).",
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "forecasts": {},
+            }
 
-        # Construct standardized features
-        nifty_20d = 0.0
-        try:
-            with self.db.get_connection() as conn:
-                r_nifty = conn.execute("""
-                    SELECT ret_20d FROM quant_factors_daily WHERE symbol = 'NIFTY 50' AND trading_date <= ?
-                    ORDER BY trading_date DESC LIMIT 1
-                """, (trading_date,)).fetchone()
-                if r_nifty and r_nifty[0] is not None:
-                    nifty_20d = float(r_nifty[0])
-        except Exception:
-            pass
+        panel_with_sent = _attach_news_sentiment_feature(panel_df, self.db)
+        panel_raw = build_raw_ml_features_df(panel_with_sent)
+        panel_ranked = apply_cross_sectional_rank_transform(panel_raw, FEATURE_COLUMNS_8)
+        sym_rows = panel_ranked[panel_ranked["symbol"] == sym]
+        if sym_rows.empty:
+            return {
+                "symbol": sym,
+                "as_of_date": trading_date,
+                "current_price": close,
+                "price_source": price_source,
+                "valid": False,
+                "status": "UNAVAILABLE",
+                "reason": "SYMBOL_MISSING_FROM_RANKED_PANEL",
+                "error": f"{sym} missing from ranked panel on {trading_date}.",
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "forecasts": {},
+            }
 
-        f_raw = {
-            "tactical_20d": ret_20d / vol,
-            "trend_60d": ret_60d / vol,
-            "structural_200d": (close - sma200) / max(sma200, 1.0),
-            "rsi_regime": 100.0 - abs(rsi_14 - 62.0) * 2.0,
-            "low_vol_quality": min(1.0 / vol, 10.0) / 5.0,
-            "volume_accumulation": ret_5d * np.sign(ret_5d),
-            "relative_strength_nifty": ret_20d - nifty_20d,
-            "news_sentiment_7d": sentiment
-        }
+        sym_ranked = sym_rows.iloc[0]
+        ranked_vec = {k: float(sym_ranked[k]) for k in FEATURE_COLUMNS_8}
+        X_sym = np.array([[ranked_vec[k] for k in FEATURE_COLUMNS_8]], dtype=np.float32)
 
-        forecasts = {}
+        forecasts: Dict[str, Any] = {}
+        valid_horizons = 0
+        first_failure_reason: Optional[str] = None
+
         for c_row in champ_rows:
             c = dict(c_row)
-            h = c["horizon_days"]
-            weights = json.loads(c["feature_weights_json"]) if c.get("feature_weights_json") else {}
-            
-            # Weighted dot product
-            score = sum(weights.get(k, 0.0) * f_raw.get(k, 0.0) for k in FEATURE_COLUMNS_8)
-            drift = math.sqrt(h / 252.0) * vol * score
-            excess_bps = round(drift * 10000.0, 1)
-            expected_ret_pct = round(drift * 100.0, 2)
-            
+            h = int(c["horizon_days"])
+            artifact, art_err = self._load_verified_champion_artifact(h)
+            if art_err or artifact is None:
+                first_failure_reason = first_failure_reason or art_err
+                forecasts[f"{h}D"] = {
+                    "horizon_days": h,
+                    "model": c.get("model_family"),
+                    "run_id": c.get("run_id"),
+                    "valid": False,
+                    "status": "UNAVAILABLE",
+                    "reason": art_err,
+                    "expected_excess_bps": None,
+                    "expected_return_pct": None,
+                }
+                continue
+
+            pred_decimal = float(artifact["model"].predict(X_sym)[0])
+            expected_ret_pct = round(pred_decimal * 100.0, 2)
+            excess_bps = round(pred_decimal * 10000.0, 1)
+            is_plausible, plaus_reason = validate_forecast_plausibility(
+                h, expected_ret_pct, ranked_vec, FEATURE_SCHEMA_VERSION
+            )
+            if not is_plausible:
+                first_failure_reason = first_failure_reason or plaus_reason
+                forecasts[f"{h}D"] = {
+                    "horizon_days": h,
+                    "model": c.get("model_family"),
+                    "run_id": c.get("run_id"),
+                    "artifact_checksum": artifact.get("artifact_checksum"),
+                    "valid": False,
+                    "status": "WITHHELD",
+                    "reason": plaus_reason,
+                    "expected_excess_bps": None,
+                    "expected_return_pct": None,
+                }
+                continue
+
+            valid_horizons += 1
             forecasts[f"{h}D"] = {
                 "horizon_days": h,
                 "model": c.get("model_family"),
+                "run_id": c.get("run_id"),
+                "artifact_checksum": artifact.get("artifact_checksum"),
+                "train_window": f"{c.get('train_start_date')}..{c.get('train_end_date')}",
+                "total_samples": c.get("total_samples"),
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "output_unit": "percent_excess_return",
                 "rank_ic": round(float(c["oos_rank_ic_mean"]), 4) if c.get("oos_rank_ic_mean") is not None else 0.0,
                 "expected_excess_bps": excess_bps,
                 "expected_return_pct": expected_ret_pct,
-                "top_decile_spread_bps": round(float(c["top_decile_spread_bps"]), 1) if c.get("top_decile_spread_bps") is not None else 0.0
+                "top_decile_spread_bps": round(float(c["top_decile_spread_bps"]), 1) if c.get("top_decile_spread_bps") is not None else 0.0,
+                "valid": True,
+                "status": "VALID",
+                "reason": None,
             }
 
-        pred_20d_bps = forecasts.get("20D", {}).get("expected_excess_bps", 0.0)
+        pred_20d_bps = (forecasts.get("20D") or {}).get("expected_excess_bps") or 0.0
         is_above_200 = close > sma200
-        
         base_conviction = 50.0
-        conviction_val = base_conviction + np.clip(pred_20d_bps / 5.0, -35.0, 35.0)
-        if is_above_200:
-            conviction_val += 10.0
-        else:
-            conviction_val -= 10.0
-        conviction_score = int(round(np.clip(conviction_val, 10.0, 95.0)))
+        conviction_val = base_conviction + np.clip(float(pred_20d_bps) / 5.0, -35.0, 35.0)
+        conviction_val += 10.0 if is_above_200 else -10.0
+        conviction_score = int(round(np.clip(conviction_val, 10.0, 95.0))) if valid_horizons > 0 else 0
 
-        if conviction_score >= 75:
+        if valid_horizons == 0:
+            tier = "UNAVAILABLE"
+        elif conviction_score >= 75:
             tier = "STRONG_ALPHA"
         elif conviction_score >= 60:
             tier = "MOMENTUM_ACCUMULATION"
@@ -1043,12 +1328,13 @@ class WalkForwardMLTrainer:
             w_20d = json.loads(champ_20d["feature_weights_json"])
             for feat_name, w_val in sorted(w_20d.items(), key=lambda x: abs(x[1]), reverse=True):
                 if abs(w_val) > 0.01:
-                    raw_v = f_raw.get(feat_name, 0.0)
-                    sig = "Bullish" if (w_val * raw_v) > 0 else "Bearish"
+                    rk_v = ranked_vec.get(feat_name, 0.5)
+                    sig = "Bullish" if (w_val * (rk_v - 0.5)) > 0 else "Bearish"
                     attributions.append({
                         "feature": feat_name,
                         "weight_pct": round(w_val * 100.0, 1),
-                        "raw_value": round(float(raw_v), 3),
+                        "ranked_value": round(float(rk_v), 3),
+                        "raw_value": round(float(rk_v), 3),
                         "signal": sig
                     })
 
@@ -1064,10 +1350,18 @@ class WalkForwardMLTrainer:
             else 0.0
         )
 
+        overall_valid = valid_horizons > 0
+        overall_status = "VALID" if overall_valid else ("WITHHELD" if first_failure_reason and "PLAUSIBILITY" in first_failure_reason else "UNAVAILABLE")
+
         result_payload = {
             "symbol": sym,
-            "as_of_date": row["trading_date"],
+            "as_of_date": trading_date,
             "current_price": close,
+            "price_source": price_source,
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "valid": overall_valid,
+            "status": overall_status,
+            "reason": None if overall_valid else first_failure_reason,
             "champion_model": champ_name,
             "overall_rank_ic": champ_ic,
             "conviction_score": conviction_score,

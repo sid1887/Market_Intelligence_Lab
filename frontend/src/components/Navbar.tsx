@@ -11,6 +11,7 @@ import {
   LineChart,
   Briefcase,
   BrainCircuit,
+  Lock,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { milEvents } from "@/lib/store";
@@ -18,6 +19,7 @@ import IngestStatusButton from "./IngestStatusButton";
 import PushNotificationModal from "./PushNotificationModal";
 import NotificationCenterPopover from "./NotificationCenterPopover";
 import { checkPushSubscription, autoSyncPushSubscription } from "@/lib/pushNotifications";
+import { useSessionLock } from "./SessionUnlockGate";
 
 const NAV_LINKS = [
   { href: "/", label: "Screener", icon: LayoutDashboard },
@@ -28,6 +30,7 @@ const NAV_LINKS = [
 export default function Navbar() {
   const router = useRouter();
   const pathname = usePathname();
+  const { lockSession } = useSessionLock();
   const [searchQuery, setSearchQuery] = useState("");
   const [isPushModalOpen, setIsPushModalOpen] = useState(false);
   const [isPushSubscribed, setIsPushSubscribed] = useState(false);
@@ -163,6 +166,18 @@ export default function Navbar() {
 
           {/* Real-time Durable Job Engine Status / Action Button (Isolated) */}
           <IngestStatusButton />
+
+          {/* Top-level Lock Session Action */}
+          <button
+            type="button"
+            onClick={() => void lockSession()}
+            title="Lock session"
+            aria-label="Lock session"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-mono text-slate-400 hover:text-rose-300 hover:bg-white/[0.04] border border-white/[0.08] hover:border-rose-500/30 transition-colors shrink-0"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Lock</span>
+          </button>
         </div>
       </div>
 

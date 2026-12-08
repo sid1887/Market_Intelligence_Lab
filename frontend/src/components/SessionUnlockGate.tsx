@@ -1,6 +1,18 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+
+interface SessionContextValue {
+  lockSession: () => Promise<void>;
+}
+
+const SessionContext = createContext<SessionContextValue>({
+  lockSession: async () => {},
+});
+
+export function useSessionLock(): SessionContextValue {
+  return useContext(SessionContext);
+}
 
 type SessionStatus = "checking" | "authenticated" | "unauthenticated" | "unconfigured";
 
@@ -142,17 +154,8 @@ export default function SessionUnlockGate({ children }: { children: React.ReactN
   }
 
   return (
-    <>
+    <SessionContext.Provider value={{ lockSession: handleLogout }}>
       {children}
-      <button
-        type="button"
-        onClick={handleLogout}
-        title="Lock session"
-        aria-label="Lock session"
-        className="fixed bottom-3 left-3 z-40 rounded-md border border-slate-800 bg-slate-950/85 px-2.5 py-1 text-[11px] font-mono text-slate-400 hover:text-slate-100 hover:border-slate-600 transition"
-      >
-        Lock Session
-      </button>
-    </>
+    </SessionContext.Provider>
   );
 }

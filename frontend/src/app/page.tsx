@@ -13,9 +13,11 @@ import {
   LayoutDashboard,
   Briefcase,
   LineChart,
+  Lock,
   X,
 } from "lucide-react";
 import NotificationCenterPopover from "@/components/NotificationCenterPopover";
+import { useSessionLock } from "@/components/SessionUnlockGate";
 import {
   apiFetch,
   peekCachedData,
@@ -50,10 +52,14 @@ const KeyboardShortcutModal = dynamic(
 const ParticleField = dynamic(() => import("@/components/ParticleField"), { ssr: false });
 
 export default function CockpitPage() {
+  const { lockSession } = useSessionLock();
   const [candidates, setCandidates] = useState<ScreenerCandidate[]>([]);
   const [totalCandidatesCount, setTotalCandidatesCount] = useState<number>(0);
   const [activeUniverseCount, setActiveUniverseCount] = useState<number>(0);
+  const [sameSessionVerifiedCount, setSameSessionVerifiedCount] = useState<number>(0);
+  const [latestAvailableCount, setLatestAvailableCount] = useState<number>(0);
   const [verifiedCoverageCount, setVerifiedCoverageCount] = useState<number>(0);
+  const [screenMode, setScreenMode] = useState<"common_session" | "latest_available">("common_session");
   const [isScreenerStale, setIsScreenerStale] = useState<boolean>(false);
   const [coverageNote, setCoverageNote] = useState<string | null>(null);
   const [isStreamingMore, setIsStreamingMore] = useState<boolean>(false);
@@ -139,7 +145,7 @@ export default function CockpitPage() {
     try {
       const CHUNK_SIZE = 100;
       const [scrRes, wlRes] = await Promise.allSettled([
-        apiFetch<ScreenerResponse>(`/screener?offset=0&limit=${CHUNK_SIZE}`, !invalidateCache),
+        apiFetch<ScreenerResponse>(`/screener?screen_mode=${screenMode}&offset=0&limit=${CHUNK_SIZE}`, !invalidateCache),
         apiFetch<WatchlistResponse>("/watchlist", !invalidateCache),
       ]);
 
@@ -160,6 +166,12 @@ export default function CockpitPage() {
         setTotalCandidatesCount(total);
         if (typeof scrRes.value.active_universe_count === "number") {
           setActiveUniverseCount(scrRes.value.active_universe_count);
+        }
+        if (typeof scrRes.value.same_session_verified_count === "number") {
+          setSameSessionVerifiedCount(scrRes.value.same_session_verified_count);
+        }
+        if (typeof scrRes.value.latest_available_count === "number") {
+          setLatestAvailableCount(scrRes.value.latest_available_count);
         }
         setVerifiedCoverageCount(
           typeof scrRes.value.verified_coverage_count === "number"
@@ -193,7 +205,7 @@ export default function CockpitPage() {
               if (streamRunIdRef.current !== runId) return;
               try {
                 const chunkRes = await apiFetch<ScreenerResponse>(
-                  `/screener?offset=${offset}&limit=${CHUNK_SIZE}`,
+                  `/screener?screen_mode=${screenMode}&offset=${offset}&limit=${CHUNK_SIZE}`,
                   !invalidateCache
                 );
                 const rows = chunkRes.results || [];
@@ -252,7 +264,7 @@ export default function CockpitPage() {
         setPageLoading(false);
       }
     }
-  }, []);
+  }, [screenMode]);
 
   // 3. Initial Load, Session-Gated Push Subscription & URL Query Parameter Initialization
   useEffect(() => {
@@ -544,6 +556,18 @@ export default function CockpitPage() {
           {/* Real-Time Dynamic Ingest Button (Desktop) */}
           <IngestStatusButton />
 
+          {/* Top-level Lock Session Action */}
+          <button
+            type="button"
+            onClick={() => void lockSession()}
+            title="Lock session"
+            aria-label="Lock session"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-mono text-slate-400 hover:text-rose-300 hover:bg-white/[0.04] border border-white/[0.08] hover:border-rose-500/30 transition-colors shrink-0"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Lock</span>
+          </button>
+
           {isInspectorCollapsed && (
             <button
               onClick={() => setIsInspectorCollapsed(false)}
@@ -603,7 +627,11 @@ export default function CockpitPage() {
               loading={pageLoading}
               totalCandidatesCount={totalCandidatesCount}
               activeUniverseCount={activeUniverseCount}
+              sameSessionVerifiedCount={sameSessionVerifiedCount}
+              latestAvailableCount={latestAvailableCount}
               verifiedCoverageCount={verifiedCoverageCount}
+              screenMode={screenMode}
+              onScreenModeChange={setScreenMode}
               isScreenerStale={isScreenerStale}
               coverageNote={coverageNote}
               isStreamingMore={isStreamingMore}

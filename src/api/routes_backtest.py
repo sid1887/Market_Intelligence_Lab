@@ -171,37 +171,23 @@ def compare_multi_stock(
             dtype=float,
         ).ffill().bfill()
 
-        # 2. Fetch full-history Total-Return prices from ohlcv_daily (COALESCE(adj_close, close))
+        # 2. Fetch verified Total-Return prices from ohlcv_daily using canonical research filter
+        from src.data.price_policy import sql_verified_research_filter
+        bt_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_backtest")
         placeholders = ",".join("?" for _ in symbols)
         sym_price_map: Dict[str, Dict[str, float]] = {s: {} for s in symbols}
         with db.get_connection() as conn:
             cur = conn.execute(f"""
-                SELECT symbol, trading_date, close AS px
+                SELECT symbol, trading_date, COALESCE(adj_close, close) AS px
                 FROM ohlcv_daily
                 WHERE symbol IN ({placeholders})
                   AND trading_date >= ? AND trading_date <= ?
-                  AND series = 'EQ' AND COALESCE(is_synthetic, 0) = 0
-                  AND COALESCE(is_eligible_for_live_analytics, 1) = 1
+                  AND {bt_filter}
                 ORDER BY trading_date ASC
             """, (*symbols, start_d, end_d))
             for r in cur.fetchall():
                 if r[2] is not None and float(r[2]) > 0:
                     sym_price_map[str(r[0])][str(r[1])] = float(r[2])
-
-            # Supplement any missing symbols from factors_daily.adj_close
-            missing_symbols = [s for s in symbols if not sym_price_map[s]]
-            if missing_symbols:
-                m_ph = ",".join("?" for _ in missing_symbols)
-                cur = conn.execute(f"""
-                    SELECT symbol, trading_date, adj_close
-                    FROM factors_daily
-                    WHERE symbol IN ({m_ph})
-                      AND trading_date >= ? AND trading_date <= ?
-                    ORDER BY trading_date ASC
-                """, (*missing_symbols, start_d, end_d))
-                for r in cur.fetchall():
-                    if r[2] is not None and float(r[2]) > 0:
-                        sym_price_map[str(r[0])][str(r[1])] = float(r[2])
 
             # Fetch metadata & latest factor/fundamental snapshot
             meta_map: Dict[str, Dict[str, Any]] = {}

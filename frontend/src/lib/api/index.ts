@@ -450,6 +450,8 @@ export function prefetchStockBundle(_symbol?: string) {
 export interface ScreenerCandidate {
   rank: number;
   symbol: string;
+  trading_date?: string | null;
+  age_days?: number;
   company_name: string;
   sector: string;
   sebi_cap_tier?: "LARGE" | "MID" | "SMALL" | string | null;
@@ -513,8 +515,11 @@ export async function fetchLatestRebalanceProposal(signal?: AbortSignal): Promis
 
 export interface ScreenerResponse {
   as_of_date: string;
+  screen_mode?: "common_session" | "latest_available" | string;
   total_candidates: number;
   active_universe_count?: number;
+  same_session_verified_count?: number;
+  latest_available_count?: number;
   verified_coverage_count?: number;
   is_stale?: boolean;
   coverage_note?: string | null;

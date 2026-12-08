@@ -239,12 +239,15 @@ class MultiAgentDeliberationEngine:
                 except Exception as ne:
                     logger.debug(f"[COPILOT] News query error for {sym}: {ne}")
 
-                # 7. Exact historical lookback bars (up to 65 daily bars for 5D, 20D, 60D lookbacks)
-                bars_rows = conn.execute("""
-                    SELECT trading_date, close, high, low, volume
-                    FROM ohlcv_daily
-                    WHERE symbol = ? AND (series = 'EQ' OR series IS NULL OR series = '')
-                    ORDER BY trading_date DESC, retrieval_timestamp DESC
+                # 7. Exact verified historical lookback bars (up to 65 daily bars for 5D, 20D, 60D lookbacks)
+                from src.data.price_policy import sql_verified_live_analytics_filter
+                live_ohlcv_pred = sql_verified_live_analytics_filter("o")
+                bars_rows = conn.execute(f"""
+                    SELECT o.trading_date, o.close, o.high, o.low, o.volume, o.source
+                    FROM ohlcv_daily o
+                    WHERE o.symbol = ? AND (o.series = 'EQ' OR o.series IS NULL OR o.series = '')
+                      AND {live_ohlcv_pred}
+                    ORDER BY o.trading_date DESC, o.retrieval_timestamp DESC
                     LIMIT 65
                 """, (sym,)).fetchall()
                 bars = [dict(b) for b in bars_rows]
@@ -262,15 +265,15 @@ class MultiAgentDeliberationEngine:
                 ret_20d_pct = round(((latest_close - close_20d_ago) / close_20d_ago) * 100, 2) if close_20d_ago and close_20d_ago > 0 else None
                 ret_60d_pct = round(((latest_close - close_60d_ago) / close_60d_ago) * 100, 2) if close_60d_ago and close_60d_ago > 0 else None
 
-                current_price = latest_close if latest_close > 0 else funds.get("current_price", 0.0)
+                settled_eod_close = latest_close
+                current_price = settled_eod_close if settled_eod_close > 0 else funds.get("current_price", 0.0)
 
-                # 8. Live Intraday Quote (< 2.5s timeout, 60s cache)
+                # 8. Live Intraday Quote (< 2.5s timeout, 60s cache) - never overwrite settled_eod_close
                 live_q: Dict[str, Any] = {}
                 try:
                     live_q = fetch_live_intraday_quote(sym, self.db)
                     if live_q.get("is_live") and live_q.get("ltp"):
                         current_price = float(live_q["ltp"])
-                        latest_close = current_price
                 except Exception as lqe:
                     logger.debug(f"[COPILOT] Live intraday quote fetch error for {sym}: {lqe}")
 
@@ -309,7 +312,83 @@ class MultiAgentDeliberationEngine:
                     "news": news,
                     "live_quote": live_q,
                     "live_web_catalysts": live_web,
+                    "price_evidence": {
+                        "settled_eod_close": settled_eod_close,
+                        "settled_eod_date": latest_date,
+                        "settled_eod_source": bars[0].get("source") if bars else "ohlcv_daily",
+                        "live_quote_price": live_q.get("ltp") if isinstance(live_q, dict) else None,
+                        "live_quote_source": live_q.get("source") if isinstance(live_q, dict) else None,
+                        "live_quote_as_of": live_q.get("timestamp") if isinstance(live_q, dict) else None,
+                        "has_price_divergence": bool(
+                            isinstance(live_q, dict)
+                            and live_q.get("ltp")
+                            and settled_eod_close
+                            and abs(float(live_q["ltp"]) - float(settled_eod_close)) / max(float(settled_eod_close), 1.0) > 0.005
+                        ),
+                    },
                 }
+
+            # Global database coverage counts (distinct from selected symbol scope)
+            global_coverage: Dict[str, Any] = {
+                "active_universe_count": 0,
+                "same_session_verified_count": 0,
+                "latest_available_count": 0,
+                "latest_verified_date": None,
+            }
+            try:
+                from src.data.price_policy import sql_verified_live_analytics_filter
+                live_o_pred = sql_verified_live_analytics_filter("o")
+                act_row = conn.execute(
+                    "SELECT COUNT(*) FROM securities_master WHERE is_active = 1 AND COALESCE(instrument_type, 'EQ') = 'EQ'"
+                ).fetchone()
+                global_coverage["active_universe_count"] = int(act_row[0] or 0) if act_row else 0
+                dt_row = conn.execute(
+                    f"""
+                    SELECT MAX(q.trading_date)
+                    FROM quant_factors_daily q
+                    JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                    JOIN securities_master s ON s.symbol = q.symbol
+                    WHERE COALESCE(q.is_orphaned, 0) = 0
+                      AND s.is_active = 1
+                      AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+                      AND {live_o_pred}
+                    """
+                ).fetchone()
+                lv_dt = dt_row[0] if dt_row else None
+                global_coverage["latest_verified_date"] = lv_dt
+                if lv_dt:
+                    ss_row = conn.execute(
+                        f"""
+                        SELECT COUNT(DISTINCT q.symbol)
+                        FROM quant_factors_daily q
+                        JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                        JOIN securities_master s ON s.symbol = q.symbol
+                        WHERE q.trading_date = ?
+                          AND COALESCE(q.is_orphaned, 0) = 0
+                          AND s.is_active = 1
+                          AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+                          AND {live_o_pred}
+                        """,
+                        (lv_dt,),
+                    ).fetchone()
+                    global_coverage["same_session_verified_count"] = int(ss_row[0] or 0) if ss_row else 0
+                    la_row = conn.execute(
+                        f"""
+                        SELECT COUNT(DISTINCT q.symbol)
+                        FROM quant_factors_daily q
+                        JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                        JOIN securities_master s ON s.symbol = q.symbol
+                        WHERE q.trading_date <= ?
+                          AND COALESCE(q.is_orphaned, 0) = 0
+                          AND s.is_active = 1
+                          AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+                          AND {live_o_pred}
+                        """,
+                        (lv_dt,),
+                    ).fetchone()
+                    global_coverage["latest_available_count"] = int(la_row[0] or 0) if la_row else 0
+            except Exception as cov_err:
+                logger.debug(f"Global coverage query error: {cov_err}")
 
             # Global Watchlist & Portfolio context
             try:
@@ -423,6 +502,8 @@ class MultiAgentDeliberationEngine:
             "memory_prompt": memory_prompt,
             "live_quote": primary_data.get("live_quote"),
             "live_web_catalysts": primary_data.get("live_web_catalysts", []),
+            "price_evidence": primary_data.get("price_evidence", {}),
+            "global_coverage": global_coverage,
         }
 
     def build_quant_context(
@@ -552,7 +633,7 @@ class MultiAgentDeliberationEngine:
         # ROUTE A: DEBATE_THESIS (The 3-Agent Committee)
         # ─────────────────────────────────────────────────────────────────────────
         if intent == "DEBATE_THESIS":
-            async for chunk in self._stream_3_agent_committee(primary_sym, user_prompt, grounded):
+            async for chunk in self._stream_3_agent_committee(primary_sym, user_prompt, grounded, history=history):
                 yield chunk
             return
 
@@ -656,7 +737,8 @@ class MultiAgentDeliberationEngine:
         self,
         symbol: str,
         user_prompt: str,
-        context: Dict[str, Any]
+        context: Dict[str, Any],
+        history: Optional[List[Dict[str, str]]] = None,
     ) -> AsyncGenerator[str, None]:
         """Executes Bull -> Bear -> Judge committee stream."""
         price = context.get("current_price", 0.0)
@@ -691,7 +773,8 @@ class MultiAgentDeliberationEngine:
                             f"Cite ROE ({roe_fmt}), OPM ({opm_fmt}), "
                             f"20D momentum ({ret_fmt}), and GARCH 20D target {target_fmt}."
                         ),
-                        context=context
+                        context=context,
+                        history=history,
                     )
                 ):
                     if kind == "keepalive":
@@ -1083,6 +1166,7 @@ class MultiAgentDeliberationEngine:
             "5. LOOKBACK PERFORMANCE: For 5D/20D/60D performance, cite exact lookback prices and dates (e.g. ₹1,744.50 on 2026-11-18 vs ₹1,680.00 on 2026-10-21, +3.84%).\n"
             "6. FUNDAMENTALS & PEERS: For fundamentals and valuation, cite exact ROE, OPM, TTM P/E, and Debt/Equity. For comparisons, compare tickers side-by-side in a compact table.\n"
             "7. NO CANNED TEMPLATES: Never use a rigid 3-block (Bull/Bear/Judge) template unless the user specifically asks for a Bull vs Bear thesis debate.\n"
+            "8. EVIDENCE & SCOPE GROUNDING: For database-wide symbol counts, ALWAYS use `global_coverage` (`active_universe_count`, `same_session_verified_count`, `latest_available_count`, `latest_verified_date`), never the length of `stocks` (which only holds the selected symbol(s)). Always cite source and date for every price (`price_evidence.settled_eod_close` on `settled_eod_date` vs `live_quote_price` from `live_quote_source`), and state both if they differ. Distinguish official scheduled event dates from estimates or unknown.\n"
             "Cite exact numbers. Use clean Markdown."
         )
 
@@ -1107,6 +1191,7 @@ class MultiAgentDeliberationEngine:
         ctx_summary = {
             "symbols": context.get("symbols"),
             "primary_symbol": context.get("primary_symbol"),
+            "global_coverage": context.get("global_coverage"),
             "stocks": {
                 sym: {
                     "price": d.get("current_price"),
@@ -1128,6 +1213,7 @@ class MultiAgentDeliberationEngine:
                     "garch": d.get("forecast_20d"),
                     "catalysts": d.get("catalysts"),
                     "live_quote": d.get("live_quote"),
+                    "price_evidence": d.get("price_evidence"),
                     "live_web_catalysts": d.get("live_web_catalysts"),
                 }
                 for sym, d in context.get("stocks", {}).items()
@@ -1193,13 +1279,21 @@ class MultiAgentDeliberationEngine:
             yield text[i:i + chunk_size]
 
     async def _stream_llm_role(
-        self, role: str, instruction: str, context: Dict[str, Any], counter_argument: Optional[str] = None
+        self, role: str, instruction: str, context: Dict[str, Any], counter_argument: Optional[str] = None, history: Optional[List[Dict[str, str]]] = None
     ) -> str:
         compact_ctx = {k: v for k, v in context.items() if k not in ("lookback_bars", "stocks_data")}
         messages = [
-            {"role": "system", "content": f"You are a specialized institutional quant agent: {role}. Be concise, analytical, and cite specific data points."},
-            {"role": "user", "content": f"Context:\n{json.dumps(compact_ctx, indent=2, default=str)}\n\n{f'Prior Bull Thesis:\n{counter_argument}' if counter_argument else ''}\n\nTask:\n{instruction}"}
+            {"role": "system", "content": f"You are a specialized institutional quant agent: {role}. Be concise, analytical, and cite specific data points with their source and date."},
         ]
+        if history:
+            for turn in history[-4:]:
+                r = turn.get("role", "user")
+                c = turn.get("content", "")
+                if r in ("user", "assistant") and c:
+                    messages.append({"role": r, "content": c})
+        messages.append(
+            {"role": "user", "content": f"Context:\n{json.dumps(compact_ctx, indent=2, default=str)}\n\n{f'Prior Bull Thesis:\n{counter_argument}' if counter_argument else ''}\n\nTask:\n{instruction}"}
+        )
         reply = await asyncio.wait_for(
             call_llm_completion(messages, max_tokens=650, temperature=0.3),
             timeout=LLM_STAGE_TIMEOUT_SEC,
