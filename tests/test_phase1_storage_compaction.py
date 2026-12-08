@@ -114,14 +114,26 @@ def test_compact_columnar_snapshot_and_hydration_roundtrip(tmp_path):
         )
         conn.execute(
             """
-            INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume)
-            VALUES ('RELIANCE', '2026-12-01', 'EQ', 1300.0, 1310.0, 1295.0, 1305.0, 1305.0, 5000000)
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+            )
+            VALUES (
+                'RELIANCE', '2026-12-01', 'EQ', 1300.0, 1310.0, 1295.0, 1305.0, 1305.0, 5000000,
+                'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+            )
             """
         )
         conn.execute(
             """
-            INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume)
-            VALUES ('NIFTYBEES', '2026-12-01', 'EQ', 260.0, 261.0, 259.0, 260.5, 260.5, 100000)
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+            )
+            VALUES (
+                'NIFTYBEES', '2026-12-01', 'EQ', 260.0, 261.0, 259.0, 260.5, 260.5, 100000,
+                'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+            )
             """
         )
         conn.execute(

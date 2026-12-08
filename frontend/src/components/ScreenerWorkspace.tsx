@@ -187,6 +187,10 @@ interface ScreenerWorkspaceProps {
   asOfDate?: string;
   loading?: boolean;
   totalCandidatesCount?: number;
+  activeUniverseCount?: number;
+  verifiedCoverageCount?: number;
+  isScreenerStale?: boolean;
+  coverageNote?: string | null;
   isStreamingMore?: boolean;
   viewMode?: ScreenerViewMode;
   onViewModeChange?: (mode: ScreenerViewMode) => void;
@@ -492,6 +496,10 @@ function ScreenerWorkspaceComponent({
   asOfDate,
   loading = false,
   totalCandidatesCount,
+  activeUniverseCount,
+  verifiedCoverageCount,
+  isScreenerStale = false,
+  coverageNote,
   isStreamingMore = false,
   viewMode = "table",
   onViewModeChange,
@@ -1153,9 +1161,18 @@ function ScreenerWorkspaceComponent({
             </div>
 
             {asOfDate && (
-              <span className="hidden sm:inline px-2 py-1 rounded bg-slate-900 border border-white/[0.06] text-slate-400">
-                <span className="text-slate-500">Session: </span>
-                <strong className="text-slate-200">{asOfDate}</strong>
+              <span
+                className={cn(
+                  "hidden sm:inline px-2 py-1 rounded border",
+                  isScreenerStale
+                    ? "bg-amber-950/40 border-amber-500/30 text-amber-300"
+                    : "bg-slate-900 border-white/[0.06] text-slate-400"
+                )}
+                title={coverageNote || undefined}
+              >
+                <span className={isScreenerStale ? "text-amber-400/80" : "text-slate-500"}>Session: </span>
+                <strong className={isScreenerStale ? "text-amber-200" : "text-slate-200"}>{asOfDate}</strong>
+                {isScreenerStale && <span className="ml-1 text-[10px] uppercase tracking-wider text-amber-400">· Stale</span>}
               </span>
             )}
             <span className="px-2 py-1 rounded bg-slate-900 border border-white/[0.06] text-slate-400">
@@ -1957,23 +1974,35 @@ function ScreenerWorkspaceComponent({
           </div>
 
           {/* Continuous Virtualization Footer Status Strip */}
-          <div className="shrink-0 border-t border-white/[0.08] px-3.5 py-2 flex items-center justify-between text-xs font-mono bg-[#050811] text-slate-400">
+          <div className="shrink-0 border-t border-white/[0.08] px-3.5 py-2 flex items-center justify-between gap-2 text-xs font-mono bg-[#050811] text-slate-400">
             <span className="text-[11px] truncate flex items-center gap-2">
               <span>
                 Virtual Grid: <strong className="text-cyan-400">{filteredCandidates.length}</strong> /{" "}
                 {totalCandidatesCount && totalCandidatesCount > candidates.length
                   ? `${candidates.length} (${totalCandidatesCount} total)`
-                  : `${candidates.length}`}{" "}
-                Equities loaded
+                  : `${verifiedCoverageCount ?? candidates.length}`}{" "}
+                Verified
+                {activeUniverseCount && activeUniverseCount > 0
+                  ? ` of ${activeUniverseCount} active`
+                  : ""}
+                {asOfDate ? ` · As of ${asOfDate}` : ""}
               </span>
+              {isScreenerStale && (
+                <span
+                  className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-300 shrink-0"
+                  title={coverageNote || "Market data is stale or partial."}
+                >
+                  Stale Coverage
+                </span>
+              )}
               {isStreamingMore && (
                 <span className="text-[10px] text-cyan-300 animate-pulse">
                   • Streaming chunks...
                 </span>
               )}
             </span>
-            <span className="text-[10px] text-slate-500 hidden sm:inline">
-              60 FPS TanStack Virtualization
+            <span className="text-[10px] text-slate-500 hidden sm:inline shrink-0">
+              {coverageNote ? coverageNote : "60 FPS TanStack Virtualization"}
             </span>
           </div>
         </motion.div>

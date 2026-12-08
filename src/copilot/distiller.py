@@ -439,37 +439,32 @@ class CopilotKnowledgeDistiller:
         return out
 
     def get_distillation_stats(self) -> Dict[str, Any]:
-        """Returns distillation metrics for the Engine & Quota UI drawer."""
+        """Returns read-only distillation metrics for the Engine & Quota UI drawer without blocking or recursing."""
         trace_count = 0
         try:
             with self.db.get_connection() as conn:
                 cur = conn.execute("SELECT COUNT(*) FROM copilot_distillation_corpus")
                 row = cur.fetchone()
                 if row:
-                    trace_count = row[0]
+                    trace_count = int(row[0] or 0)
         except Exception:
             pass
 
-        meta = {}
+        meta: Dict[str, Any] = {}
         if os.path.exists(self.meta_path):
             try:
                 with open(self.meta_path, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        meta = loaded
             except Exception:
                 pass
 
-        # Auto-seed initial corpus and train distillation artifacts if fewer than 10 traces exist
-        if trace_count < 10 or not meta.get("trained"):
-            try:
-                self.seed_from_existing_telemetry()
-                return self.get_distillation_stats()
-            except Exception as se:
-                logger.warning(f"[DISTILLER] Auto-seeding distillation corpus failed: {se}")
-
         return {
             "trace_count": trace_count,
+            "trained": bool(meta.get("trained", False)),
             "last_trained_at": meta.get("trained_at"),
-            "vocabulary_size": meta.get("vocabulary_size", 0),
+            "vocabulary_size": int(meta.get("vocabulary_size", 0) or 0),
             "model_path": self.model_path,
         }
 

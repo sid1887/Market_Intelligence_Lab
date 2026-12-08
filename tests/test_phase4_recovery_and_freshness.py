@@ -638,3 +638,282 @@ def test_run_alpha_v3_tournament_script_calls_run_full_tournament(monkeypatch, t
     assert called["horizons"] == [5, 20]
     assert out["horizons"]["5D"]["run_id"] == "run_5"
     assert out["horizons"]["20D"]["promotion_verdict"] == "NOT_PROMOTED"
+
+
+def test_distiller_stats_does_not_recurse_with_missing_meta_and_existing_corpus(tmp_path: Path):
+    import time
+    from src.copilot.distiller import CopilotKnowledgeDistiller
+
+    db = DatabaseManager(str(tmp_path / "distill.db"))
+    with db.write_transaction() as conn:
+        for i in range(12):
+            conn.execute(
+                """
+                INSERT INTO copilot_distillation_corpus (
+                    created_at, intent, symbol, sector, user_prompt,
+                    abstracted_prompt, telemetry_features_json, teacher_model,
+                    teacher_response, abstracted_template, tokens_total
+                ) VALUES ('2026-12-01T00:00:00Z', 'DIRECT_QA', 'INFY', 'IT', ?, ?, '{}', 'groq/test', ?, ?, 100)
+                """,
+                (f"Test prompt {i}", f"Test prompt {i}", f"Test response {i}", f"Test template {i}"),
+            )
+
+    distiller = CopilotKnowledgeDistiller(db)
+    distiller.meta_path = str(tmp_path / "nonexistent_meta.json")
+    distiller.model_path = str(tmp_path / "nonexistent_model.joblib")
+
+    t0 = time.monotonic()
+    stats = distiller.get_distillation_stats()
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 1.0
+    assert stats["trace_count"] == 12
+    assert stats["trained"] is False
+    assert stats["last_trained_at"] is None
+    assert stats["vocabulary_size"] == 0
+
+
+def test_copilot_usage_requires_auth_and_stream_error_emits_stable_code(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.security as security_mod
+
+    monkeypatch.setenv("MIL_API_KEY", "test-secret-key")
+    monkeypatch.setenv("MIL_UI_ACCESS_TOKEN", "test-ui-token")
+    monkeypatch.setattr(security_mod, "MIL_API_KEY", "test-secret-key", raising=False)
+    monkeypatch.setattr(security_mod, "MIL_UI_ACCESS_TOKEN", "test-ui-token", raising=False)
+
+    client = TestClient(api_main.app)
+
+    unauth = client.get("/api/v1/copilot/usage")
+    assert unauth.status_code == 401
+
+    auth = client.get("/api/v1/copilot/usage", headers={"X-API-Key": "test-secret-key"})
+    assert auth.status_code == 200
+    assert auth.json()["status"] == "success"
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("sensitive internal stacktrace detail")
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(api_main.copilot_engine, "run_deliberation_stream", _boom)
+    sse = client.post(
+        "/api/v1/copilot/stream",
+        headers={"X-API-Key": "test-secret-key"},
+        json={"symbol": "INFY", "prompt": "Test error"},
+    )
+    assert sse.status_code == 200
+    assert "COPILOT_STREAM_ERROR" in sse.text
+    assert "sensitive internal stacktrace detail" not in sse.text
+
+
+def test_screener_latest_mv_validated_on_export_and_serve(monkeypatch, tmp_path: Path):
+    import gzip
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+
+    db_path = tmp_path / "mv_truth.db"
+    db = DatabaseManager(str(db_path))
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+            VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+            VALUES ('INFY', 'Infosys Ltd', 'INE009A01021', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+            """
+        )
+        # Verified OHLCV + factor only on 2026-11-20 for TCS
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+            ) VALUES (
+                'TCS', '2026-11-20', 'EQ', 4000.0, 4020.0, 3990.0, 4010.0, 4010.0, 1000000,
+                'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, ret_20d, is_orphaned)
+            VALUES ('TCS', '2026-11-20', 4010.0, 0.01, 0.03, 0)
+            """
+        )
+        # Stale/unverified Dec 1 MV rows that should never be exported or served
+        conn.execute(
+            """
+            INSERT INTO screener_latest_mv (symbol, as_of_date, rank, blended_score, payload_json, updated_at)
+            VALUES ('INFY', '2026-12-01', 1, 99.0, '{"symbol":"INFY","rank":1,"close":1500.0}', '2026-12-01T00:00:00Z')
+            """
+        )
+
+    snap_gz = tmp_path / "snap.json.gz"
+    export_cloud_snapshot(db, output_path=str(snap_gz))
+    with gzip.open(snap_gz, "rt", encoding="utf-8") as gz:
+        snap_data = json.load(gz)
+    assert snap_data["screener_latest_mv"] == []
+
+    # Serving /screener must ignore the Dec 1 MV and return verified 2026-11-20 coverage
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    api_main._screener_snapshot_cache = None
+    client = TestClient(api_main.app)
+    res = client.get("/api/v1/screener")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["as_of_date"] == "2026-11-20"
+    assert [r["symbol"] for r in body["results"]] == ["TCS"]
+    assert body["active_universe_count"] == 2
+    assert body["verified_coverage_count"] == 1
+
+
+def test_copilot_second_turn_accepts_ui_history_metadata_on_stream_and_fallback(monkeypatch):
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.security as security_mod
+
+    monkeypatch.setenv("MIL_API_KEY", "test-secret-key")
+    monkeypatch.setattr(security_mod, "MIL_API_KEY", "test-secret-key", raising=False)
+
+    captured_histories = []
+
+    async def _fake_stream(symbol, user_prompt, context_override=None, history=None):
+        captured_histories.append(("stream", history))
+        yield 'data: {"stage": "complete", "progress": 100}\n\n'
+
+    async def _fake_deliberate(symbol, user_prompt, context_override=None, history=None):
+        captured_histories.append(("deliberate", history))
+        return {"stage": "complete", "conversational_response": "Follow-up ok"}
+
+    monkeypatch.setattr(api_main.copilot_engine, "run_deliberation_stream", _fake_stream)
+    monkeypatch.setattr(api_main.copilot_engine, "deliberate_json", _fake_deliberate)
+
+    rich_history = [
+        {"role": "user", "content": "Analyze INFY", "timestamp": "11:50"},
+        {
+            "role": "assistant",
+            "content": "INFY has strong ROE.",
+            "timestamp": "11:50",
+            "modelUsed": "openai/gpt-oss-120b",
+            "tokenUsage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500},
+        },
+    ]
+
+    client = TestClient(api_main.app)
+    r_stream = client.post(
+        "/api/v1/copilot/stream",
+        headers={"X-API-Key": "test-secret-key"},
+        json={"symbol": "INFY", "prompt": "What about valuation?", "history": rich_history},
+    )
+    assert r_stream.status_code == 200
+
+    r_fb = client.post(
+        "/api/v1/copilot/deliberate",
+        headers={"X-API-Key": "test-secret-key"},
+        json={"symbol": "INFY", "prompt": "What about valuation?", "history": rich_history},
+    )
+    assert r_fb.status_code == 200
+
+    assert len(captured_histories) == 2
+    for mode, hist in captured_histories:
+        assert hist == [
+            {"role": "user", "content": "Analyze INFY"},
+            {"role": "assistant", "content": "INFY has strong ROE."},
+        ], f"Unexpected normalized history for {mode}: {hist}"
+
+    # Verify frontend CopilotDrawer normalizes chatHistory.slice(-8) on both stream and fallback requests
+    drawer_src = Path("frontend/src/components/CopilotDrawer.tsx").read_text(encoding="utf-8")
+    raw_matches = [
+        line.strip()
+        for line in drawer_src.splitlines()
+        if "chatHistory.slice(-8)" in line and ".map(" not in line
+    ]
+    assert raw_matches == [], f"Unnormalized chatHistory.slice(-8) in CopilotDrawer.tsx: {raw_matches}"
+
+
+def test_screener_coverage_preserved_across_paginated_filtered_and_empty_paths(monkeypatch, tmp_path: Path):
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+
+    db_path = tmp_path / "screener_cov.db"
+    db = DatabaseManager(str(db_path))
+    with db.write_transaction() as conn:
+        for sym, roe in [("TCS", 32.0), ("INFY", 18.0)]:
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, f"{sym} Ltd", f"INE_{sym}"),
+            )
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, source, provenance_class, data_status
+                ) VALUES (
+                    ?, '2026-11-20', 'EQ', 1000.0, 1020.0, 990.0, 1010.0, 1010.0, 100000,
+                    'RAW_EXCHANGE', 0, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+                )
+                """,
+                (sym,),
+            )
+            conn.execute(
+                """
+                INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, ret_20d, roe_pct, is_orphaned)
+                VALUES (?, '2026-11-20', 1010.0, 0.01, 0.03, ?, 0)
+                """,
+                (sym, roe),
+            )
+        # Third active equity without factor/price data
+        conn.execute(
+            """
+            INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+            VALUES ('WIPRO', 'Wipro Ltd', 'INE_WIPRO', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+            """
+        )
+
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    api_main._screener_snapshot_cache = None
+    client = TestClient(api_main.app)
+
+    # 1. Paginated cache-miss response (limit=1 < 2 verified symbols) must include coverage fields
+    r_pag = client.get("/api/v1/screener?limit=1&offset=0")
+    assert r_pag.status_code == 200
+    pag = r_pag.json()
+    assert pag["returned_count"] == 1
+    assert pag["total_candidates"] == 2
+    assert pag["verified_coverage_count"] == 2
+    assert pag["active_universe_count"] == 3
+    assert pag["is_stale"] is True
+    assert pag["coverage_note"] is not None
+
+    # 2. Filtered response where verified symbols (2) outnumber returned screened candidates (1)
+    r_filt = client.get("/api/v1/screener?min_roe=25")
+    assert r_filt.status_code == 200
+    filt = r_filt.json()
+    assert [r["symbol"] for r in filt["results"]] == ["TCS"]
+    assert filt["total_candidates"] == 1
+    assert filt["verified_coverage_count"] == 2
+    assert filt["active_universe_count"] == 3
+    assert filt["is_stale"] is True
+    assert filt["coverage_note"] is not None
+
+    # 3. Empty/no-data response must include coverage fields
+    empty_db_path = tmp_path / "empty_cov.db"
+    DatabaseManager(str(empty_db_path))
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(empty_db_path))
+    api_main._screener_snapshot_cache = None
+    r_empty = client.get("/api/v1/screener?min_roe=10")
+    assert r_empty.status_code == 200
+    empty = r_empty.json()
+    assert empty["as_of_date"] is None
+    assert empty["verified_coverage_count"] == 0
+    assert empty["active_universe_count"] == 0
+    assert empty["is_stale"] is True
+    assert empty["coverage_note"] is not None

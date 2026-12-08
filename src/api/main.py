@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 from src.core.log_engine import log_engine, request_id_ctx, get_current_rss_mb
+from src.data.price_policy import sql_verified_live_analytics_filter
 from src.storage.durable_state import mark_state_dirty
 from src.storage.cache import enforce_rss_memory_guard, get_current_process_rss_mb
 from src.api.security import verify_admin_or_sync_auth, verify_ui_session_or_api_key
@@ -49,7 +50,7 @@ from fastapi import FastAPI, HTTPException, Query, Depends, BackgroundTasks, Res
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from src.copilot.deliberation import MultiAgentDeliberationEngine
 from src.copilot.distiller import CopilotKnowledgeDistiller
@@ -664,6 +665,74 @@ def _serialize_screener_dataframe(df: pd.DataFrame, start_rank: int = 1) -> List
     return results
 
 
+def _compute_screener_coverage(db: DatabaseManager) -> Dict[str, Any]:
+    """Computes latest verified factor+OHLCV date, active EQ universe count, and SQL verified symbol coverage."""
+    live_ohlcv_pred = sql_verified_live_analytics_filter("o")
+    active_universe_count = 0
+    verified_coverage_count = 0
+    with db.get_connection() as conn:
+        cur = conn.execute(
+            f"""
+            SELECT MAX(q.trading_date)
+            FROM quant_factors_daily q
+            JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+            JOIN securities_master s ON s.symbol = q.symbol
+            WHERE COALESCE(q.is_orphaned, 0) = 0
+              AND s.is_active = 1
+              AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+              AND {live_ohlcv_pred}
+            """
+        )
+        latest_date = cur.fetchone()[0]
+        act_row = conn.execute(
+            "SELECT COUNT(*) FROM securities_master WHERE is_active = 1 AND COALESCE(instrument_type, 'EQ') = 'EQ'"
+        ).fetchone()
+        active_universe_count = int(act_row[0] or 0) if act_row else 0
+        if latest_date:
+            vf_row = conn.execute(
+                f"""
+                SELECT COUNT(DISTINCT q.symbol)
+                FROM quant_factors_daily q
+                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                JOIN securities_master s ON s.symbol = q.symbol
+                WHERE q.trading_date = ?
+                  AND COALESCE(q.is_orphaned, 0) = 0
+                  AND s.is_active = 1
+                  AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+                  AND {live_ohlcv_pred}
+                """,
+                (latest_date,),
+            ).fetchone()
+            verified_coverage_count = int(vf_row[0] or 0) if vf_row else 0
+
+    if not latest_date:
+        return {
+            "latest_date": None,
+            "active_universe_count": active_universe_count,
+            "verified_coverage_count": 0,
+            "is_stale": True,
+            "coverage_note": "No verified market data available.",
+        }
+
+    try:
+        days_old = (datetime.date.today() - datetime.date.fromisoformat(str(latest_date)[:10])).days
+    except Exception:
+        days_old = 999
+    is_stale = days_old > 3 or (active_universe_count > 0 and verified_coverage_count < active_universe_count * 0.5)
+    coverage_note = (
+        f"Showing {verified_coverage_count} verified symbols of {active_universe_count} active equities (as of {latest_date})."
+        if is_stale and active_universe_count > 0
+        else None
+    )
+    return {
+        "latest_date": latest_date,
+        "active_universe_count": active_universe_count,
+        "verified_coverage_count": verified_coverage_count,
+        "is_stale": is_stale,
+        "coverage_note": coverage_note,
+    }
+
+
 @app.get("/screener")
 @app.get("/api/v1/screener")
 def get_screener(
@@ -729,6 +798,10 @@ def get_screener(
                         "trading_date": cached_date,
                         "as_of_date": cached_date,
                         "total_candidates": len(cached_items),
+                        "active_universe_count": _screener_snapshot_cache.get("active_universe_count", 0),
+                        "verified_coverage_count": _screener_snapshot_cache.get("verified_coverage_count", len(cached_items)),
+                        "is_stale": _screener_snapshot_cache.get("is_stale", False),
+                        "coverage_note": _screener_snapshot_cache.get("coverage_note"),
                         "returned_count": len(sliced_items),
                         "offset": offset,
                         "limit": limit,
@@ -744,22 +817,47 @@ def get_screener(
 
                 # Cache miss or expired: Generate inside lock to prevent thundering-herd memory ballooning
                 db = DatabaseManager(DATABASE_PATH)
-                with db.get_connection() as conn:
-                    cur = conn.execute("SELECT MAX(trading_date) FROM quant_factors_daily")
-                    latest_date = cur.fetchone()[0]
+                live_ohlcv_pred = sql_verified_live_analytics_filter("o")
+                cov = _compute_screener_coverage(db)
+                latest_date = cov["latest_date"]
+                active_universe_count = cov["active_universe_count"]
+                verified_coverage_count = cov["verified_coverage_count"]
+                is_stale = cov["is_stale"]
+                coverage_note = cov["coverage_note"]
 
                 if not latest_date:
-                    return sanitize_for_json({"as_of_date": None, "total_count": 0, "results": []})
+                    return sanitize_for_json({
+                        "as_of_date": None,
+                        "total_count": 0,
+                        "total_candidates": 0,
+                        "active_universe_count": active_universe_count,
+                        "verified_coverage_count": 0,
+                        "is_stale": True,
+                        "coverage_note": coverage_note,
+                        "results": [],
+                    })
 
-                # Fast read-only materialized view check (< 25ms) before full FactorScreener fallback
+                # Fast read-only materialized view check (< 25ms) validated against same-date verified factors & OHLCV
                 results = None
                 try:
                     with db.get_connection() as conn:
                         mv_rows = conn.execute(
-                            "SELECT payload_json FROM screener_latest_mv WHERE as_of_date = ? ORDER BY rank ASC",
+                            f"""
+                            SELECT m.payload_json
+                            FROM screener_latest_mv m
+                            JOIN quant_factors_daily q ON q.symbol = m.symbol AND q.trading_date = m.as_of_date
+                            JOIN ohlcv_daily o ON o.symbol = m.symbol AND o.trading_date = m.as_of_date
+                            JOIN securities_master s ON s.symbol = m.symbol
+                            WHERE m.as_of_date = ?
+                              AND COALESCE(q.is_orphaned, 0) = 0
+                              AND s.is_active = 1
+                              AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+                              AND {live_ohlcv_pred}
+                            ORDER BY m.rank ASC
+                            """,
                             (latest_date,),
                         ).fetchall()
-                        if mv_rows and len(mv_rows) >= 100:
+                        if mv_rows and len(mv_rows) >= 100 and len(mv_rows) == verified_coverage_count:
                             results = [json.loads(r[0]) for r in mv_rows]
                 except Exception:
                     results = None
@@ -777,10 +875,15 @@ def get_screener(
                     )
                     results = _serialize_screener_dataframe(df, start_rank=1)
 
+                total_candidates = len(results)
                 payload = {
                     "trading_date": latest_date,
                     "as_of_date": latest_date,
-                    "total_candidates": len(results),
+                    "total_candidates": total_candidates,
+                    "active_universe_count": active_universe_count,
+                    "verified_coverage_count": verified_coverage_count,
+                    "is_stale": is_stale,
+                    "coverage_note": coverage_note,
                     "returned_count": len(results),
                     "offset": 0,
                     "limit": len(results),
@@ -795,7 +898,11 @@ def get_screener(
                 raw_1000_bytes = json.dumps({
                     "trading_date": latest_date,
                     "as_of_date": latest_date,
-                    "total_candidates": len(results),
+                    "total_candidates": total_candidates,
+                    "active_universe_count": active_universe_count,
+                    "verified_coverage_count": verified_coverage_count,
+                    "is_stale": is_stale,
+                    "coverage_note": coverage_note,
                     "returned_count": len(sliced_1000),
                     "offset": 0,
                     "limit": 1000,
@@ -810,6 +917,10 @@ def get_screener(
                     "trading_date": latest_date,
                     "as_of_date": latest_date,
                     "total_candidates": len(results),
+                    "active_universe_count": active_universe_count,
+                    "verified_coverage_count": verified_coverage_count,
+                    "is_stale": is_stale,
+                    "coverage_note": coverage_note,
                     "items": results
                 }
                 _screener_cached_bytes = None
@@ -836,7 +947,11 @@ def get_screener(
                 sliced_payload = {
                     "trading_date": latest_date,
                     "as_of_date": latest_date,
-                    "total_candidates": len(results),
+                    "total_candidates": total_candidates,
+                    "active_universe_count": active_universe_count,
+                    "verified_coverage_count": verified_coverage_count,
+                    "is_stale": is_stale,
+                    "coverage_note": coverage_note,
                     "returned_count": len(sliced_results),
                     "offset": offset,
                     "limit": limit,
@@ -850,12 +965,24 @@ def get_screener(
         # Non-default query with explicit filters: execute dynamic screen
         db = DatabaseManager(DATABASE_PATH)
         screener = FactorScreener(db)
-        with db.get_connection() as conn:
-            cur = conn.execute("SELECT MAX(trading_date) FROM quant_factors_daily")
-            latest_date = cur.fetchone()[0]
+        cov = _compute_screener_coverage(db)
+        latest_date = cov["latest_date"]
+        active_universe_count = cov["active_universe_count"]
+        verified_coverage_count = cov["verified_coverage_count"]
+        is_stale = cov["is_stale"]
+        coverage_note = cov["coverage_note"]
 
         if not latest_date:
-            return sanitize_for_json({"as_of_date": None, "total_count": 0, "results": []})
+            return sanitize_for_json({
+                "as_of_date": None,
+                "total_count": 0,
+                "total_candidates": 0,
+                "active_universe_count": active_universe_count,
+                "verified_coverage_count": 0,
+                "is_stale": True,
+                "coverage_note": coverage_note,
+                "results": [],
+            })
 
         criteria: Dict[str, Any] = {}
         if min_roe is not None:
@@ -883,6 +1010,10 @@ def get_screener(
             "trading_date": latest_date,
             "as_of_date": latest_date,
             "total_candidates": total_candidates,
+            "active_universe_count": active_universe_count,
+            "verified_coverage_count": verified_coverage_count,
+            "is_stale": is_stale,
+            "coverage_note": coverage_note,
             "returned_count": len(results),
             "offset": offset,
             "limit": limit,
@@ -1489,7 +1620,25 @@ class CopilotStreamRequest(BaseModel):
     symbol: str
     prompt: Optional[str] = "Debate Bull vs Bear Thesis"
     context_override: Optional[Dict[str, Any]] = None
-    history: Optional[List[Dict[str, str]]] = None
+    history: Optional[List[Dict[str, Any]]] = None
+
+    @field_validator("history", mode="before")
+    @classmethod
+    def _normalize_history(cls, v: Any) -> Optional[List[Dict[str, str]]]:
+        if v is None:
+            return None
+        if not isinstance(v, list):
+            return None
+        normalized: List[Dict[str, str]] = []
+        for item in v:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role")
+            content = item.get("content")
+            if role is None or content is None:
+                continue
+            normalized.append({"role": str(role), "content": str(content)})
+        return normalized
 
 
 copilot_engine = MultiAgentDeliberationEngine()
@@ -1519,8 +1668,14 @@ async def stream_copilot_deliberation(
             ):
                 yield chunk
         except Exception as stream_err:
-            logger.error(f"Copilot streaming exception: {stream_err}", exc_info=True)
-            err_payload = {"stage": "error", "message": f"Deliberation recovered: {str(stream_err)}", "progress": 100}
+            logger.error("Copilot streaming exception: %s", stream_err, exc_info=True)
+            err_payload = {
+                "stage": "error",
+                "error_code": "COPILOT_STREAM_ERROR",
+                "status": "Deliberation failed. Please retry or use synchronous fallback.",
+                "message": "Deliberation encountered an unexpected server error.",
+                "progress": 100,
+            }
             yield f"data: {json.dumps(err_payload)}\n\n"
         finally:
             yield "data: [DONE]\n\n"
@@ -1561,7 +1716,7 @@ async def deliberate_copilot_json(
 
 @app.get("/copilot/usage")
 @app.get("/api/v1/copilot/usage")
-def get_copilot_usage_telemetry():
+def get_copilot_usage_telemetry(_auth: str = Depends(verify_ui_session_or_api_key)):
     """Returns today's token & request usage per model, quota headroom, and distillation statistics."""
     from datetime import datetime, timezone
     today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")

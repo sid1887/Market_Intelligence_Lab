@@ -514,6 +514,10 @@ export async function fetchLatestRebalanceProposal(signal?: AbortSignal): Promis
 export interface ScreenerResponse {
   as_of_date: string;
   total_candidates: number;
+  active_universe_count?: number;
+  verified_coverage_count?: number;
+  is_stale?: boolean;
+  coverage_note?: string | null;
   returned_count: number;
   results: ScreenerCandidate[];
 }

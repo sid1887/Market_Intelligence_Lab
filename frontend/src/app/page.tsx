@@ -52,6 +52,10 @@ const ParticleField = dynamic(() => import("@/components/ParticleField"), { ssr:
 export default function CockpitPage() {
   const [candidates, setCandidates] = useState<ScreenerCandidate[]>([]);
   const [totalCandidatesCount, setTotalCandidatesCount] = useState<number>(0);
+  const [activeUniverseCount, setActiveUniverseCount] = useState<number>(0);
+  const [verifiedCoverageCount, setVerifiedCoverageCount] = useState<number>(0);
+  const [isScreenerStale, setIsScreenerStale] = useState<boolean>(false);
+  const [coverageNote, setCoverageNote] = useState<string | null>(null);
   const [isStreamingMore, setIsStreamingMore] = useState<boolean>(false);
   const [asOfDate, setAsOfDate] = useState<string>("");
   const [watchlistSymbols, setWatchlistSymbols] = useState<string[]>([]);
@@ -154,6 +158,16 @@ export default function CockpitPage() {
         }
         setCandidates(firstChunk);
         setTotalCandidatesCount(total);
+        if (typeof scrRes.value.active_universe_count === "number") {
+          setActiveUniverseCount(scrRes.value.active_universe_count);
+        }
+        setVerifiedCoverageCount(
+          typeof scrRes.value.verified_coverage_count === "number"
+            ? scrRes.value.verified_coverage_count
+            : total
+        );
+        setIsScreenerStale(Boolean(scrRes.value.is_stale));
+        setCoverageNote(scrRes.value.coverage_note ?? null);
         if (scrRes.value.as_of_date) {
           setAsOfDate(scrRes.value.as_of_date);
         }
@@ -588,6 +602,10 @@ export default function CockpitPage() {
               asOfDate={asOfDate}
               loading={pageLoading}
               totalCandidatesCount={totalCandidatesCount}
+              activeUniverseCount={activeUniverseCount}
+              verifiedCoverageCount={verifiedCoverageCount}
+              isScreenerStale={isScreenerStale}
+              coverageNote={coverageNote}
               isStreamingMore={isStreamingMore}
               viewMode={viewMode}
               onViewModeChange={setViewMode}

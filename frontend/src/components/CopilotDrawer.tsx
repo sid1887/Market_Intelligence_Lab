@@ -941,7 +941,7 @@ export default function CopilotDrawer({
         body: JSON.stringify({
           symbol: targetSymbol,
           prompt: userInstruction,
-          history: chatHistory.slice(-8)
+          history: chatHistory.slice(-8).map(({ role, content }) => ({ role, content }))
         }),
         signal: controller.signal
       });
@@ -980,6 +980,8 @@ export default function CopilotDrawer({
           } else if (data.stage === "judge_synthesis") {
             setIsDebateActive(true);
           } else if (data.stage === "conversational") {
+            setIsDebateActive(false);
+          } else if (data.stage === "error") {
             setIsDebateActive(false);
           }
 
@@ -1034,6 +1036,13 @@ export default function CopilotDrawer({
                   streamConversational = data.result.conversational_response;
                 }
               }
+            } else if (data.stage === "error") {
+              next.stage = "error";
+              next.progressPct = data.progress ?? 100;
+              next.statusText =
+                data.message ||
+                data.status ||
+                (data.error_code ? `Deliberation failed (${data.error_code}).` : "Deliberation failed. Please try again.");
             }
             return next;
           });
@@ -1080,11 +1089,18 @@ export default function CopilotDrawer({
         }));
       } else {
         // 3-Agent committee debate: check live prev state cleanly (avoid stale async closure!)
-        setState(prev =>
-          streamJudge.trim() || prev.bullText || prev.bearText
-            ? { ...prev, stage: "complete", statusText: "Deliberation complete." }
-            : prev
-        );
+        setState(prev => {
+          if (prev.stage === "error") return prev;
+          if (streamJudge.trim() || prev.bullText || prev.bearText) {
+            return { ...prev, stage: "complete", statusText: "Deliberation complete." };
+          }
+          return {
+            ...prev,
+            stage: "error",
+            progressPct: 100,
+            statusText: "Deliberation stream ended without a response. Please retry.",
+          };
+        });
       }
     } catch (err: unknown) {
       if ((err as Error)?.name === "AbortError") {
@@ -1110,7 +1126,7 @@ export default function CopilotDrawer({
           body: JSON.stringify({
             symbol: targetSymbol,
             prompt: userInstruction,
-            history: chatHistory.slice(-8)
+            history: chatHistory.slice(-8).map(({ role, content }) => ({ role, content }))
           }),
           signal: controller.signal
         });
