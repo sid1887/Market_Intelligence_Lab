@@ -65,6 +65,7 @@ MUTABLE_USER_TABLES: List[str] = [
     "llm_usage_telemetry",
     "model_registry",
     "model_horizon_deployments",
+    "ml_trial_ledger",
     "supervisor_state",
     "supervisor_jobs",
     "job_runs",

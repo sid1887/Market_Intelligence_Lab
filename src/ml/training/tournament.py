@@ -82,6 +82,7 @@ def _record_trial_attempts(
     candidate_names: List[str],
     horizon_days: int,
     status: str = "EVALUATED",
+    raise_on_error: bool = False,
 ) -> int:
     """
     Records every evaluated candidate/configuration/horizon (including failed/unpromoted runs)
@@ -102,8 +103,15 @@ def _record_trial_attempts(
             conn.commit()
             row_l = conn.execute("SELECT COUNT(*) FROM ml_trial_ledger").fetchone()
             row_r = conn.execute("SELECT COUNT(*) FROM model_registry").fetchone()
+            try:
+                from src.storage.durable_state import mark_state_dirty
+                mark_state_dirty()
+            except Exception:
+                pass
             return max(1, int(row_l[0] or 0), int(row_r[0] or 0))
     except Exception:
+        if raise_on_error:
+            raise
         return max(1, len(candidate_names))
 
 
@@ -213,10 +221,8 @@ def evaluate_executable_portfolio(
     if tri_rows:
         bench_map = {str(r["trading_date"]): float(r["close"]) for r in tri_rows if r["close"] and r["close"] > 0}
         bench_id = "NIFTY 50 TRI"
-    elif pri_rows:
-        bench_map = {str(r["trading_date"]): float(r["close"]) for r in pri_rows if r["close"] and r["close"] > 0}
-        bench_id = "NIFTY 50 PRI"
     else:
+        empty_res["invalid_reason"] = "MISSING_NIFTY_50_TRI_BENCHMARK"
         return empty_res
 
     # Build scheduled tranches: signal at t close -> enter at t+1 open -> hold to t+h close

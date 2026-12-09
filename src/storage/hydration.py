@@ -256,7 +256,7 @@ def repair_null_ret_20d(target: Any) -> int:
 
 def validate_snapshot_integrity(
     snapshot_path: str,
-    max_schema_version: int = 24,
+    max_schema_version: int = 25,
 ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
     """
     Validates snapshot __metadata__ (schema_version, row_counts, and SHA-256 checksum).

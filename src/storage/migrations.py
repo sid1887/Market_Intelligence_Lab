@@ -1836,6 +1836,21 @@ def _migration_0024(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA user_version = 24;")
 
 
+def _migration_0025(conn: sqlite3.Connection) -> None:
+    """Creates ml_trial_ledger in canonical schema so durable-state restore works on cold start."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS ml_trial_ledger (
+            trial_id TEXT PRIMARY KEY,
+            runner TEXT NOT NULL,
+            candidate_name TEXT NOT NULL,
+            horizon_days INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+    """)
+    conn.execute("PRAGMA user_version = 25;")
+
+
 ALL_MIGRATIONS: List[Tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("0001_baseline_schema", _migration_0001),
     ("0002_truth_layer_invariants", _migration_0002),
@@ -1861,6 +1876,7 @@ ALL_MIGRATIONS: List[Tuple[str, Callable[[sqlite3.Connection], None]]] = [
     ("0022_features_alerts_and_presets", _migration_0022),
     ("0023_shareholding_patterns_table", _migration_0023),
     ("0024_sync_user_version", _migration_0024),
+    ("0025_ml_trial_ledger", _migration_0025),
 ]
 
 

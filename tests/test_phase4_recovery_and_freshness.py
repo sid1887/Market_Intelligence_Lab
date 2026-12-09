@@ -196,7 +196,7 @@ def test_cloud_snapshot_export_strict_public_allowlist_and_metadata(tmp_path: Pa
 
     meta = payload["__metadata__"]
     assert meta["generated_at"]
-    assert meta["schema_version"] == 24
+    assert meta["schema_version"] == 25
     assert meta["source_date_range"]["max_ohlcv_date"] == "2026-06-01"
     assert meta["row_counts"]["ohlcv_daily"] == 1
     assert len(meta["checksum"]) == 64
@@ -367,8 +367,8 @@ def test_cold_start_hydration_and_durable_state_recovery_including_positions_job
 
     cold_db = DatabaseManager(str(cold_db_path))
     with cold_db.get_connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
-        assert conn.execute("SELECT COUNT(*) FROM schema_migrations WHERE migration_id = '0024_sync_user_version'").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 25
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations WHERE migration_id = '0025_ml_trial_ledger'").fetchone()[0] == 1
         # Assert ALL 18 public snapshot table counts match __metadata__["row_counts"]
         for pub_tbl in sorted(PUBLIC_SNAPSHOT_ALLOWLIST):
             exp_n = snap_meta["row_counts"].get(pub_tbl, 0)
@@ -1414,3 +1414,437 @@ def test_extract_training_dataset_matches_predict_for_symbol_feature_vector_and_
     with db.connection_scope(read_only=True) as conn:
         champs = conn.execute("SELECT COUNT(*) FROM ml_training_runs WHERE is_champion = 1").fetchone()[0]
         assert champs == 0
+
+
+def test_ml_cumulative_trials_strict_tri_total_return_labels_pit_sentiment_and_archive_parity(monkeypatch, tmp_path: Path):
+    import numpy as np
+    import pandas as pd
+    import src.ml.training.tournament as tourn_mod
+    from src.ml.training.tournament import evaluate_executable_portfolio
+    from src.quant.ml_trainer import (
+        FEATURE_COLUMNS_8,
+        WalkForwardMLTrainer,
+        get_canonical_roundtrip_friction_rate,
+    )
+    from src.storage.compression_engine import MilzArchiveEngine
+
+    db = DatabaseManager(str(tmp_path / "ml_four_gaps.db"))
+    syms = ["TCS", "INFY", "WIPRO", "HCLTECH", "TECHM", "LTIM"]
+    dates = pd.bdate_range("2026-07-01", periods=85).strftime("%Y-%m-%d").tolist()
+
+    with db.write_transaction() as conn:
+        for sym in syms:
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, f"{sym} Ltd", f"INE_{sym}"),
+            )
+        milz_rows = []
+        for d_idx, dt in enumerate(dates):
+            # Seed NIFTY 50 PRI only first (TRI added later)
+            pri_px = 24000.0 + d_idx * 10.0
+            conn.execute(
+                """
+                INSERT INTO index_daily (index_name, trading_date, open, high, low, close, volume, index_type, source, retrieval_timestamp)
+                VALUES ('NIFTY 50', ?, ?, ?, ?, ?, 1000000, 'PRI', 'NSE_OFFICIAL', '2026-11-20T00:00:00Z')
+                """,
+                (dt, pri_px, pri_px, pri_px, pri_px),
+            )
+            for s_idx, sym in enumerate(syms):
+                px = 1000.0 + s_idx * 100.0 + d_idx * 2.0
+                adj_px = px * (1.05 if d_idx >= 70 else 1.0)
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        source, provenance_class, data_status
+                    ) VALUES (
+                        ?, ?, 'EQ', ?, ?, ?, ?, ?, 10000,
+                        'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+                    )
+                    """,
+                    (sym, dt, px, px + 1.0, px - 1.0, px, adj_px),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO quant_factors_daily (
+                        symbol, trading_date, close_cache, sma_20, sma_50, sma_200,
+                        ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, rsi_14, is_orphaned
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0.004, ?, ?, 0.20, 0.20, ?, 0)
+                    """,
+                    (sym, dt, px, px * 0.99, px * 0.97, px * 0.93, 0.005 * (s_idx + 1), 0.015 * (s_idx + 1), 40.0 + 4.0 * s_idx),
+                )
+                milz_rows.append({
+                    "symbol": sym, "trading_date": dt,
+                    "open": px, "high": px + 1.0, "low": px - 1.0, "close": px,
+                    "vwap": px, "volume": 10000, "trades_count": 100, "deliv_pct": 50.0,
+                })
+
+        # Seed 1 past article (dates[62], score +0.8 -> 90.0) and 1 future article (dates[80], score -0.8 -> 10.0)
+        conn.execute(
+            """
+            INSERT INTO corporate_action_adjustments (
+                action_id, symbol, ex_date, record_date, action_type, action_category,
+                ratio_from, ratio_to, split_multiplier, is_applied, source, created_at
+            ) VALUES ('div-tcs-80', 'TCS', ?, ?, 'DIVIDEND', 'DIVIDEND', 1.05, 1.0, ?, 1, 'NSE', ?)
+            """,
+            (dates[80], dates[80], 1.0 / 1.05, f"{dates[80]}T00:00:00Z"),
+        )
+        conn.execute(
+            """
+            INSERT INTO stock_news_articles (
+                article_id, symbol, published_at, title, source, sentiment_score, sentiment_label, created_at
+            )
+            VALUES ('art-past', 'TCS', ?, 'Past positive', 'NSE', 0.8, 'POSITIVE', ?)
+            """,
+            (f"{dates[62]}T10:00:00Z", f"{dates[62]}T10:00:00Z"),
+        )
+        conn.execute(
+            """
+            INSERT INTO stock_news_articles (
+                article_id, symbol, published_at, title, source, sentiment_score, sentiment_label, created_at
+            )
+            VALUES ('art-future', 'TCS', ?, 'Future negative', 'NSE', -0.8, 'NEGATIVE', ?)
+            """,
+            (f"{dates[80]}T10:00:00Z", f"{dates[80]}T10:00:00Z"),
+        )
+
+    # 1. Strict TRI: PRI-only must fail closed with MISSING_NIFTY_50_TRI_BENCHMARK
+    sig_df = pd.DataFrame([{"symbol": "TCS", "trading_date": dates[10], "pred": 0.05}])
+    pri_only = evaluate_executable_portfolio(db, sig_df, horizon_days=5, n_trials=1)
+    assert pri_only["evaluation_valid"] is False
+    assert pri_only["invalid_reason"] == "MISSING_NIFTY_50_TRI_BENCHMARK"
+
+    # Seed official NIFTY 50 TRI
+    with db.write_transaction() as conn:
+        for d_idx, dt in enumerate(dates):
+            tri_px = 30000.0 * (1.001 ** d_idx)
+            conn.execute(
+                """
+                INSERT INTO index_daily (index_name, trading_date, open, high, low, close, volume, index_type, source, retrieval_timestamp)
+                VALUES ('NIFTY 50', ?, ?, ?, ?, ?, 1000000, 'TRI', 'NSE_OFFICIAL', '2026-11-20T00:00:00Z')
+                """,
+                (dt, tri_px, tri_px, tri_px, tri_px),
+            )
+
+    # 2. Verify total-return adj_close label net of NIFTY 50 TRI + PIT sentiment in SQLite & .milz archive
+    arch_path = tmp_path / "parity.milz"
+    MilzArchiveEngine(arch_path).write_archive(pd.DataFrame(milz_rows))
+
+    trainer_sql = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "s1.json"), archive_path=tmp_path / "none.milz", models_dir=tmp_path)
+    trainer_milz = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "s2.json"), archive_path=arch_path, models_dir=tmp_path)
+
+    df_sql = trainer_sql.extract_training_dataset(horizon_days=20, feature_set="base_8f")
+    df_milz = trainer_milz.extract_training_dataset(horizon_days=20, feature_set="base_8f")
+
+    assert df_sql["label_benchmark"].iloc[0] == "NIFTY 50 TRI"
+    assert df_milz["label_benchmark"].iloc[0] == "NIFTY 50 TRI"
+
+    # Hand-check TCS label at dates[60] -> dates[80] (includes adj_close 1.05x jump and TRI return)
+    row_sql = df_sql[(df_sql["symbol"] == "TCS") & (df_sql["trading_date"] == dates[60])].iloc[0]
+    row_milz = df_milz[(df_milz["symbol"] == "TCS") & (df_milz["trading_date"] == dates[60])].iloc[0]
+    px_60 = 1000.0 + 60 * 2.0
+    adj_80 = (1000.0 + 80 * 2.0) * 1.05
+    tri_60 = 30000.0 * (1.001 ** 60)
+    tri_80 = 30000.0 * (1.001 ** 80)
+    exp_lbl = ((adj_80 / px_60) - 1.0) - ((tri_80 / tri_60) - 1.0) - get_canonical_roundtrip_friction_rate(5000.0)
+    assert abs(float(row_sql["forward_return"]) - exp_lbl) < 1e-4
+    assert abs(float(row_milz["forward_return"]) - exp_lbl) < 1e-4
+
+    # PIT sentiment on dates[64]: both SQLite and .milz must rank TCS news_sentiment_7d from past article (+0.8), not future (-0.8)
+    s_64_sql = df_sql[(df_sql["symbol"] == "TCS") & (df_sql["trading_date"] == dates[64])].iloc[0]
+    s_64_milz = df_milz[(df_milz["symbol"] == "TCS") & (df_milz["trading_date"] == dates[64])].iloc[0]
+    assert abs(float(s_64_sql["news_sentiment_7d"]) - float(s_64_milz["news_sentiment_7d"])) < 1e-5
+    assert float(s_64_sql["news_sentiment_7d"]) > 0.7  # Highest among 6 IT peers due to +0.8 past article
+
+    # 3. Cumulative ml_trial_ledger n_trials passed to evaluate_executable_portfolio
+    tourn_mod._record_trial_attempts(db, runner="prior", candidate_names=[f"m{i}" for i in range(15)], horizon_days=5)
+    seen_trials = []
+    orig_eval = tourn_mod.evaluate_executable_portfolio
+
+    def _spy_eval(*args, **kwargs):
+        seen_trials.append(kwargs.get("n_trials"))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(tourn_mod, "evaluate_executable_portfolio", _spy_eval)
+    trainer_sql.run_training_tournament(horizons=[5])
+    assert seen_trials and min(seen_trials) >= 16
+
+
+def test_phase2_contract_missing_session_ca_fail_closed_intraday_pit_and_gates(monkeypatch, tmp_path: Path):
+    """
+    Verifies remaining Phase 2 contract gaps:
+    1. Labels align to canonical market-session calendar (missing symbol session -> NaN, no shift to later date).
+    2. Corporate-action adjustment errors fail closed without falling back to raw close.
+    3. Sentiment PIT cutoff uses timezone-aware 15:30:00+05:30 market close (same-date after-close excluded).
+    4. Trainer promotion gate enforces OOS >= 100, OOS dates >= 20, excess days >= 60, > baseline_sharpe,
+       and durable ml_trial_ledger persistence.
+    """
+    import pandas as pd
+    from src.data.corporate_actions import CorporateActionsManager
+    from src.quant.ml_trainer import (
+        WalkForwardMLTrainer,
+        _attach_news_sentiment_feature,
+        _compute_total_return_excess_labels,
+    )
+    from src.storage.database import DatabaseManager
+    from src.storage.durable_state import MUTABLE_USER_TABLES
+    import src.ml.training.tournament as tourn_mod
+
+    assert "ml_trial_ledger" in MUTABLE_USER_TABLES
+
+    db_path = tmp_path / "phase2_contract.db"
+    db = DatabaseManager(str(db_path))
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=30)]
+
+    with db.get_connection() as conn:
+        for sym in ("TCS", "INFY"):
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, sym, f"INE000{sym}"),
+            )
+        for i, dt in enumerate(dates):
+            tri_px = 25000.0 * (1.001 ** i)
+            conn.execute(
+                """
+                INSERT INTO index_daily (index_name, index_type, trading_date, open, high, low, close, source, retrieval_timestamp)
+                VALUES ('NIFTY 50', 'TRI', ?, ?, ?, ?, ?, 'NSE_INDEX', ?)
+                """,
+                (dt, tri_px, tri_px, tri_px, tri_px, f"{dt}T16:00:00Z"),
+            )
+            for sym in ("TCS", "INFY"):
+                # INFY misses dates[15] completely while TCS trades every session
+                if sym == "INFY" and i == 15:
+                    continue
+                px = 100.0 + i
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, series, trading_date, open, high, low, close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        source, provenance_class, data_status
+                    ) VALUES (?, 'EQ', ?, ?, ?, ?, ?, 10000, 'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                    """,
+                    (sym, dt, px, px + 1, px - 1, px),
+                )
+
+        # Same-date before-close (15:29 IST = 09:59Z) vs after-close (15:31 IST = 10:01Z) on dates[10]
+        conn.execute(
+            """
+            INSERT INTO stock_news_articles (
+                article_id, symbol, published_at, title, source, sentiment_score, sentiment_label, created_at
+            ) VALUES ('before-close', 'TCS', ?, 'Before close', 'NSE', 0.8, 'POSITIVE', ?)
+            """,
+            (f"{dates[10]}T09:59:00Z", f"{dates[10]}T09:59:00Z"),
+        )
+        conn.execute(
+            """
+            INSERT INTO stock_news_articles (
+                article_id, symbol, published_at, title, source, sentiment_score, sentiment_label, created_at
+            ) VALUES ('after-close', 'TCS', ?, 'After close', 'NSE', -0.8, 'NEGATIVE', ?)
+            """,
+            (f"{dates[10]}T10:01:00Z", f"{dates[10]}T10:01:00Z"),
+        )
+
+    # 1. Missing symbol session must produce NaN forward_return rather than shifting to dates[16]
+    panel = pd.DataFrame([
+        {
+            "symbol": "TCS",
+            "trading_date": d,
+            "open": 100.0 + i,
+            "high": 101.0 + i,
+            "low": 99.0 + i,
+            "close": 100.0 + i,
+            "volume": 10000.0,
+            "ret_5d": 0.0,
+        }
+        for i, d in enumerate(dates)
+    ] + [
+        {
+            "symbol": "INFY",
+            "trading_date": d,
+            "open": 100.0 + i,
+            "high": 101.0 + i,
+            "low": 99.0 + i,
+            "close": 100.0 + i,
+            "volume": 10000.0,
+            "ret_5d": 0.0,
+        }
+        for i, d in enumerate(dates) if i != 15
+    ])
+    labeled = _compute_total_return_excess_labels(panel, db, horizon_days=5, friction_drag=0.0015)
+    infy_10 = labeled[(labeled["symbol"] == "INFY") & (labeled["trading_date"] == dates[10])].iloc[0]
+    tcs_10 = labeled[(labeled["symbol"] == "TCS") & (labeled["trading_date"] == dates[10])].iloc[0]
+    assert infy_10["target_date"] == dates[15]
+    assert pd.isna(infy_10["forward_return"])
+    assert tcs_10["target_date"] == dates[15]
+    assert pd.notna(tcs_10["forward_return"])
+
+    # 2. Corporate action failure must fail closed without falling back to raw close
+    def _boom(*args, **kwargs):
+        raise RuntimeError("CA_DB_UNAVAILABLE")
+
+    monkeypatch.setattr(CorporateActionsManager, "apply_adjustments_to_ohlcv", _boom)
+    failed = _compute_total_return_excess_labels(panel, db, horizon_days=5, friction_drag=0.0015)
+    assert (failed["label_benchmark"] == "CORP_ACTION_ADJUSTMENT_FAILED").all()
+    assert failed["forward_return"].isna().all()
+    monkeypatch.undo()
+
+    # 3. Sentiment at dates[10] excludes same-date 15:31 IST article; dates[11] includes both (mean 0.0 -> 50.0)
+    sent_df = pd.DataFrame([
+        {"symbol": "TCS", "trading_date": dates[10], "ret_5d": 0.0},
+        {"symbol": "TCS", "trading_date": dates[11], "ret_5d": 0.0},
+    ])
+    sent_out = _attach_news_sentiment_feature(sent_df, db)
+    assert abs(float(sent_out.iloc[0]["news_sentiment_7d"]) - 90.0) < 1e-6
+    assert abs(float(sent_out.iloc[1]["news_sentiment_7d"]) - 50.0) < 1e-6
+
+    # 4. Promotion gate fails closed when trial ledger fails or coverage/baseline gates fail
+    from src.quant.ml_trainer import FEATURE_COLUMNS_8
+    trainer = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "sum.json"), archive_path=tmp_path / "none.milz", models_dir=tmp_path)
+    fake_df = pd.DataFrame({
+        "symbol": ["TCS", "INFY"] * 120,
+        "trading_date": [dates[i % 25] for i in range(240)],
+        "forward_return": [0.02 if i % 2 == 0 else -0.01 for i in range(240)],
+        "label_benchmark": ["NIFTY 50 TRI"] * 240,
+        **{col: [float(i % 7) * 0.1 for i in range(240)] for col in FEATURE_COLUMNS_8},
+    })
+    monkeypatch.setattr(trainer, "extract_training_dataset", lambda horizon_days=20, feature_set="alpha_v2_flow_pead": fake_df)
+    monkeypatch.setattr(tourn_mod, "_record_trial_attempts", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("LEDGER_ERR")))
+    res = trainer.run_training_tournament(horizons=[5], n_folds=2)
+    assert isinstance(res, list) and len(res) == 3
+    assert all(
+        (r.get("hyperparameters") or {}).get("promotion_verdict") == "NOT_PROMOTED"
+        and (r.get("hyperparameters") or {}).get("trial_ledger_ok") is False
+        for r in res
+    )
+    with db.get_connection() as conn:
+        champ_cnt = conn.execute("SELECT COUNT(*) FROM ml_training_runs WHERE is_champion = 1").fetchone()[0]
+    assert champ_cnt == 0
+
+
+def test_deterministic_baseline_cold_start_trial_ledger_and_calendar_fail_closed(monkeypatch, tmp_path: Path):
+    """
+    Verifies:
+    1. Deterministic executable baseline (tactical_20d) selects real positions (evaluation_valid=True, n_resolved_trades > 0)
+       and candidate promotion compares against actual baseline_sharpe.
+    2. ml_trial_ledger is created by schema migration 0025 and survives durable-state export/restore into a fresh cold-start DB.
+    3. Verified-market-calendar lookup failure fails closed (CALENDAR_LOOKUP_FAILED, all forward_return NaN).
+    """
+    import pandas as pd
+    from src.quant.ml_trainer import (
+        FEATURE_COLUMNS_8,
+        WalkForwardMLTrainer,
+        _compute_total_return_excess_labels,
+    )
+    from src.storage.database import DatabaseManager
+    from src.storage.durable_state import DurableStateManager
+    import src.ml.training.tournament as tourn_mod
+
+    # 1. Cold-start durable-state export/restore of ml_trial_ledger
+    src_db = DatabaseManager(str(tmp_path / "src_ledger.db"))
+    tourn_mod._record_trial_attempts(
+        src_db,
+        runner="WalkForwardMLTrainer",
+        candidate_names=[f"failed_{i}" for i in range(7)],
+        horizon_days=5,
+        status="NOT_PROMOTED",
+    )
+    blob = DurableStateManager(src_db).export_mutable_state()
+    cold_db = DatabaseManager(str(tmp_path / "cold_ledger.db"))
+    with cold_db.get_connection() as conn:
+        has_tbl = conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ml_trial_ledger'"
+        ).fetchone()[0]
+        assert has_tbl == 1
+    restore_res = DurableStateManager(cold_db).restore_mutable_state(blob)
+    assert restore_res["ml_trial_ledger"] == 7
+    assert tourn_mod._get_cumulative_trial_count(cold_db, current_trials=1) >= 8
+
+    # 2. Calendar lookup failure fails closed (no fallback to incomplete panel dates)
+    empty_db = DatabaseManager(str(tmp_path / "empty_cal.db"))
+    sample_panel = pd.DataFrame([
+        {
+            "symbol": "TCS",
+            "trading_date": d.strftime("%Y-%m-%d"),
+            "open": 100.0 + i,
+            "high": 101.0 + i,
+            "low": 99.0 + i,
+            "close": 100.0 + i,
+            "volume": 10000.0,
+        }
+        for i, d in enumerate(pd.bdate_range("2025-01-01", periods=15))
+    ])
+    cal_fail = _compute_total_return_excess_labels(sample_panel, empty_db, horizon_days=5, friction_drag=0.0015)
+    assert (cal_fail["label_benchmark"] == "CALENDAR_LOOKUP_FAILED").all()
+    assert cal_fail["forward_return"].isna().all()
+
+    # 3. Real deterministic executable baseline selects positions and compares against actual baseline_sharpe
+    mkt_db = DatabaseManager(str(tmp_path / "mkt_baseline.db"))
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-06-01", periods=130)]
+    syms = ["TCS", "INFY", "WIPRO", "HCLTECH", "TECHM", "LTIM"]
+    rows = []
+    with mkt_db.get_connection() as conn:
+        for sym in syms:
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, sym, f"INE000{sym}"),
+            )
+        for i, dt in enumerate(dates):
+            tri_px = 25000.0 * (1.0005 ** i)
+            conn.execute(
+                """
+                INSERT INTO index_daily (index_name, index_type, trading_date, open, high, low, close, source, retrieval_timestamp)
+                VALUES ('NIFTY 50', 'TRI', ?, ?, ?, ?, ?, 'NSE_INDEX', ?)
+                """,
+                (dt, tri_px, tri_px, tri_px, tri_px, f"{dt}T16:00:00Z"),
+            )
+            for s_idx, sym in enumerate(syms):
+                px = 100.0 * ((1.002 + 0.0005 * s_idx) ** i)
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, series, trading_date, open, high, low, close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        source, provenance_class, data_status
+                    ) VALUES (?, 'EQ', ?, ?, ?, ?, ?, 10000, 'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                    """,
+                    (sym, dt, px, px * 1.01, px * 0.99, px),
+                )
+                feat_row = {col: float((s_idx + 1) * 0.1 + (i % 5) * 0.01) for col in FEATURE_COLUMNS_8}
+                feat_row.update({
+                    "symbol": sym,
+                    "trading_date": dt,
+                    "forward_return": float(0.01 * (s_idx + 1)),
+                    "label_benchmark": "NIFTY 50 TRI",
+                })
+                rows.append(feat_row)
+
+    eval_calls = []
+    orig_eval = tourn_mod.evaluate_executable_portfolio
+
+    def _spy_eval(*args, **kwargs):
+        res = orig_eval(*args, **kwargs)
+        eval_calls.append(res)
+        return res
+
+    monkeypatch.setattr(tourn_mod, "evaluate_executable_portfolio", _spy_eval)
+    trainer = WalkForwardMLTrainer(mkt_db, summary_path=str(tmp_path / "sum.json"), archive_path=tmp_path / "none.milz", models_dir=tmp_path)
+    fake_df = pd.DataFrame(rows)
+    monkeypatch.setattr(trainer, "extract_training_dataset", lambda horizon_days=20, feature_set="alpha_v2_flow_pead": fake_df)
+    res = trainer.run_training_tournament(horizons=[5], n_folds=3)
+    assert len(res) == 3
+    # Every model invokes evaluate_executable_portfolio twice: [candidate_eval, baseline_eval]
+    baseline_evals = eval_calls[1::2]
+    assert len(baseline_evals) == 3
+    assert all(b["evaluation_valid"] is True and b["n_resolved_trades"] > 0 for b in baseline_evals)
+    assert all("baseline_sharpe" in (r.get("hyperparameters") or {}) for r in res)

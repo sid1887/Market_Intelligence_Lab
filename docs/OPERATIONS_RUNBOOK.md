@@ -21,7 +21,7 @@
 ## 2. Storage Ownership & Lifecycle Boundaries
 
 - **Public Seed Snapshot (`data/cloud_seed_snapshot.json.gz`)**: Exports only `PUBLIC_SNAPSHOT_ALLOWLIST` (18 public market, reference, and model-registry tables) with schema/checksum metadata and policy-filtered `ohlcv_daily` / `quant_factors_daily` / `screener_latest_mv` rows. Never contains user, portfolio, tradebook, chat, or telemetry tables.
-- **Runtime SQLite (`data/market_lab.db`)**: Local/container WAL database hydrated from snapshot on cold start (`src/storage/hydration.py`) and migrated via numbered migrations (`src/storage/migrations.py`, `PRAGMA user_version = 24`).
+- **Runtime SQLite (`data/market_lab.db`)**: Local/container WAL database hydrated from snapshot on cold start (`src/storage/hydration.py`) and migrated via numbered migrations (`src/storage/migrations.py`, through `0025_ml_trial_ledger`, `PRAGMA user_version = 25`).
 - **Durable Private State (`src/storage/durable_state.py`)**: Persists private mutable tables (`user_watchlists`, `portfolio_*`, `real_*`, `copilot_*`, `llm_usage_telemetry`) and encrypted tradebook to configured remote backends (`azure_blob`, `github_repo`).
 - **Model Artifacts (`data/models/`)**: Champion `.joblib` estimators + `.sha256` checksums (`ml_champion_{h}d.joblib`, `ml_champion_{h}d.sha256`) with `FEATURE_SCHEMA_VERSION = "v2_xs_rank_8f"`.
 

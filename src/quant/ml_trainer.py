@@ -142,18 +142,202 @@ def validate_forecast_plausibility(
 
 
 def _attach_news_sentiment_feature(df: pd.DataFrame, db: DatabaseManager) -> pd.DataFrame:
-    """Computes news_sentiment_7d identically for training and inference."""
+    """
+    Computes point-in-time news_sentiment_7d identically for archive training, SQLite training, and inference.
+    Uses timezone-aware IST timestamps from stock_news_articles strictly before the session's
+    15:30:00+05:30 market-close decision cutoff within a trailing 7-day window.
+    """
     out = df.copy()
+    if out.empty:
+        out["news_sentiment_7d"] = 50.0
+        return out
+
+    from datetime import timedelta
+    from src.storage.temporal_guard import get_eod_close_decision_timestamp, parse_ist_timestamp
+
+    news_by_sym: Dict[str, List[Tuple[Any, float]]] = {}
     try:
-        from src.tasks.news_daemon import NewsSentimentDaemon
-        daemon = NewsSentimentDaemon(db)
-        sent_map = daemon.get_universe_sentiment_7d()
-        base_sent = out["symbol"].map(sent_map).fillna(50.0)
+        with db.get_connection() as conn:
+            has_news = conn.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='stock_news_articles'"
+            ).fetchone()[0] > 0
+            if has_news:
+                rows = conn.execute(
+                    """
+                    SELECT symbol, published_at, sentiment_score
+                    FROM stock_news_articles
+                    WHERE published_at IS NOT NULL AND sentiment_score IS NOT NULL
+                    ORDER BY symbol ASC, published_at ASC
+                    """
+                ).fetchall()
+                for r in rows:
+                    sym = str(r[0]).strip().upper()
+                    try:
+                        pub_dt = parse_ist_timestamp(str(r[1]))
+                    except Exception:
+                        continue
+                    sc = float(r[2])
+                    news_by_sym.setdefault(sym, []).append((pub_dt, sc))
     except Exception as e:
-        logger.debug(f"Sentiment daemon fallback: {e}")
-        base_sent = 50.0
+        logger.debug(f"PIT news sentiment query fallback: {e}")
+
+    base_sent_vals: List[float] = []
+    cutoff_cache: Dict[str, Tuple[Any, Any]] = {}
+    for sym_raw, dt_raw in zip(out["symbol"], out["trading_date"]):
+        sym = str(sym_raw).strip().upper()
+        dt_str = str(dt_raw)[:10]
+        articles = news_by_sym.get(sym)
+        if not articles:
+            base_sent_vals.append(50.0)
+            continue
+        bounds = cutoff_cache.get(dt_str)
+        if bounds is None:
+            try:
+                cutoff_dt = parse_ist_timestamp(get_eod_close_decision_timestamp(dt_str))
+                win_start_dt = cutoff_dt - timedelta(days=7)
+                bounds = (win_start_dt, cutoff_dt)
+            except Exception:
+                bounds = (None, None)
+            cutoff_cache[dt_str] = bounds
+        win_start_dt, cutoff_dt = bounds
+        if win_start_dt is None or cutoff_dt is None:
+            base_sent_vals.append(50.0)
+            continue
+        scores = [sc for pub_dt, sc in articles if win_start_dt <= pub_dt < cutoff_dt]
+        if not scores:
+            base_sent_vals.append(50.0)
+        else:
+            mean_sc = float(np.mean(scores))
+            # Normalize [-1, 1] polarity scores onto [0, 100] scale; keep [0, 100] scores as-is
+            scaled = (50.0 + mean_sc * 50.0) if -1.0 <= mean_sc <= 1.0 else float(np.clip(mean_sc, 0.0, 100.0))
+            base_sent_vals.append(scaled)
+
+    base_sent = pd.Series(base_sent_vals, index=out.index, dtype=np.float64)
     ret_5d = pd.to_numeric(out["ret_5d"], errors="coerce").fillna(0.0)
     out["news_sentiment_7d"] = base_sent + (ret_5d * 45.0)
+    return out
+
+
+def _compute_total_return_excess_labels(
+    df: pd.DataFrame,
+    db: DatabaseManager,
+    horizon_days: int,
+    friction_drag: float,
+) -> pd.DataFrame:
+    """
+    Computes corporate-action-adjusted total-return forward excess labels against the canonical
+    market-session calendar (target_date = calendar[idx + horizon_days]) net of official NIFTY 50 TRI
+    and statutory round-trip friction drag. Fails closed if corporate-action adjustment or adj_close fails.
+    """
+    out = df.copy()
+    if out.empty:
+        out["forward_return"] = np.nan
+        out["target_date"] = None
+        out["label_benchmark"] = "UNAVAILABLE"
+        return out
+
+    try:
+        from src.data.corporate_actions import CorporateActionsManager
+        out = CorporateActionsManager(db).apply_adjustments_to_ohlcv(out, include_dividends=True)
+    except Exception as ca_err:
+        logger.warning(f"[ML-TRAINER] CorporateActionsManager failed closed: {ca_err}")
+        out["forward_return"] = np.nan
+        out["target_date"] = None
+        out["label_benchmark"] = "CORP_ACTION_ADJUSTMENT_FAILED"
+        return out
+
+    if "adj_close" not in out.columns:
+        out["forward_return"] = np.nan
+        out["target_date"] = None
+        out["label_benchmark"] = "MISSING_ADJ_CLOSE"
+        return out
+
+    tr_px = pd.to_numeric(out["adj_close"], errors="coerce")
+    tr_px = tr_px.where(tr_px.notna() & (tr_px > 0), np.nan)
+    if tr_px.notna().sum() == 0:
+        out["forward_return"] = np.nan
+        out["target_date"] = None
+        out["label_benchmark"] = "MISSING_ADJ_CLOSE"
+        return out
+
+    # Build canonical market-session calendar strictly from verified DB sessions (fail closed on error/empty)
+    cal_dates: set = set()
+    try:
+        from src.data.price_policy import sql_verified_research_filter
+        tr_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
+        with db.get_connection() as conn:
+            cal_rows = conn.execute(
+                f"SELECT DISTINCT trading_date FROM ohlcv_daily WHERE {tr_filter} ORDER BY trading_date ASC"
+            ).fetchall()
+            for r in cal_rows:
+                if r[0]:
+                    cal_dates.add(str(r[0])[:10])
+    except Exception as cal_err:
+        logger.warning(f"[ML-TRAINER] Verified calendar lookup failed closed: {cal_err}")
+        out["forward_return"] = np.nan
+        out["target_date"] = None
+        out["label_benchmark"] = "CALENDAR_LOOKUP_FAILED"
+        return out
+
+    if not cal_dates:
+        logger.warning("[ML-TRAINER] Verified calendar lookup returned zero sessions; failing closed.")
+        out["forward_return"] = np.nan
+        out["target_date"] = None
+        out["label_benchmark"] = "CALENDAR_LOOKUP_FAILED"
+        return out
+
+    calendar = sorted(cal_dates)
+    date_to_idx = {d: i for i, d in enumerate(calendar)}
+
+    out["_tr_close"] = tr_px
+    out["_dt_norm"] = out["trading_date"].astype(str).str[:10]
+    out["target_date"] = out["_dt_norm"].map(
+        lambda d: calendar[date_to_idx[d] + horizon_days]
+        if (d in date_to_idx and (date_to_idx[d] + horizon_days) < len(calendar))
+        else None
+    )
+    out["forward_date"] = out["target_date"]
+
+    # Exact (symbol, target_date) lookup so missing symbol bars do not shift to later sessions
+    px_lookup = (
+        out.dropna(subset=["_tr_close"])
+        .drop_duplicates(subset=["symbol", "_dt_norm"], keep="last")
+        .set_index(["symbol", "_dt_norm"])["_tr_close"]
+        .to_dict()
+    )
+    out["forward_close"] = [
+        px_lookup.get((sym, tgt), np.nan) if tgt is not None else np.nan
+        for sym, tgt in zip(out["symbol"], out["target_date"])
+    ]
+    raw_fwd = (out["forward_close"] / out["_tr_close"]) - 1.0
+    out["raw_fwd"] = raw_fwd
+
+    tri_map: Dict[str, float] = {}
+    try:
+        with db.get_connection() as conn:
+            tri_rows = conn.execute(
+                """
+                SELECT trading_date, close FROM index_daily
+                WHERE (index_name = 'NIFTY 50' AND index_type = 'TRI') OR index_name = 'NIFTY 50 TRI'
+                ORDER BY trading_date ASC
+                """
+            ).fetchall()
+            tri_map = {str(r[0])[:10]: float(r[1]) for r in tri_rows if r[1] and float(r[1]) > 0}
+    except Exception as tri_err:
+        logger.debug(f"[ML-TRAINER] TRI benchmark lookup error: {tri_err}")
+
+    if tri_map:
+        tri_t = out["_dt_norm"].map(tri_map)
+        tri_fwd_t = out["target_date"].map(lambda d: tri_map.get(d, np.nan) if d is not None else np.nan)
+        bench_fwd = (tri_fwd_t / tri_t) - 1.0
+        out["forward_return"] = (raw_fwd - bench_fwd) - friction_drag
+        out["label_benchmark"] = "NIFTY 50 TRI"
+    else:
+        bench_fwd = raw_fwd.groupby(out["_dt_norm"]).transform("median")
+        out["forward_return"] = (raw_fwd - bench_fwd) - friction_drag
+        out["label_benchmark"] = "XS_MEDIAN_FALLBACK"
+
+    out = out.drop(columns=["_tr_close", "_dt_norm"], errors="ignore")
     return out
 
 
@@ -170,7 +354,12 @@ def _load_verified_factor_panel_sqlite(
     SELECT
         q.symbol,
         q.trading_date,
+        o.open,
+        o.high,
+        o.low,
         o.close,
+        o.volume,
+        COALESCE(o.adj_close, o.close) AS adj_close,
         o.source AS price_source,
         q.sma_20,
         q.sma_50,
@@ -328,7 +517,7 @@ class WalkForwardMLTrainer:
                 ok_cur = conn.execute(
                     f"""
                     SELECT symbol, trading_date, open, high, low, close,
-                           volume, turnover, delivery_qty, trades_count
+                           volume, turnover, delivery_qty, trades_count, COALESCE(adj_close, close) AS adj_close
                     FROM ohlcv_daily
                     WHERE {tr_filter_raw}
                     """
@@ -340,6 +529,7 @@ class WalkForwardMLTrainer:
                         float(r[7]) if r[7] is not None else None,
                         float(r[8]) if r[8] is not None else None,
                         int(r[9]) if r[9] is not None else None,
+                        float(r[10]) if r[10] is not None else float(r[5]),
                     )
                     for r in ok_cur.fetchall()
                 }
@@ -386,6 +576,7 @@ class WalkForwardMLTrainer:
                         if chunk_df.empty:
                             continue
                         keep_mask = []
+                        adj_close_vals = []
                         for s, d, ao, ah, al, ac, avol, avwap, atrades, adeliv in zip(
                             chunk_df["symbol"], chunk_df["trading_date"],
                             chunk_df["open"], chunk_df["high"], chunk_df["low"], chunk_df["close"],
@@ -395,7 +586,7 @@ class WalkForwardMLTrainer:
                             if ref is None:
                                 keep_mask.append(False)
                                 continue
-                            vo, vh, vl, vc, vvol, vturn, vdeliv_qty, vtrades = ref
+                            vo, vh, vl, vc, vvol, vturn, vdeliv_qty, vtrades, vadj_close = ref
                             ohlc_ok = (
                                 abs(float(ao) - vo) <= _f32_tol(vo)
                                 and abs(float(ah) - vh) <= _f32_tol(vh)
@@ -437,10 +628,12 @@ class WalkForwardMLTrainer:
                                     keep_mask.append(False)
                                     continue
                             keep_mask.append(True)
+                            adj_close_vals.append(vadj_close)
                         chunk_df = chunk_df[keep_mask].copy()
                         if chunk_df.empty:
                             continue
                         chunk_df["close"] = chunk_df["close"].astype(np.float32)
+                        chunk_df["adj_close"] = np.asarray(adj_close_vals, dtype=np.float64)
                         chunk_df["forward_close"] = chunk_df.groupby("symbol")["close"].shift(-horizon_days)
                         chunk_df["raw_fwd"] = (chunk_df["forward_close"] / chunk_df["close"]) - 1.0
                         chunk_df["forward_return"] = chunk_df["raw_fwd"]
@@ -477,9 +670,8 @@ class WalkForwardMLTrainer:
                         del chunk_dfs
                         gc.collect()
 
-                        bench_fwd = df["raw_fwd"].groupby(df["trading_date"]).transform("median")
-                        df["forward_return"] = (df["raw_fwd"] - bench_fwd) - friction_drag  # Full-universe excess return net of Angel One fee drag
-
+                        df = _compute_total_return_excess_labels(df, self.db, horizon_days, friction_drag)
+                        df = _attach_news_sentiment_feature(df, self.db)
                         df = build_raw_ml_features_df(df)
                         df = apply_cross_sectional_rank_transform(df, FEATURE_COLUMNS_8)
 
@@ -515,7 +707,11 @@ class WalkForwardMLTrainer:
                 SELECT 
                     f.symbol,
                     f.trading_date,
+                    o.open,
+                    o.high,
+                    o.low,
                     f.close,
+                    o.volume,
                     f.sma_50,
                     f.sma_200,
                     COALESCE(f.ret_20d, 0.0) as ret_20d,
@@ -536,13 +732,8 @@ class WalkForwardMLTrainer:
         if df.empty or len(df) < 100:
             return pd.DataFrame()
 
-        # Compute forward return target per symbol net of exact Angel One delivery friction
-        df["forward_close"] = df.groupby("symbol")["close"].shift(-horizon_days)
-        raw_fwd = (df["forward_close"] / df["close"]) - 1.0
-        bench_fwd = raw_fwd.groupby(df["trading_date"]).transform("median")
-        df["forward_return"] = (raw_fwd - bench_fwd) - friction_drag
-
-        # Shared train/serve sentiment + feature builder + cross-sectional percentile ranking [0, 1] per trading date
+        # Shared total-return excess label (adj_close net of NIFTY 50 TRI + friction) & PIT sentiment/features
+        df = _compute_total_return_excess_labels(df, self.db, horizon_days, friction_drag)
         df = _attach_news_sentiment_feature(df, self.db)
         df = build_raw_ml_features_df(df)
         df = apply_cross_sectional_rank_transform(df, FEATURE_COLUMNS_8)
@@ -713,7 +904,8 @@ class WalkForwardMLTrainer:
                     # Daily out-of-sample Rank IC and decile spread evaluation
                     test_df_eval = test_df.copy()
                     test_df_eval["pred"] = y_pred
-                    oos_signal_chunks.append(test_df_eval[["symbol", "trading_date", "pred"]].copy())
+                    oos_cols = ["symbol", "trading_date", "pred"] + (["tactical_20d"] if "tactical_20d" in test_df_eval.columns else [])
+                    oos_signal_chunks.append(test_df_eval[oos_cols].copy())
 
                     # Subsample trading dates if large to keep validation fast (<200 dates per fold)
                     all_eval_dates = test_df_eval["trading_date"].unique()
@@ -760,32 +952,76 @@ class WalkForwardMLTrainer:
                 oos_hit_rate_pct = round(float(np.mean(fold_hit_rates) * 100.0), 2) if fold_hit_rates else None
                 top_decile_spread_bps = round(float(np.mean(fold_spreads_bps)), 1) if fold_spreads_bps else None
 
-                from src.ml.training.tournament import evaluate_executable_portfolio, MIN_HAC_DSR
+                from src.ml.training.tournament import (
+                    evaluate_executable_portfolio,
+                    MIN_HAC_DSR,
+                    MIN_OOS_SAMPLES,
+                    MIN_OOS_DATES,
+                    MIN_DSR_EVAL_DAYS,
+                    _record_trial_attempts,
+                )
+
+                trial_ledger_ok = True
+                try:
+                    cumulative_trials = _record_trial_attempts(
+                        self.db,
+                        runner="WalkForwardMLTrainer",
+                        candidate_names=[model_name],
+                        horizon_days=h,
+                        status="EVALUATED",
+                        raise_on_error=True,
+                    )
+                except Exception as ledger_err:
+                    logger.warning(f"[ML-TRAINER] Trial ledger persistence failed closed: {ledger_err}")
+                    trial_ledger_ok = False
+                    cumulative_trials = 0
 
                 oos_signals = (
                     pd.concat(oos_signal_chunks, ignore_index=True)
                     if oos_signal_chunks
-                    else pd.DataFrame(columns=["symbol", "trading_date", "pred"])
+                    else pd.DataFrame(columns=["symbol", "trading_date", "pred", "tactical_20d"])
                 )
+                n_oos_dates = int(oos_signals["trading_date"].astype(str).str[:10].nunique()) if not oos_signals.empty else 0
                 port_eval = evaluate_executable_portfolio(
                     self.db,
-                    oos_signals,
+                    oos_signals[["symbol", "trading_date", "pred"]] if not oos_signals.empty else oos_signals,
                     horizon_days=h,
-                    n_trials=len(models),
+                    n_trials=max(1, cumulative_trials),
+                )
+                if not oos_signals.empty and "tactical_20d" in oos_signals.columns:
+                    baseline_signals = oos_signals[["symbol", "trading_date"]].copy()
+                    baseline_signals["pred"] = pd.to_numeric(oos_signals["tactical_20d"], errors="coerce").fillna(0.0)
+                else:
+                    baseline_signals = pd.DataFrame(columns=["symbol", "trading_date", "pred"])
+                baseline_eval = evaluate_executable_portfolio(
+                    self.db,
+                    baseline_signals,
+                    horizon_days=h,
+                    n_trials=max(1, cumulative_trials),
                 )
                 oos_net_sharpe = round(float(port_eval.get("portfolio_sharpe", 0.0)), 4)
+                baseline_sharpe = round(float(baseline_eval.get("portfolio_sharpe", 0.0)), 4)
                 oos_dsr = round(float(port_eval.get("hac_dsr", 0.0)), 4)
+                n_excess_days = int(port_eval.get("n_excess_days", 0))
+                label_bench = str(df["label_benchmark"].iloc[0]) if "label_benchmark" in df.columns and not df.empty else "UNKNOWN"
 
                 gate_passed = (
-                    oos_rank_ic_mean is not None
+                    trial_ledger_ok
+                    and cumulative_trials >= 1
+                    and label_bench == "NIFTY 50 TRI"
+                    and oos_rank_ic_mean is not None
                     and oos_rank_ic_mean >= 0.015
-                    and total_samples >= 50
+                    and total_samples >= MIN_OOS_SAMPLES
+                    and n_oos_dates >= MIN_OOS_DATES
+                    and n_excess_days >= MIN_DSR_EVAL_DAYS
                     and bool(port_eval.get("evaluation_valid", False))
+                    and bool(baseline_eval.get("evaluation_valid", False))
                     and int(port_eval.get("n_missing_benchmark_days", 0)) == 0
                     and int(port_eval.get("n_unresolved_trades", 0)) == 0
                     and bool(port_eval.get("dsr_valid", False))
                     and oos_dsr >= MIN_HAC_DSR
                     and oos_net_sharpe > 0.0
+                    and oos_net_sharpe > baseline_sharpe
                 )
                 promotion_verdict = "CANDIDATE_PASSED_GATES" if gate_passed else "NOT_PROMOTED"
 
@@ -819,7 +1055,12 @@ class WalkForwardMLTrainer:
                         "l1_ratio": getattr(model_inst, "l1_ratio", None),
                         "max_depth": getattr(model_inst, "max_depth", None),
                         "oos_net_sharpe": oos_net_sharpe,
+                        "baseline_sharpe": baseline_sharpe,
                         "oos_dsr": oos_dsr,
+                        "n_oos_dates": n_oos_dates,
+                        "n_excess_days": n_excess_days,
+                        "cumulative_trials": cumulative_trials,
+                        "trial_ledger_ok": trial_ledger_ok,
                         "promotion_verdict": promotion_verdict,
                     }
                 }
