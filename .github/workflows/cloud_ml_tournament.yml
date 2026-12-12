@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout Repository
@@ -34,42 +34,35 @@ jobs:
         run: |
           pip install -r requirements-worker.txt
 
-      - name: Execute Walk-Forward ML Tournament & 300-Stock Precomputation
+      - name: Execute Canonical WalkForwardMLTrainer & Package Promoted Champions
         env:
           RENDER_API_URL: ${{ secrets.RENDER_API_URL || secrets.RENDER_BACKEND_URL }}
           RENDER_BACKEND_URL: ${{ secrets.RENDER_API_URL || secrets.RENDER_BACKEND_URL }}
-          MIL_INTERNAL_SYNC_SECRET: ${{ secrets.MIL_INTERNAL_SYNC_SECRET || secrets.INTERNAL_SYNC_TOKEN }}
-          INTERNAL_SYNC_TOKEN: ${{ secrets.MIL_INTERNAL_SYNC_SECRET || secrets.INTERNAL_SYNC_TOKEN }}
+          MIL_ARTIFACT_SYNC_SECRET: ${{ secrets.MIL_ARTIFACT_SYNC_SECRET }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python scripts/run_alpha_v3_tournament.py
+          python scripts/train_and_package_champions.py --db-path /tmp/mil_runner_train.db --snapshot-path data/cloud_seed_snapshot.json.gz --push-to-render
           python -c '
           import json
-          with open("data/models/tournament_summary.json") as f:
-              data = json.load(f)
-          verdict = data.get("promotion_verdict", "UNKNOWN")
-          print(f"[CI-GATE] Model Promotion Verdict: {verdict}")
-          if verdict == "REJECTED_BELOW_BASELINE":
-              print("[CI-GATE] Machine candidates failed to exceed baseline Net Sharpe. Safe fallback to Deterministic Quality-Momentum baseline enforced.")
+          from pathlib import Path
+          m = json.loads(Path("data/models/champion_manifest.json").read_text(encoding="utf-8"))
+          st = m.get("status")
+          if st == "PROMOTED":
+              print("[ML-GATE] Outcome: artifact deployed (PROMOTED).")
+          else:
+              print(f"[ML-GATE] Outcome: evaluation completed, no model promoted ({st}). Live forecasts remain unavailable.")
           '
 
-      - name: Run Production Container Memory & Runtime Benchmark
-        run: |
-          python scripts/benchmark_runtime.py
-
-      - name: Upload Tournament & Benchmark Artifacts
+      - name: Upload Tournament Manifest Artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mil-tournament-and-benchmark-reports
           path: |
-            data/models/tournament_summary.json
-            data/benchmark_results.json
+            data/models/champion_manifest.json
           retention-days: 30
 
-      - name: Commit & Push Refreshed Cloud Snapshot
+      - name: Auto-Commit & Push Disabled During Overhaul
+        if: false
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/models/tournament_summary.json data/models/precomputed_forecasts.json 2>/dev/null || true
-          git diff --staged --quiet || (git commit -m "chore(data): autonomous EOD market & ML snapshot sync [skip ci]" && git push)
+          echo "Workflow auto-commit/push disabled during overhaul; push manually after review."

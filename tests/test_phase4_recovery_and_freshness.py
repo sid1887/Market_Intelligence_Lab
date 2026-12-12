@@ -675,6 +675,7 @@ def test_distiller_stats_does_not_recurse_with_missing_meta_and_existing_corpus(
 
 def test_copilot_usage_requires_auth_and_stream_error_emits_stable_code(monkeypatch, tmp_path: Path):
     from fastapi.testclient import TestClient
+    import pandas as pd
     import src.api.main as api_main
     import src.api.security as security_mod
 
@@ -710,6 +711,7 @@ def test_copilot_usage_requires_auth_and_stream_error_emits_stable_code(monkeypa
 def test_screener_latest_mv_validated_on_export_and_serve(monkeypatch, tmp_path: Path):
     import gzip
     from fastapi.testclient import TestClient
+    import pandas as pd
     import src.api.main as api_main
 
     db_path = tmp_path / "mv_truth.db"
@@ -774,6 +776,7 @@ def test_screener_latest_mv_validated_on_export_and_serve(monkeypatch, tmp_path:
 
 def test_copilot_second_turn_accepts_ui_history_metadata_on_stream_and_fallback(monkeypatch):
     from fastapi.testclient import TestClient
+    import pandas as pd
     import src.api.main as api_main
     import src.api.security as security_mod
 
@@ -838,6 +841,7 @@ def test_copilot_second_turn_accepts_ui_history_metadata_on_stream_and_fallback(
 
 def test_screener_coverage_preserved_across_paginated_filtered_and_empty_paths(monkeypatch, tmp_path: Path):
     from fastapi.testclient import TestClient
+    import pandas as pd
     import src.api.main as api_main
 
     db_path = tmp_path / "screener_cov.db"
@@ -921,6 +925,7 @@ def test_screener_coverage_preserved_across_paginated_filtered_and_empty_paths(m
 
 def test_screener_common_session_vs_latest_available_3_symbol_gate(monkeypatch, tmp_path: Path):
     from fastapi.testclient import TestClient
+    import pandas as pd
     import src.api.main as api_main
 
     db_path = tmp_path / "b1_b3_gate.db"
@@ -1073,8 +1078,8 @@ def test_ml_train_serve_parity_artifact_roundtrip_and_fail_closed_gates(tmp_path
                 """
                 INSERT INTO quant_factors_daily (
                     symbol, trading_date, close_cache, sma_20, sma_50, sma_200,
-                    ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, is_orphaned
-                ) VALUES (?, '2026-11-20', ?, ?, ?, ?, 0.005, ?, ?, 0.25, 0.25, 0)
+                    ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, rsi_14, is_orphaned
+                ) VALUES (?, '2026-11-20', ?, ?, ?, ?, 0.005, ?, ?, 0.25, 0.25, 55.0, 0)
                 """,
                 (sym, close_px, close_px * 0.98, close_px * 0.96, close_px * 0.92, 0.01 * (idx + 1), 0.02 * (idx + 1)),
             )
@@ -1848,3 +1853,1023 @@ def test_deterministic_baseline_cold_start_trial_ledger_and_calendar_fail_closed
     assert len(baseline_evals) == 3
     assert all(b["evaluation_valid"] is True and b["n_resolved_trades"] > 0 for b in baseline_evals)
     assert all("baseline_sharpe" in (r.get("hyperparameters") or {}) for r in res)
+
+
+def test_warmup_burn_in_rows_excluded_consistently_across_train_archive_and_serve(tmp_path: Path):
+    """
+    Verifies that indicator warm-up rows (burn_in_complete=0, sessions_available < 20, null rsi_14/sma_20/ret_20d)
+    are excluded from SQLite training, .milz archive training, and predict_for_symbol serving
+    rather than silently imputed with neutral defaults.
+    """
+    import pandas as pd
+    from src.quant.ml_trainer import WalkForwardMLTrainer
+    from src.storage.compression_engine import MilzArchiveEngine
+    from src.storage.database import DatabaseManager
+
+    db = DatabaseManager(str(tmp_path / "warmup.db"))
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=55)]
+    syms = ["TCS", "INFY", "WIPRO", "HCLTECH", "TECHM"]
+    milz_rows = []
+
+    with db.get_connection() as conn:
+        for sym in syms:
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, sym, f"INE000{sym}"),
+            )
+        # Newly listed symbol with only 10 sessions (burn_in_complete=0, null rsi_14/sma_20/ret_20d)
+        conn.execute(
+            """
+            INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+            VALUES ('NEWIPO', 'NEWIPO', 'INE000NEWIPO', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+            """
+        )
+        for i, dt in enumerate(dates):
+            tri_px = 25000.0 * (1.001 ** i)
+            conn.execute(
+                """
+                INSERT INTO index_daily (index_name, index_type, trading_date, open, high, low, close, source, retrieval_timestamp)
+                VALUES ('NIFTY 50', 'TRI', ?, ?, ?, ?, ?, 'NSE_INDEX', ?)
+                """,
+                (dt, tri_px, tri_px, tri_px, tri_px, f"{dt}T16:00:00Z"),
+            )
+            for s_idx, sym in enumerate(syms):
+                px = 1000.0 + s_idx * 50.0 + i
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        source, provenance_class, data_status
+                    ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 10000, 'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                    """,
+                    (sym, dt, px, px + 1, px - 1, px, px),
+                )
+                is_warmup = i < 20
+                conn.execute(
+                    """
+                    INSERT INTO quant_factors_daily (
+                        symbol, trading_date, close_cache, sessions_available, burn_in_complete,
+                        sma_20, sma_50, sma_200, ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, rsi_14, is_orphaned
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.002, ?, ?, 0.20, 0.20, ?, 0)
+                    """,
+                    (
+                        sym, dt, px, i + 1, 0 if is_warmup else 1,
+                        None if is_warmup else px * 0.99,
+                        px * 0.97, px * 0.95,
+                        0.01 * (s_idx + 1),
+                        None if is_warmup else 0.02 * (s_idx + 1),
+                        None if is_warmup else 55.0 + s_idx,
+                    ),
+                )
+                milz_rows.append({
+                    "symbol": sym, "trading_date": dt,
+                    "open": px, "high": px + 1.0, "low": px - 1.0, "close": px,
+                    "vwap": px, "volume": 10000, "trades_count": 100, "deliv_pct": 50.0,
+                })
+            # NEWIPO only exists in the last 10 sessions (all burn_in_complete=0)
+            if i >= len(dates) - 10:
+                px = 200.0 + i
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        source, provenance_class, data_status
+                    ) VALUES ('NEWIPO', ?, 'EQ', ?, ?, ?, ?, ?, 5000, 'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                    """,
+                    (dt, px, px + 1, px - 1, px, px),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO quant_factors_daily (
+                        symbol, trading_date, close_cache, sessions_available, burn_in_complete,
+                        sma_20, ret_20d, rsi_14, is_orphaned
+                    ) VALUES ('NEWIPO', ?, ?, ?, 0, NULL, NULL, NULL, 0)
+                    """,
+                    (dt, px, i - (len(dates) - 10) + 1),
+                )
+                milz_rows.append({
+                    "symbol": "NEWIPO", "trading_date": dt,
+                    "open": px, "high": px + 1.0, "low": px - 1.0, "close": px,
+                    "vwap": px, "volume": 5000, "trades_count": 50, "deliv_pct": 50.0,
+                })
+
+    arch_path = tmp_path / "warmup.milz"
+    MilzArchiveEngine(arch_path).write_archive(pd.DataFrame(milz_rows))
+
+    trainer_sql = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "s1.json"), archive_path=tmp_path / "none.milz", models_dir=tmp_path)
+    trainer_milz = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "s2.json"), archive_path=arch_path, models_dir=tmp_path)
+
+    df_sql = trainer_sql.extract_training_dataset(horizon_days=5, feature_set="base_8f")
+    df_milz = trainer_milz.extract_training_dataset(horizon_days=5, feature_set="base_8f")
+
+    # Warm-up dates (through 20th observation dates[19]) and NEWIPO must be excluded in both SQLite and .milz,
+    # while the 21st observation (dates[20]) must be included in both.
+    warmup_dates = set(dates[:20])
+    assert "NEWIPO" not in set(df_sql["symbol"])
+    assert "NEWIPO" not in set(df_milz["symbol"])
+    assert set(df_sql["trading_date"]).isdisjoint(warmup_dates)
+    assert set(df_milz["trading_date"]).isdisjoint(warmup_dates)
+    assert dates[20] in set(df_sql["trading_date"])
+    assert dates[20] in set(df_milz["trading_date"])
+
+    # Serving must also fail closed / refuse to predict for NEWIPO (only warm-up rows)
+    pred = trainer_sql.predict_for_symbol("NEWIPO")
+    assert pred.get("forecasts") == {} or pred.get("available") is False or "reason" in pred
+
+
+def test_physical_factors_daily_warmup_rank_and_three_way_parity(tmp_path: Path):
+    """
+    Verifies the physical factors_daily training branch computes ROW_NUMBER() over all verified
+    sessions BEFORE filtering null ret_20d/rsi_14:
+    - 20th session (index 19, null ret_20d/rsi_14) is excluded
+    - 21st session (index 20) is INCLUDED (not shifted to sess_rn=1 and discarded)
+    - First eligible session and feature values match quant_factors_daily and .milz, and serving
+      uses the same eligible population.
+    """
+    import pandas as pd
+    from src.quant.ml_trainer import FEATURE_COLUMNS_8, WalkForwardMLTrainer
+    from src.storage.compression_engine import MilzArchiveEngine
+    from src.storage.database import DatabaseManager
+
+    db = DatabaseManager(str(tmp_path / "phys_factors.db"))
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=55)]
+    syms = ["TCS", "INFY", "WIPRO", "HCLTECH", "TECHM"]
+    milz_rows = []
+
+    with db.get_connection() as conn:
+        for sym in syms + ["NEWIPO"]:
+            conn.execute(
+                """
+                INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+                VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+                """,
+                (sym, sym, f"INE000{sym}"),
+            )
+        for i, dt in enumerate(dates):
+            tri_px = 25000.0 * (1.001 ** i)
+            conn.execute(
+                """
+                INSERT INTO index_daily (index_name, index_type, trading_date, open, high, low, close, source, retrieval_timestamp)
+                VALUES ('NIFTY 50', 'TRI', ?, ?, ?, ?, ?, 'NSE_INDEX', ?)
+                """,
+                (dt, tri_px, tri_px, tri_px, tri_px, f"{dt}T16:00:00Z"),
+            )
+            for s_idx, sym in enumerate(syms):
+                px = 1000.0 * ((1.002 + 0.0005 * s_idx) ** i)
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        source, provenance_class, data_status
+                    ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 10000, 'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                    """,
+                    (sym, dt, px, px + 1, px - 1, px, px),
+                )
+                is_warmup = i < 20
+                conn.execute(
+                    """
+                    INSERT INTO quant_factors_daily (
+                        symbol, trading_date, close_cache, sessions_available, burn_in_complete,
+                        sma_20, sma_50, sma_200, ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, rsi_14, is_orphaned
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.002, ?, ?, 0.20, 0.20, ?, 0)
+                    """,
+                    (
+                        sym, dt, px, i + 1, 0 if is_warmup else 1,
+                        None if is_warmup else px * 0.99,
+                        px * 0.97, px * 0.95,
+                        0.01 * (s_idx + 1),
+                        None if is_warmup else 0.02 * (s_idx + 1),
+                        None if is_warmup else 55.0 + s_idx,
+                    ),
+                )
+                milz_rows.append({
+                    "symbol": sym, "trading_date": dt,
+                    "open": px, "high": px + 1.0, "low": px - 1.0, "close": px,
+                    "vwap": px, "volume": 10000, "trades_count": 100, "deliv_pct": 50.0,
+                })
+            if i >= len(dates) - 10:
+                px = 200.0 + i
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        source, provenance_class, data_status
+                    ) VALUES ('NEWIPO', ?, 'EQ', ?, ?, ?, ?, ?, 5000, 'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                    """,
+                    (dt, px, px + 1, px - 1, px, px),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO quant_factors_daily (
+                        symbol, trading_date, close_cache, sessions_available, burn_in_complete,
+                        sma_20, ret_20d, rsi_14, is_orphaned
+                    ) VALUES ('NEWIPO', ?, ?, ?, 0, NULL, NULL, NULL, 0)
+                    """,
+                    (dt, px, i - (len(dates) - 10) + 1),
+                )
+
+    arch_path = tmp_path / "phys_parity.milz"
+    MilzArchiveEngine(arch_path).write_archive(pd.DataFrame(milz_rows))
+
+    # 1. Extract from quant_factors_daily and .milz first
+    trainer_qf = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "s_qf.json"), archive_path=tmp_path / "none.milz", models_dir=tmp_path)
+    trainer_milz = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "s_mz.json"), archive_path=arch_path, models_dir=tmp_path)
+    df_qf = trainer_qf.extract_training_dataset(horizon_days=5, feature_set="base_8f")
+    df_mz = trainer_milz.extract_training_dataset(horizon_days=5, feature_set="base_8f")
+
+    # 2. Replace factors_daily VIEW with a real physical factors_daily TABLE (>= 100 rows)
+    with db.get_connection() as conn:
+        conn.execute("DROP VIEW IF EXISTS factors_daily")
+        conn.execute("""
+            CREATE TABLE factors_daily (
+                symbol TEXT NOT NULL,
+                trading_date TEXT NOT NULL,
+                close REAL,
+                sma_50 REAL,
+                sma_200 REAL,
+                ret_20d REAL,
+                ret_5d REAL,
+                momentum_1y REAL,
+                volatility_20d REAL,
+                rsi_14 REAL,
+                PRIMARY KEY (symbol, trading_date)
+            )
+        """)
+        conn.execute("""
+            INSERT INTO factors_daily (symbol, trading_date, close, sma_50, sma_200, ret_20d, ret_5d, momentum_1y, volatility_20d, rsi_14)
+            SELECT symbol, trading_date, close_cache, sma_50, sma_200, ret_20d, ret_5d, ret_20d * 3.0,
+                   COALESCE(vol_20d_annualized / 15.87, volatility_annualized / 15.87), rsi_14
+            FROM quant_factors_daily
+        """)
+        conn.commit()
+
+    df_phys = trainer_qf.extract_training_dataset(horizon_days=5, feature_set="base_8f")
+
+    # Verify 20th session excluded, 21st session included, and exact population parity across all 3 paths
+    assert dates[19] not in set(df_phys["trading_date"])
+    assert dates[20] in set(df_phys["trading_date"])
+    assert min(df_phys["trading_date"]) == dates[20]
+    assert min(df_qf["trading_date"]) == dates[20]
+    assert min(df_mz["trading_date"]) == dates[20]
+    assert "NEWIPO" not in set(df_phys["symbol"])
+
+    keys_phys = set(zip(df_phys["symbol"], df_phys["trading_date"]))
+    keys_qf = set(zip(df_qf["symbol"], df_qf["trading_date"]))
+    keys_mz = set(zip(df_mz["symbol"], df_mz["trading_date"]))
+    assert keys_phys == keys_qf == keys_mz
+
+    # Feature values on the 21st session (dates[20]) match between physical factors_daily and quant_factors_daily
+    p20 = df_phys[df_phys["trading_date"] == dates[20]].sort_values("symbol").reset_index(drop=True)
+    q20 = df_qf[df_qf["trading_date"] == dates[20]].sort_values("symbol").reset_index(drop=True)
+    for col in FEATURE_COLUMNS_8:
+        assert (p20[col] - q20[col]).abs().max() < 1e-6
+
+    # Serving refuses NEWIPO (warm-up only) using the same eligible population
+    pred_newipo = trainer_qf.predict_for_symbol("NEWIPO")
+    assert pred_newipo.get("forecasts") == {} or pred_newipo.get("available") is False or "reason" in pred_newipo
+
+
+def test_workstream_c_shap_canonical_contract_and_d_copilot_no_fabricated_defaults(monkeypatch, tmp_path: Path):
+    """
+    Verifies Workstream C & D contracts:
+    1. /api/v1/ml/forecast/{symbol}/shap routes through WalkForwardMLTrainer.predict_for_symbol
+       and fails closed (forecast=None, valid=False) when no verified champion artifact exists.
+    2. Copilot deliberate_json never fabricates conviction_score=75 or target/stop-loss defaults
+       when ml_forecast and forecast_20d are unavailable.
+    """
+    import asyncio
+    from fastapi.testclient import TestClient
+    import pandas as pd
+    import src.api.main as api_main
+    import src.api.utils as api_utils
+    import src.copilot.deliberation as delib_mod
+    from src.storage.database import DatabaseManager
+
+    db_path = tmp_path / "cd_contract.db"
+    db = DatabaseManager(str(db_path))
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(api_main, "db_manager", db)
+
+    client = TestClient(api_main.app)
+    r_shap = client.get("/api/v1/ml/forecast/TCS/shap")
+    assert r_shap.status_code == 200
+    body = r_shap.json()
+    assert body["valid"] is False
+    assert body["forecast"] is None
+
+    # Workstream D: deliberate_json with empty/unavailable forecast must not fabricate 75 / 1.05x / 0.95x
+    class _StubBridge:
+        def get_stock_fundamentals(self, sym): return {"current_price": 100.0, "fundamentals": {}, "technicals": {}}
+        def get_historical_drawdown_telemetry(self, sym): return {}
+        def get_ml_champion_forecast(self, sym): return {"valid": False, "status": "UNAVAILABLE", "reason": "ARTIFACT_MISSING"}
+        def get_forecast_bounds(self, sym): return {}
+
+    monkeypatch.setattr(delib_mod, "is_live_llm_configured", lambda: False)
+    engine = delib_mod.MultiAgentDeliberationEngine(bridge=_StubBridge())
+    engine.db = db
+    monkeypatch.setattr(
+        engine,
+        "_build_grounded_context",
+        lambda syms, ctx_ov=None: {
+            "symbol": "TCS",
+            "symbols": ["TCS"],
+            "stocks": {
+                "TCS": {
+                    "symbol": "TCS",
+                    "current_price": 100.0,
+                    "ml_forecast": {"valid": False, "status": "UNAVAILABLE"},
+                    "forecast_20d": {},
+                    "fundamentals": {},
+                    "technicals": {},
+                }
+            },
+            "current_price": 100.0,
+            "ml_forecast": {"valid": False, "status": "UNAVAILABLE"},
+            "forecast_20d": {},
+            "fundamentals": {},
+            "technicals": {},
+            "global_coverage": {"active_universe_count": 1153, "same_session_verified_count": 123},
+        },
+    )
+    out = asyncio.run(engine.deliberate_json("What is the outlook for TCS?", "TCS"))
+    assert out["result"]["conviction_score"] is None
+    assert out["result"]["target_price"] is None
+    assert out["result"]["stop_loss"] is None
+
+
+def test_workstream_f_tearsheet_provenance_and_j_e2e_cockpit_flow(monkeypatch, tmp_path: Path):
+    """
+    Workstream F + J thin E2E gate:
+    1. Tearsheet exposes latest_ohlcv.price_source, quote_type='EOD', price_basis, verification_status,
+       and fundamentals_provenance (OBSERVED_FACTORS vs COMPUTED_FROM_ANNUAL + period/filing date).
+    2. Thin E2E flow: screener -> stock tearsheet -> ML forecast (fail-closed) -> backtest presets -> Copilot deliberate.
+    """
+    import pandas as pd
+    from fastapi.testclient import TestClient
+    import pandas as pd
+    import src.api.main as api_main
+    import src.api.routes_market as routes_market
+    import src.api.utils as api_utils
+    import src.copilot.deliberation as delib_mod
+
+    db_path = tmp_path / "e2e_flow.db"
+    db = DatabaseManager(str(db_path))
+    dates = pd.bdate_range("2026-08-01", periods=65).strftime("%Y-%m-%d").tolist()
+
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+            VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+            """
+        )
+        for idx, dt in enumerate(dates):
+            px = 3900.0 + idx * 2.0
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    source, provenance_class, data_status
+                ) VALUES (
+                    'TCS', ?, 'EQ', ?, ?, ?, ?, ?, 100000,
+                    'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+                )
+                """,
+                (dt, px, px + 5.0, px - 5.0, px, px),
+            )
+            conn.execute(
+                """
+                INSERT INTO quant_factors_daily (
+                    symbol, trading_date, close_cache, sma_20, sma_50, sma_200,
+                    ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, rsi_14, is_orphaned
+                ) VALUES (?, ?, ?, ?, ?, ?, 0.002, 0.01, 0.03, 0.20, 0.20, 55.0, 0)
+                """,
+                ("TCS", dt, px, px * 0.99, px * 0.97, px * 0.94),
+            )
+        conn.execute(
+            """
+            INSERT INTO financial_statements_annual (
+                symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at
+            ) VALUES ('TCS', '2026-03-31', '2026-05-15', 1, 10000.0, 2500.0, 1800.0, 50.0, 200.0, 9000.0, 'https://nseindia.com/annual', '2026-05-15T00:00:00Z')
+            """
+        )
+
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(routes_market, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(routes_market, "sync_yfinance_history_for_symbol", lambda sym: [])
+    monkeypatch.setattr(delib_mod, "is_live_llm_configured", lambda: False)
+    api_main._screener_snapshot_cache = None
+
+    def _override_conn():
+        with db.connection_scope(read_only=True) as c:
+            yield c
+
+    api_main.app.dependency_overrides[routes_market.get_db_connection] = _override_conn
+    client = TestClient(api_main.app)
+    try:
+        # 1. Screener load
+        r_scr = client.get("/api/v1/screener")
+        assert r_scr.status_code == 200
+        assert [r["symbol"] for r in r_scr.json()["results"]] == ["TCS"]
+
+        # 2. Stock tearsheet provenance
+        r_ts = client.get("/api/v1/stocks/TCS/tearsheet")
+        assert r_ts.status_code == 200
+        ts = r_ts.json()
+        assert ts["latest_ohlcv"]["price_source"] == "NSE_BHAVCOPY_ARCHIVE"
+        assert ts["latest_ohlcv"]["quote_type"] == "EOD"
+        assert ts["latest_ohlcv"]["price_basis"] == "RAW_EXCHANGE"
+        assert ts["latest_ohlcv"]["provenance_class"] == "EXCHANGE_OFFICIAL"
+        assert ts["latest_ohlcv"]["data_status"] == "final_settled"
+        assert ts["fundamentals_provenance"]["basis"] == "COMPUTED_FROM_ANNUAL"
+        assert ts["fundamentals_provenance"]["period_end_date"] == "2026-03-31"
+        assert ts["fundamentals_provenance"]["filing_date"] == "2026-05-15"
+
+        # 3. ML forecast fail-closed (no promoted champion)
+        r_ml = client.get("/api/v1/ml/forecast/TCS")
+        assert r_ml.status_code == 200
+        assert r_ml.json()["valid"] is False
+
+        # 4. Backtest presets read-only GET
+        r_bt = client.get("/api/v1/backtest/presets")
+        assert r_bt.status_code == 200
+
+        # 5. Copilot drawer payload without fabricated defaults
+        r_cop = client.post(
+            "/api/v1/copilot/deliberate",
+            json={"symbol": "TCS", "prompt": "Summarize TCS price and fundamentals", "history": []},
+        )
+        assert r_cop.status_code == 200
+        cop = r_cop.json()
+        assert cop["status"] == "Analysis complete."
+        assert cop["result"]["conviction_score"] is None
+        assert cop["result"]["target_price"] is None
+    finally:
+        api_main.app.dependency_overrides.pop(routes_market.get_db_connection, None)
+
+
+def test_workstream_c_train_and_package_champions_and_d_intents(monkeypatch, tmp_path: Path):
+    """
+    Workstream C + D gate:
+    1. scripts.train_and_package_champions.run_and_verify() produces champion_manifest.json,
+       keeps unpromoted horizons fail-closed as NOT_PROMOTED, and verifies SHA-256 on promoted artifacts.
+    2. Copilot intent routing handles COMPARE (with 1 missing symbol) and prompt-override guards
+       without fabricating missing symbol prices.
+    """
+    import joblib
+    import pandas as pd
+    from sklearn.linear_model import Ridge
+    from scripts.train_and_package_champions import run_and_verify
+    from src.quant.ml_trainer import FEATURE_COLUMNS_8, FEATURE_SCHEMA_VERSION, _compute_file_sha256
+    import src.copilot.deliberation as delib_mod
+
+    db_path = tmp_path / "pkg_test.db"
+    models_dir = tmp_path / "models"
+    db = DatabaseManager(str(db_path))
+    dates = pd.bdate_range("2026-08-01", periods=30).strftime("%Y-%m-%d").tolist()
+
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+            VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-11-20')
+            """
+        )
+        for idx, dt in enumerate(dates):
+            px = 3900.0 + idx
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    source, provenance_class, data_status
+                ) VALUES (
+                    'TCS', ?, 'EQ', ?, ?, ?, ?, ?, 100000,
+                    'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+                )
+                """,
+                (dt, px, px + 5.0, px - 5.0, px, px),
+            )
+            conn.execute(
+                """
+                INSERT INTO quant_factors_daily (
+                    symbol, trading_date, close_cache, sma_20, sma_50, sma_200,
+                    ret_1d, ret_5d, ret_20d, vol_20d_annualized, volatility_annualized, rsi_14, is_orphaned
+                ) VALUES ('TCS', ?, ?, ?, ?, ?, 0.002, 0.01, 0.02, 0.20, 0.20, 55.0, 0)
+                """,
+                (dt, px, px, px, px),
+            )
+
+    # 1. Missing NIFTY 50 TRI benchmark fails closed BEFORE training as INSUFFICIENT_DATA
+    manifest_insuff = run_and_verify(db_path=str(db_path), models_dir=str(models_dir), horizons=[5, 20], archive_path=tmp_path / "none.milz")
+    assert manifest_insuff["status"] == "INSUFFICIENT_DATA"
+    assert manifest_insuff["reason"] == "MISSING_NIFTY_50_TRI_BENCHMARK"
+    assert manifest_insuff["data_provenance"]["verified_symbol_count"] == 1
+    assert manifest_insuff["data_provenance"]["nifty50_tri_count"] == 0
+
+    # Seed NIFTY 50 TRI, then insufficient history fails closed as NOT_PROMOTED
+    with db.write_transaction() as conn:
+        for idx, dt in enumerate(dates):
+            tri = 25000.0 + idx * 10.0
+            conn.execute(
+                "INSERT INTO index_daily (index_name, index_type, trading_date, open, high, low, close, source, retrieval_timestamp) VALUES ('NIFTY 50', 'TRI', ?, ?, ?, ?, ?, 'NSE_INDEX', ?)",
+                (dt, tri, tri, tri, tri, f"{dt}T16:00:00Z"),
+            )
+
+    manifest_fail = run_and_verify(db_path=str(db_path), models_dir=str(models_dir), horizons=[5, 20], archive_path=tmp_path / "none.milz")
+    assert manifest_fail["status"] == "NOT_PROMOTED"
+    assert manifest_fail["horizons"]["5D"]["promoted"] is False
+    assert manifest_fail["horizons"]["5D"]["status"] == "NOT_PROMOTED"
+    assert manifest_fail["horizons"]["20D"]["promoted"] is False
+
+    # 2. When a promoted champion artifact & matching sha256 exist, manifest verifies checksum cleanly
+    models_dir.mkdir(parents=True, exist_ok=True)
+    art_20 = models_dir / "ml_champion_20d.joblib"
+    joblib.dump({"model": Ridge().fit([[0.5] * 8], [0.01]), "feature_cols": list(FEATURE_COLUMNS_8), "feature_schema_version": FEATURE_SCHEMA_VERSION}, art_20)
+    sha_20 = _compute_file_sha256(art_20)
+    (models_dir / "ml_champion_20d.sha256").write_text(sha_20, encoding="utf-8")
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO ml_training_runs (
+                run_id, trained_at, model_family, horizon_days, train_start_date, train_end_date,
+                total_samples, unique_symbols, oos_ic_mean, oos_rank_ic_mean, oos_ic_ir,
+                oos_hit_rate_pct, top_decile_spread_bps, feature_weights_json, hyperparameters_json, is_champion
+            ) VALUES (
+                'run_pkg_20d', '2026-11-20T00:00:00Z', 'Ridge', 20, '2026-08-01', '2026-11-20',
+                120, 10, 0.03, 0.04, 0.9, 56.0, 120.0, '{}', '{"promotion_verdict": "PROMOTED"}', 1
+            )
+            """
+        )
+
+    # Patch run_training_tournament to keep our seeded promoted row intact while testing packaging verification
+    from src.quant.ml_trainer import WalkForwardMLTrainer
+    monkeypatch.setattr(WalkForwardMLTrainer, "run_training_tournament", lambda self, horizons=None: {"status": "COMPLETED"})
+    manifest_ok = run_and_verify(db_path=str(db_path), models_dir=str(models_dir), horizons=[20], archive_path=tmp_path / "none.milz")
+    assert manifest_ok["horizons"]["20D"]["promoted"] is True
+    assert manifest_ok["horizons"]["20D"]["status"] == "PROMOTED"
+    assert manifest_ok["horizons"]["20D"]["sha256"] == sha_20
+    assert (models_dir / "champion_manifest.json").exists()
+
+    # 2b. Test authenticated Render artifact transfer (/api/v1/internal/sync-champion-artifacts)
+    from fastapi.testclient import TestClient
+    import pandas as pd
+    import src.api.main as api_main
+    import src.api.routes_internal as routes_internal
+    from scripts.train_and_package_champions import build_sync_payload
+
+    render_db_path = tmp_path / "render_live.db"
+    render_db = DatabaseManager(str(render_db_path))
+    render_models_dir = tmp_path / "render_models"
+
+    monkeypatch.setenv("MIL_INTERNAL_SYNC_SECRET", "test-internal-sync-secret")
+    monkeypatch.delenv("MIL_ARTIFACT_SYNC_SECRET", raising=False)
+    monkeypatch.setenv("MIL_MODELS_DIR", str(render_models_dir))
+    monkeypatch.setattr(routes_internal, "DATABASE_PATH", str(render_db_path))
+
+    sync_payload = build_sync_payload(db, models_dir, manifest_ok)
+    assert len(sync_payload["artifacts"]) == 1
+
+    client = TestClient(api_main.app)
+
+    # Unset MIL_ARTIFACT_SYNC_SECRET must fail closed (401) even if MIL_INTERNAL_SYNC_SECRET is set
+    assert client.post(
+        "/api/v1/internal/sync-champion-artifacts",
+        json=sync_payload,
+        headers={"X-Internal-Token": "test-internal-sync-secret"},
+    ).status_code == 401
+
+    # Configure dedicated MIL_ARTIFACT_SYNC_SECRET; broader MIL_INTERNAL_SYNC_SECRET must be rejected (401)
+    monkeypatch.setenv("MIL_ARTIFACT_SYNC_SECRET", "dedicated-artifact-secret")
+    assert client.post(
+        "/api/v1/internal/sync-champion-artifacts",
+        json=sync_payload,
+        headers={"X-Internal-Token": "test-internal-sync-secret"},
+    ).status_code == 401
+
+    # Tampered checksum must fail closed (400) and leave render_models_dir empty
+    bad_payload = json.loads(json.dumps(sync_payload))
+    bad_payload["artifacts"][0]["sha256"] = "0" * 64
+    r_bad = client.post(
+        "/api/v1/internal/sync-champion-artifacts",
+        json=bad_payload,
+        headers={"X-Artifact-Sync-Secret": "dedicated-artifact-secret"},
+    )
+    assert r_bad.status_code == 400
+    assert not (render_models_dir / "ml_champion_20d.joblib").exists()
+
+    # Unsupported horizon (15D) rejected (400)
+    bad_h = json.loads(json.dumps(sync_payload))
+    bad_h["artifacts"][0]["horizon_days"] = 15
+    assert client.post("/api/v1/internal/sync-champion-artifacts", json=bad_h, headers={"X-Artifact-Sync-Secret": "dedicated-artifact-secret"}).status_code == 400
+
+    # Oversized total payload (> MAX_TOTAL_ARTIFACT_B64_CHARS) rejected (413)
+    monkeypatch.setattr(routes_internal, "MAX_TOTAL_ARTIFACT_B64_CHARS", 10)
+    assert client.post("/api/v1/internal/sync-champion-artifacts", json=sync_payload, headers={"X-Artifact-Sync-Secret": "dedicated-artifact-secret"}).status_code == 413
+    monkeypatch.setattr(routes_internal, "MAX_TOTAL_ARTIFACT_B64_CHARS", 70_000_000)
+
+    # Corrupt non-joblib bytes with matching SHA-256 rejected (400)
+    import base64
+    import hashlib
+    corrupt_bytes = b"not a joblib pickle"
+    corrupt_payload = json.loads(json.dumps(sync_payload))
+    corrupt_payload["artifacts"][0]["artifact_b64"] = base64.b64encode(corrupt_bytes).decode("ascii")
+    corrupt_payload["artifacts"][0]["sha256"] = hashlib.sha256(corrupt_bytes).hexdigest()
+    corrupt_payload["manifest"]["horizons"]["20D"]["sha256"] = corrupt_payload["artifacts"][0]["sha256"]
+    assert client.post("/api/v1/internal/sync-champion-artifacts", json=corrupt_payload, headers={"X-Artifact-Sync-Secret": "dedicated-artifact-secret"}).status_code == 400
+    assert not (render_models_dir / "ml_champion_20d.joblib").exists()
+
+    # Manifest status != PROMOTED or artifact-set mismatch rejected (400)
+    bad_man = json.loads(json.dumps(sync_payload))
+    bad_man["manifest"]["status"] = "NOT_PROMOTED"
+    assert client.post("/api/v1/internal/sync-champion-artifacts", json=bad_man, headers={"X-Artifact-Sync-Secret": "dedicated-artifact-secret"}).status_code == 400
+
+    # DB write failure when NO prior artifact exists unlinks staged files cleanly
+    from contextlib import contextmanager
+    orig_db_cls = routes_internal.DatabaseManager
+
+    class _FailingWriteDB(orig_db_cls):
+        @contextmanager
+        def write_transaction(self):
+            raise RuntimeError("simulated DB failure")
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(routes_internal, "DatabaseManager", _FailingWriteDB)
+    r_dbfail_empty = client.post(
+        "/api/v1/internal/sync-champion-artifacts",
+        json=sync_payload,
+        headers={"X-Artifact-Sync-Secret": "dedicated-artifact-secret"},
+    )
+    assert r_dbfail_empty.status_code == 500
+    assert not (render_models_dir / "ml_champion_20d.joblib").exists()
+    assert not (render_models_dir / "ml_champion_20d.sha256").exists()
+    assert not (render_models_dir / "champion_manifest.json").exists()
+    monkeypatch.setattr(routes_internal, "DatabaseManager", orig_db_cls)
+
+    # Valid transfer via push_artifacts_to_render against mock HTTP receiver
+    from scripts.train_and_package_champions import push_artifacts_to_render
+    r_ok_json = push_artifacts_to_render(
+        sync_payload,
+        render_url="http://testserver",
+        artifact_sync_token="dedicated-artifact-secret",
+        client=client,
+    )
+    assert r_ok_json["synced_horizons"] == ["20D"]
+    assert (render_models_dir / "ml_champion_20d.joblib").exists()
+    assert (render_models_dir / "ml_champion_20d.sha256").read_text(encoding="utf-8").strip() == sha_20
+    assert (render_models_dir / "champion_manifest.json").exists()
+    with render_db.connection_scope(read_only=True) as conn:
+        row = conn.execute("SELECT run_id, is_champion FROM ml_training_runs WHERE horizon_days = 20 AND is_champion = 1").fetchone()
+        assert row is not None and row["run_id"] == "run_pkg_20d"
+
+    # Partial previous artifacts (20D existed, 5D did not) + post-commit cache-invalidation failure:
+    # Must roll back BOTH filesystem (restore 20D, unlink 5D) AND DB ml_training_runs!
+    art_5_new = models_dir / "ml_champion_5d_new.joblib"
+    joblib.dump({"model": Ridge().fit([[0.3] * 8], [0.02]), "feature_cols": list(FEATURE_COLUMNS_8), "feature_schema_version": FEATURE_SCHEMA_VERSION}, art_5_new)
+    sha_5_new = _compute_file_sha256(art_5_new)
+    art_20_v2 = models_dir / "ml_champion_20d_v2.joblib"
+    joblib.dump({"model": Ridge().fit([[0.2] * 8], [0.05]), "feature_cols": list(FEATURE_COLUMNS_8), "feature_schema_version": FEATURE_SCHEMA_VERSION}, art_20_v2)
+    sha_20_v2 = _compute_file_sha256(art_20_v2)
+
+    partial_payload = json.loads(json.dumps(sync_payload))
+    partial_payload["artifacts"][0]["run_id"] = "run_pkg_20d_v2"
+    partial_payload["artifacts"][0]["artifact_b64"] = base64.b64encode(art_20_v2.read_bytes()).decode("ascii")
+    partial_payload["artifacts"][0]["sha256"] = sha_20_v2
+    partial_payload["manifest"]["horizons"]["20D"]["run_id"] = "run_pkg_20d_v2"
+    partial_payload["manifest"]["horizons"]["20D"]["sha256"] = sha_20_v2
+    item_5d = json.loads(json.dumps(partial_payload["artifacts"][0]))
+    item_5d["horizon_days"] = 5
+    item_5d["run_id"] = "run_pkg_5d_new"
+    item_5d["artifact_b64"] = base64.b64encode(art_5_new.read_bytes()).decode("ascii")
+    item_5d["sha256"] = sha_5_new
+    partial_payload["artifacts"].append(item_5d)
+    partial_payload["manifest"]["horizons"]["5D"] = {
+        "promoted": True,
+        "status": "PROMOTED",
+        "run_id": "run_pkg_5d_new",
+        "artifact": "ml_champion_5d.joblib",
+        "sha256": sha_5_new,
+    }
+
+    import src.quant.ml_trainer as ml_mod
+    monkeypatch.setattr(ml_mod, "invalidate_forecast_cache", lambda: (_ for _ in ()).throw(RuntimeError("cache invalidation failed")))
+    r_post_fail = client.post(
+        "/api/v1/internal/sync-champion-artifacts",
+        json=partial_payload,
+        headers={"X-Artifact-Sync-Secret": "dedicated-artifact-secret"},
+    )
+    assert r_post_fail.status_code == 500
+    assert (render_models_dir / "ml_champion_20d.sha256").read_text(encoding="utf-8").strip() == sha_20
+    assert not (render_models_dir / "ml_champion_5d.joblib").exists()
+    assert not (render_models_dir / "ml_champion_5d.sha256").exists()
+    assert json.loads((render_models_dir / "champion_manifest.json").read_text(encoding="utf-8"))["horizons"]["20D"]["run_id"] == "run_pkg_20d"
+    with render_db.connection_scope(read_only=True) as conn:
+        r20 = conn.execute("SELECT run_id, is_champion FROM ml_training_runs WHERE horizon_days = 20 AND is_champion = 1").fetchone()
+        r5 = conn.execute("SELECT COUNT(*) FROM ml_training_runs WHERE horizon_days = 5").fetchone()[0]
+        assert r20 is not None and r20["run_id"] == "run_pkg_20d"
+        assert r5 == 0
+    monkeypatch.setattr(ml_mod, "invalidate_forecast_cache", lambda: None)
+
+    # Render-side WalkForwardMLTrainer loads the transferred artifact cleanly
+    render_trainer = WalkForwardMLTrainer(render_db, archive_path=tmp_path / "none.milz")
+    assert render_trainer.models_dir == render_models_dir
+    assert render_trainer._load_verified_champion_artifact(20) is not None
+
+    # 2c. Clean-runner simulation hydrating committed cloud_seed_snapshot.json.gz into fresh DB
+    snap_path = Path("data/cloud_seed_snapshot.json.gz")
+    if snap_path.exists():
+        clean_db = tmp_path / "clean_runner_snap.db"
+        clean_models = tmp_path / "clean_runner_models"
+        snap_manifest = run_and_verify(
+            db_path=str(clean_db),
+            models_dir=str(clean_models),
+            horizons=[5, 20, 60],
+            archive_path=tmp_path / "none.milz",
+            snapshot_path=str(snap_path),
+        )
+        assert snap_manifest["status"] in ("INSUFFICIENT_DATA", "NOT_PROMOTED")
+        assert snap_manifest["data_provenance"]["source"] == "HYDRATED_SNAPSHOT"
+        assert not (clean_models / "ml_champion_20d.joblib").exists()
+
+    # 3. Copilot COMPARE intent with 1 valid symbol + 1 missing symbol does not fabricate missing symbol price
+    monkeypatch.setattr(delib_mod, "is_live_llm_configured", lambda: False)
+    engine = delib_mod.MultiAgentDeliberationEngine(db)
+    assert engine._classify_intent("Compare TCS vs MISSINGXYZ", ["TCS", "MISSINGXYZ"]) == "COMPARE"
+    ctx = engine._build_grounded_context(["TCS", "MISSINGXYZ"])
+    assert ctx["stocks"]["TCS"]["current_price"] is not None
+    assert ctx["stocks"].get("MISSINGXYZ", {}).get("current_price") is None
+
+
+def test_workstream_b_g_pit_fundamentals_and_watchlist_coverage(monkeypatch, tmp_path: Path):
+    """
+    Workstream B + G PIT & Coverage gate:
+    1. Future annual filing (filing_date='2026-05-15') must NOT leak into an earlier
+       '2026-01-15' FactorScreener query or Stock Tearsheet annual fallback.
+    2. Inactive watchlist symbols (is_active=0 in user_watchlists) can appear as screener
+       candidates when include_watchlists=True while active_universe_count and
+       same_session_verified_count strictly count active EQ securities.
+    """
+    from fastapi.testclient import TestClient
+    import pandas as pd
+    import src.api.main as api_main
+    import src.api.routes_market as routes_market
+    import src.api.utils as api_utils
+    from src.quant.screener import FactorScreener
+
+    db_path = tmp_path / "pit_screener.db"
+    db = DatabaseManager(str(db_path))
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+            VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-15')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at)
+            VALUES ('OLDWATCH', 'Old Watch Ltd', 'INE000OLD001', 'IT Services', 'IT', 'Technology', 0, 'EQ', '2026-01-15')
+            """
+        )
+        conn.execute(
+            "INSERT INTO user_watchlists (symbol, company_name, sector, target_price, stop_loss, notes, added_date) VALUES ('OLDWATCH', 'Old Watch Ltd', 'IT', 500.0, 400.0, 'Legacy', '2026-01-15')"
+        )
+        for sym, px in (("TCS", 3900.0), ("OLDWATCH", 450.0)):
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    source, provenance_class, data_status
+                ) VALUES (
+                    ?, '2026-01-15', 'EQ', ?, ?, ?, ?, ?, 100000,
+                    'RAW_EXCHANGE', 0, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled'
+                )
+                """,
+                (sym, px, px + 5.0, px - 5.0, px, px),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, ret_20d, is_orphaned) VALUES (?, '2026-01-15', ?, 0.01, NULL, 0)",
+                (sym, px),
+            )
+        # Prior statement (filed 2025-05-15 -> ROE = 10.0%) and FUTURE statement (filed 2026-05-15 -> ROE = 25.0%)
+        conn.execute(
+            """
+            INSERT INTO financial_statements_annual (
+                symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at
+            ) VALUES ('TCS', '2025-03-31', '2025-05-15', 1, 10000.0, 1500.0, 1000.0, 30.0, 100.0, 10000.0, 'https://nseindia.com/fy25', '2025-05-15T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO financial_statements_annual (
+                symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at
+            ) VALUES ('TCS', '2026-03-31', '2026-05-15', 1, 10000.0, 3000.0, 2500.0, 75.0, 100.0, 10000.0, 'https://nseindia.com/fy26', '2026-05-15T00:00:00Z')
+            """
+        )
+
+    screener = FactorScreener(db)
+    df_pit = screener.screen(as_of_date="2026-01-15", limit=10, include_watchlists=True)
+    tcs_row = df_pit[df_pit["symbol"] == "TCS"].iloc[0]
+    assert abs(float(tcs_row["roe_pct"]) - 10.0) < 1e-6  # Must NOT leak 25.0 from 2026-05-15 filing
+    assert pd.isna(tcs_row["ret_5d"])  # Must NOT fabricate 0.0
+    assert pd.isna(tcs_row["ret_20d"])  # Must NOT fabricate 0.0 or ret_1d * 20
+    assert pd.isna(tcs_row["volatility_annualized"])  # Must NOT fabricate 0.20
+    assert pd.isna(tcs_row["rsi_14"])  # Must NOT fabricate 50.0
+    assert set(df_pit["symbol"]) == {"TCS", "OLDWATCH"}
+
+    # C-01: with db.get_connection() as conn: deterministically closes connection on exit
+    import sqlite3 as _sqlite3
+    with db.get_connection() as c_test:
+        c_test.execute("SELECT 1").fetchone()
+    try:
+        c_test.execute("SELECT 1")
+        raise AssertionError("Expected ProgrammingError on closed SQLite connection")
+    except _sqlite3.ProgrammingError:
+        pass
+
+    # Seed a sector-imputed row on TCS (by adding is_sector_imputed column) -> must be ignored by screener & tearsheet
+    with db.write_transaction() as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(financial_statements_annual)").fetchall()}
+        if "is_sector_imputed" not in cols:
+            conn.execute("ALTER TABLE financial_statements_annual ADD COLUMN is_sector_imputed INTEGER DEFAULT 0")
+        conn.execute(
+            """
+            INSERT INTO financial_statements_annual (
+                symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at, is_sector_imputed
+            ) VALUES ('TCS', '2026-01-10', '2026-01-10', 0, 2000.0, 400.0, 9999.0, 10.0, 50.0, 10000.0, 'imputed', '2026-01-10T00:00:00Z', 1)
+            """
+        )
+    df_pit2 = screener.screen(as_of_date="2026-01-15", limit=10, include_watchlists=True)
+    assert abs(float(df_pit2[df_pit2["symbol"] == "TCS"].iloc[0]["roe_pct"]) - 10.0) < 1e-6
+
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(routes_market, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(routes_market, "sync_yfinance_history_for_symbol", lambda sym: [])
+    api_main._screener_snapshot_cache = None
+
+    def _override_conn():
+        with db.connection_scope(read_only=True) as c:
+            yield c
+
+    api_main.app.dependency_overrides[routes_market.get_db_connection] = _override_conn
+    client = TestClient(api_main.app)
+    try:
+        r_scr = client.get("/api/v1/screener")
+        assert r_scr.status_code == 200
+        scr = r_scr.json()
+        assert scr["active_universe_count"] == 1
+        assert scr["same_session_verified_count"] == 1
+        assert scr["total_candidates"] == 2  # TCS + inactive watchlist symbol OLDWATCH
+
+        r_ts = client.get("/api/v1/stocks/TCS/tearsheet")
+        assert r_ts.status_code == 200
+        ts = r_ts.json()
+        assert abs(float(ts["fundamentals"]["roe_pct"]) - 10.0) < 1e-6
+        assert ts["fundamentals_provenance"]["period_end_date"] == "2025-03-31"
+        assert ts["fundamentals_provenance"]["filing_date"] == "2025-05-15"
+
+        # C-05: /api/v1/internal/sync updates extended factor columns & clears stale screener_latest_mv
+        import src.api.routes_internal as routes_internal
+        monkeypatch.setenv("MIL_INTERNAL_SYNC_SECRET", "test-sync-secret")
+        monkeypatch.setattr(routes_internal, "DATABASE_PATH", str(db_path))
+        with db.write_transaction() as conn:
+            conn.execute("INSERT OR REPLACE INTO screener_latest_mv (symbol, as_of_date, rank, payload_json, updated_at) VALUES ('TCS', '2026-01-10', 1, '{}', '2026-01-10T00:00:00Z')")
+        r_sync = client.post(
+            "/api/v1/internal/sync",
+            json={"factor_updates": [{"symbol": "TCS", "trading_date": "2026-01-15", "ret_1d": 0.015, "volatility_annualized": 0.28, "rsi_14": 62.0}]},
+            headers={"X-Internal-Token": "test-sync-secret"},
+        )
+        assert r_sync.status_code == 200
+        assert r_sync.json()["counts"]["factor_updates"] == 1
+        assert r_sync.json()["counts"]["screener_mv_cleared"] == 1
+        with db.connection_scope(read_only=True) as conn:
+            mv_cnt = conn.execute("SELECT COUNT(*) FROM screener_latest_mv").fetchone()[0]
+            q_row = conn.execute("SELECT volatility_annualized, rsi_14 FROM quant_factors_daily WHERE symbol = 'TCS' AND trading_date = '2026-01-15'").fetchone()
+            assert mv_cnt == 0
+            assert abs(float(q_row["volatility_annualized"]) - 0.28) < 1e-6
+            assert abs(float(q_row["rsi_14"]) - 62.0) < 1e-6
+    finally:
+        api_main.app.dependency_overrides.pop(routes_market.get_db_connection, None)
+
+
+def test_workstream_c04_jobs_and_a09_backtest_t1_nav_and_performance(tmp_path, monkeypatch):
+    """Verify C-04 job idempotency + DB path consistency and A-09 T+1 open execution without Day-t NAV look-ahead."""
+    import numpy as np
+    import pandas as pd
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.utils as api_utils
+    import src.api.routes_jobs as routes_jobs
+    from src.api.security import verify_ui_session_or_api_key
+    from src.quant.portfolio_backtester import PortfolioBacktester
+    from src.quant.performance import PerformanceMetricsCalculator
+
+    db_path = tmp_path / "jobs_bt.db"
+    db = DatabaseManager(str(db_path))
+
+    # C-04: routes_jobs.get_db() follows api_utils.DATABASE_PATH when MIL_DATABASE_PATH is unset
+    monkeypatch.delenv("MIL_DATABASE_PATH", raising=False)
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_path))
+    routes_jobs.set_default_db(None)
+    resolved_db = routes_jobs.get_db()
+    assert resolved_db.db_path == str(db_path)
+
+    api_main.app.dependency_overrides[verify_ui_session_or_api_key] = lambda: "test-auth"
+    client = TestClient(api_main.app)
+    try:
+        r1 = client.post("/api/v1/jobs", json={"job_type": "FACTOR_RECOMPUTE", "payload": {"date": "2026-01-15"}})
+        assert r1.status_code == 202
+        j1 = r1.json()
+        # Active QUEUED job is deduplicated
+        r2 = client.post("/api/v1/jobs", json={"job_type": "FACTOR_RECOMPUTE", "payload": {"date": "2026-01-15"}})
+        assert r2.status_code == 202
+        assert r2.json()["job_id"] == j1["job_id"]
+        # Terminal job allows re-submission without UNIQUE constraint failure
+        with db.write_transaction() as conn:
+            conn.execute("UPDATE job_runs SET status = 'FAILED' WHERE job_id = ?", (j1["job_id"],))
+        r3 = client.post("/api/v1/jobs", json={"job_type": "FACTOR_RECOMPUTE", "payload": {"date": "2026-01-15"}})
+        assert r3.status_code == 202
+        assert r3.json()["job_id"] != j1["job_id"]
+    finally:
+        api_main.app.dependency_overrides.pop(verify_ui_session_or_api_key, None)
+
+    # A-09: PortfolioBacktester queues signal at EOD t and executes at t+1 Open (Day t EOD NAV stays at initial_capital)
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('TCS', 'Tata Consultancy', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-12')"
+        )
+        bars = [
+            ("2026-01-12", 100.0, 100.0),
+            ("2026-01-13", 120.0, 130.0),
+            ("2026-01-14", 130.0, 140.0),
+            ("2026-01-15", 140.0, 145.0),
+            ("2026-01-16", 145.0, 150.0),
+        ]
+        for d, o, c in bars:
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('TCS', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, o, c + 1.0, o - 1.0, c, c),
+            )
+            conn.execute(
+                """
+                INSERT INTO quant_factors_daily (
+                    symbol, trading_date, close_cache, ret_1d, ret_5d, ret_20d,
+                    volatility_annualized, rsi_14, is_orphaned
+                ) VALUES ('TCS', ?, ?, 0.01, 0.02, 0.05, 0.20, 55.0, 0)
+                """,
+                (d, c),
+            )
+
+    bt = PortfolioBacktester(db_manager=db)
+    res = bt.run_backtest(
+        start_date="2026-01-12",
+        end_date="2026-01-16",
+        strategy_mode="BLENDED_20D_60D",
+        top_n=1,
+        rebalance_cadence=10,
+        initial_capital=100000.0,
+        apply_friction=False,
+        enable_dynamic_cash=False,
+        cash_hurdle_rate=0.0,
+    )
+    assert len(res["rebalance_log"]) >= 1
+    assert res["rebalance_log"][0]["date"] == "2026-01-12"
+    assert res["rebalance_log"][0]["execution_date"] == "2026-01-13"
+    # Day 0 EOD NAV must NOT mark-to-market Day 1 Open trades
+    assert abs(res["equity_curve"][0]["nav"] - 100000.0) < 1e-6
+    assert abs(res["equity_curve"][1]["nav"] - 100000.0) > 100.0
+
+    # A-09: PerformanceMetricsCalculator cumulative fee sums & Sortino denominator over all N sessions
+    eq_rows = [
+        {"trading_date": "2026-01-12", "portfolio_value": 100000.0, "benchmark_value": 100000.0},
+        {"trading_date": "2026-01-13", "portfolio_value": 98000.0, "benchmark_value": 99000.0},
+        {"trading_date": "2026-01-14", "portfolio_value": 103000.0, "benchmark_value": 101000.0},
+    ]
+    rebs = [
+        {"friction_inr": 100.0, "stt_inr": 50.0, "dp_charges_inr": 15.0, "turnover_charges_inr": 5.0, "slippage_drag_inr": 30.0, "turnover_traded_inr": 50000.0, "period_net_return_pct": 1.5},
+        {"friction_inr": 80.0, "stt_inr": 40.0, "dp_charges_inr": 15.0, "turnover_charges_inr": 5.0, "slippage_drag_inr": 20.0, "turnover_traded_inr": 40000.0, "period_net_return_pct": -0.5},
+    ]
+    perf = PerformanceMetricsCalculator.calculate_metrics(eq_rows, rebalance_records=rebs, rf=0.0, periods_per_year=252)
+    assert abs(perf["portfolio"]["total_friction_inr"] - 180.0) < 1e-6
+    assert abs(perf["portfolio"]["stt_paid_inr"] - 90.0) < 1e-6
+    assert abs(perf["portfolio"]["dp_charges_paid_inr"] - 30.0) < 1e-6
+    assert perf["portfolio"]["sortino_ratio"] != 0.0

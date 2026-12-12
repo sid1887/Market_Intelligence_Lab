@@ -93,6 +93,11 @@ interface TearsheetData {
     delivery_qty?: number | null;
     delivery_pct?: number | null;
     turnover_cr?: number | null;
+    price_source?: string | null;
+    price_basis?: string | null;
+    provenance_class?: string | null;
+    data_status?: string | null;
+    quote_type?: string | null;
   };
   technicals: {
     ret_1d: number;
@@ -120,6 +125,11 @@ interface TearsheetData {
     debt_to_equity: number | null;
     ttm_pe: number | null;
     opm_pct: number | null;
+  };
+  fundamentals_provenance?: {
+    basis?: string | null;
+    period_end_date?: string | null;
+    filing_date?: string | null;
   };
   ml_forecast?: {
     valid?: boolean;
@@ -672,7 +682,10 @@ export default function StockTearsheetPage() {
             </button>
 
             <span className="text-xs text-slate-400 font-mono px-3 py-1 rounded-xl bg-white/[0.03] border border-white/[0.06]">
-              Settled Session: <strong className="text-white tabular-nums">{data.as_of_date}</strong>
+              {data.latest_ohlcv?.quote_type || "EOD"} Session: <strong className="text-white tabular-nums">{data.as_of_date}</strong>
+              {data.latest_ohlcv?.price_source ? (
+                <span className="ml-2 text-cyan-300/90">[{data.latest_ohlcv.price_source}]</span>
+              ) : null}
             </span>
           </div>
         </div>
@@ -1159,11 +1172,20 @@ export default function StockTearsheetPage() {
 
         {/* Core 5-Card Bento Grid: Fundamentals & Technicals (with strict null checking) */}
         <section id="tearsheet-health" className="space-y-4 scroll-mt-28">
-          <div className="flex items-center space-x-2">
-            <Activity className="w-4 h-4 text-cyan-400" />
-            <h2 className="text-base font-bold text-white font-mono tracking-tight">
-              Fundamentals &amp; Technical Positioning
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <Activity className="w-4 h-4 text-cyan-400" />
+              <h2 className="text-base font-bold text-white font-mono tracking-tight">
+                Fundamentals &amp; Technical Positioning
+              </h2>
+            </div>
+            {data.fundamentals_provenance?.basis && (
+              <span className="text-[11px] font-mono text-slate-400 px-2.5 py-0.5 rounded-lg bg-white/[0.03] border border-white/[0.06]">
+                Basis: <span className="text-slate-200">{data.fundamentals_provenance.basis}</span>
+                {data.fundamentals_provenance.period_end_date ? ` · Period: ${data.fundamentals_provenance.period_end_date}` : ""}
+                {data.fundamentals_provenance.filing_date ? ` · Filed: ${data.fundamentals_provenance.filing_date}` : ""}
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">

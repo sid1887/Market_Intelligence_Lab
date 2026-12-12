@@ -890,13 +890,55 @@ def run_eod_sync_pipeline(
                 logger.error(f"[EOD-SYNC] Chunk {idx + 1} error: {exc}")
 
     snapshot_path = None
+    snapshot_meta_path = None
     if not dry_run:
-        try:
-            from src.storage.cloud_snapshot import export_cloud_snapshot
-            snapshot_path = export_cloud_snapshot(db, output_path="data/cloud_seed_snapshot.json.gz", max_ohlcv_days=snapshot_days)
-            logger.info(f"[EOD-SYNC] Updated cloud seed snapshot: {snapshot_path}")
-        except Exception as snap_err:
-            logger.warning(f"[EOD-SYNC] Snapshot export warning: {snap_err}")
+        if len(ohlcv_bars) > 0 and backend_url and not synced:
+            raise RuntimeError("EOD backend sync failed (synced=False); aborting before snapshot upload.")
+
+        import gzip
+        import hashlib
+        from src.storage.cloud_snapshot import export_cloud_snapshot
+
+        snapshot_path = export_cloud_snapshot(
+            db,
+            output_path="data/cloud_seed_snapshot.json.gz",
+            max_ohlcv_days=snapshot_days,
+        )
+        snap_file = Path(snapshot_path)
+        if not snap_file.exists():
+            raise RuntimeError(f"Snapshot export failed: {snap_file} missing after export_cloud_snapshot.")
+        snap_sha = hashlib.sha256(snap_file.read_bytes()).hexdigest()
+        with gzip.open(snap_file, "rt", encoding="utf-8") as gz_f:
+            snap_obj = json.load(gz_f)
+        ohlcv_rows_list = snap_obj.get("ohlcv_daily") or []
+        factor_rows_list = snap_obj.get("quant_factors_daily") or []
+        ohlcv_cnt = len(ohlcv_rows_list)
+        factor_cnt = len(factor_rows_list)
+        if ohlcv_cnt == 0:
+            raise RuntimeError("Snapshot export verification failed: exported snapshot has 0 ohlcv_daily rows.")
+        max_ohlcv_dt = max((r.get("trading_date") or "" for r in ohlcv_rows_list if isinstance(r, dict)), default=None)
+        max_factor_dt = max((r.get("trading_date") or "" for r in factor_rows_list if isinstance(r, dict)), default=None)
+        snap_age_days = None
+        if max_ohlcv_dt:
+            snap_age_days = (datetime.now(timezone.utc).date() - datetime.strptime(max_ohlcv_dt, "%Y-%m-%d").date()).days
+        meta_payload = {
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "snapshot_path": str(snap_file),
+            "snapshot_sha256": snap_sha,
+            "ohlcv_rows": ohlcv_cnt,
+            "factor_rows": factor_cnt,
+            "max_ohlcv_date": max_ohlcv_dt,
+            "max_factor_date": max_factor_dt,
+            "snapshot_age_days": snap_age_days,
+            "max_allowed_age_days": 5,
+            "latest_date": delta["latest_date"],
+            "synced": synced,
+            "durable_runtime_source": False,
+            "note": "Audit artifact only; runtime cold-start durability requires authorized Git/object-store persistence.",
+        }
+        snapshot_meta_path = Path("data/cloud_seed_snapshot_export_meta.json")
+        snapshot_meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+        logger.info(f"[EOD-SYNC] Verified exported cloud seed snapshot: {snapshot_path} (sha256={snap_sha[:12]}..., ohlcv={ohlcv_cnt})")
 
     return {
         "latest_date": delta["latest_date"],
@@ -905,6 +947,7 @@ def run_eod_sync_pipeline(
         "ingest_result": ingest_res,
         "synced": synced,
         "snapshot_path": str(snapshot_path) if snapshot_path else None,
+        "snapshot_meta_path": str(snapshot_meta_path) if snapshot_meta_path else None,
         "elapsed_sec": round(time.time() - t0, 2),
     }
 

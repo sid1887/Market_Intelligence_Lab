@@ -252,7 +252,11 @@ class MultiAgentDeliberationEngine:
                 """, (sym,)).fetchall()
                 bars = [dict(b) for b in bars_rows]
 
-                latest_close = float(bars[0]["close"]) if len(bars) > 0 and bars[0].get("close") else float(funds.get("current_price", 0.0))
+                latest_close = (
+                    float(bars[0]["close"])
+                    if len(bars) > 0 and bars[0].get("close")
+                    else (float(funds["current_price"]) if funds.get("current_price") is not None else None)
+                )
                 latest_date = bars[0]["trading_date"] if len(bars) > 0 else funds.get("as_of_date")
                 close_5d_ago = float(bars[5]["close"]) if len(bars) > 5 and bars[5].get("close") else None
                 date_5d_ago = bars[5]["trading_date"] if len(bars) > 5 else None
@@ -261,21 +265,26 @@ class MultiAgentDeliberationEngine:
                 close_60d_ago = float(bars[60]["close"]) if len(bars) > 60 and bars[60].get("close") else None
                 date_60d_ago = bars[60]["trading_date"] if len(bars) > 60 else None
 
-                ret_5d_pct = round(((latest_close - close_5d_ago) / close_5d_ago) * 100, 2) if close_5d_ago and close_5d_ago > 0 else None
-                ret_20d_pct = round(((latest_close - close_20d_ago) / close_20d_ago) * 100, 2) if close_20d_ago and close_20d_ago > 0 else None
-                ret_60d_pct = round(((latest_close - close_60d_ago) / close_60d_ago) * 100, 2) if close_60d_ago and close_60d_ago > 0 else None
+                ret_5d_pct = round(((latest_close - close_5d_ago) / close_5d_ago) * 100, 2) if (latest_close is not None and close_5d_ago and close_5d_ago > 0) else None
+                ret_20d_pct = round(((latest_close - close_20d_ago) / close_20d_ago) * 100, 2) if (latest_close is not None and close_20d_ago and close_20d_ago > 0) else None
+                ret_60d_pct = round(((latest_close - close_60d_ago) / close_60d_ago) * 100, 2) if (latest_close is not None and close_60d_ago and close_60d_ago > 0) else None
 
                 settled_eod_close = latest_close
-                current_price = settled_eod_close if settled_eod_close > 0 else funds.get("current_price", 0.0)
+                current_price = (
+                    settled_eod_close
+                    if (settled_eod_close is not None and settled_eod_close > 0)
+                    else funds.get("current_price")
+                )
 
                 # 8. Live Intraday Quote (< 2.5s timeout, 60s cache) - never overwrite settled_eod_close
                 live_q: Dict[str, Any] = {}
-                try:
-                    live_q = fetch_live_intraday_quote(sym, self.db)
-                    if live_q.get("is_live") and live_q.get("ltp"):
-                        current_price = float(live_q["ltp"])
-                except Exception as lqe:
-                    logger.debug(f"[COPILOT] Live intraday quote fetch error for {sym}: {lqe}")
+                if os.getenv("MIL_OFFLINE_TEST_MODE") != "1":
+                    try:
+                        live_q = fetch_live_intraday_quote(sym, self.db)
+                        if live_q.get("is_live") and live_q.get("ltp"):
+                            current_price = float(live_q["ltp"])
+                    except Exception as lqe:
+                        logger.debug(f"[COPILOT] Live intraday quote fetch error for {sym}: {lqe}")
 
                 # 9. Live Web Search & News Catalysts (< 2.5s timeout, 300s cache)
                 live_web: List[Dict[str, Any]] = []
@@ -701,6 +710,8 @@ class MultiAgentDeliberationEngine:
         model_used = telemetry.get("model_id") or ("groq:gpt-oss-120b" if live_llm else "local:deterministic-quant")
         token_usage = telemetry.get("token_usage") or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
+        ml_fc_obj = primary_stock.get("ml_forecast") or {}
+        conv_score = ml_fc_obj.get("conviction_score") if ml_fc_obj.get("valid") else None
         yield self._sse_event({
             "stage": "complete",
             "status": "Analysis complete.",
@@ -711,12 +722,13 @@ class MultiAgentDeliberationEngine:
             "result": {
                 "symbol": primary_sym,
                 "verdict": "QUANT_ANALYSIS_COMPLETE",
-                "conviction_score": primary_stock.get("ml_forecast", {}).get("conviction_score", 75),
-                "entry_price": price,
-                "target_price": fc.get("expected_20d_price", round(price * 1.05, 2)),
-                "stop_loss": fc.get("invalidation_floor", round(price * 0.95, 2)),
+                "conviction_score": conv_score,
+                "entry_price": price if price else None,
+                "target_price": fc.get("expected_20d_price"),
+                "stop_loss": fc.get("invalidation_floor"),
                 "conversational_response": reply_content,
                 "ml_forecast": primary_stock.get("ml_forecast"),
+                "price_evidence": primary_stock.get("price_evidence"),
                 "model_used": model_used,
                 "token_usage": token_usage
             }
@@ -755,13 +767,13 @@ class MultiAgentDeliberationEngine:
         })
 
         bull_content = ""
-        roe_fmt = f"{fundamentals.get('roe_pct'):.1f}%" if fundamentals.get('roe_pct') is not None else "N/A"
-        opm_fmt = f"{fundamentals.get('opm_pct'):.1f}%" if fundamentals.get('opm_pct') is not None else "N/A"
-        ret_fmt = f"{technicals.get('ret_20d_pct'):+.2f}%" if technicals.get('ret_20d_pct') is not None else "0.00%"
-        target_fmt = f"₹{forecast.get('expected_20d_price', price):.2f}" if forecast.get('expected_20d_price') is not None else f"₹{price:.2f}"
-        pe_fmt = f"{fundamentals.get('ttm_pe'):.1f}x" if fundamentals.get('ttm_pe') is not None else "N/A"
-        de_fmt = f"{fundamentals.get('debt_to_equity'):.2f}x" if fundamentals.get('debt_to_equity') is not None else "N/A"
-        floor_fmt = f"₹{forecast.get('invalidation_floor', price * 0.94):.2f}" if forecast.get('invalidation_floor') is not None else f"₹{price * 0.94:.2f}"
+        roe_fmt = f"{fundamentals.get('roe_pct'):.1f}%" if fundamentals.get('roe_pct') is not None else "N/A (unavailable)"
+        opm_fmt = f"{fundamentals.get('opm_pct'):.1f}%" if fundamentals.get('opm_pct') is not None else "N/A (unavailable)"
+        ret_fmt = f"{technicals.get('ret_20d_pct'):+.2f}%" if technicals.get('ret_20d_pct') is not None else "N/A (unavailable)"
+        target_fmt = f"₹{forecast.get('expected_20d_price'):.2f}" if forecast.get('expected_20d_price') is not None else "N/A (unavailable)"
+        pe_fmt = f"{fundamentals.get('ttm_pe'):.1f}x" if fundamentals.get('ttm_pe') is not None else "N/A (unavailable)"
+        de_fmt = f"{fundamentals.get('debt_to_equity'):.2f}x" if fundamentals.get('debt_to_equity') is not None else "N/A (unavailable)"
+        floor_fmt = f"₹{forecast.get('invalidation_floor'):.2f}" if forecast.get('invalidation_floor') is not None else "N/A (unavailable)"
 
         if is_live_llm_configured():
             try:
@@ -769,7 +781,7 @@ class MultiAgentDeliberationEngine:
                     self._stream_llm_role(
                         role="Bullish Research & Momentum Analyst",
                         instruction=(
-                            f"Present the strongest data-backed bullish thesis for {symbol} ({company_name}) at ₹{price:.2f}. "
+                            f"Present the strongest data-backed bullish thesis for {symbol} ({company_name}) at {f'₹{price:.2f}' if (price is not None and price > 0) else 'Unavailable'}. "
                             f"Cite ROE ({roe_fmt}), OPM ({opm_fmt}), "
                             f"20D momentum ({ret_fmt}), and GARCH 20D target {target_fmt}."
                         ),
@@ -930,8 +942,10 @@ class MultiAgentDeliberationEngine:
             "completion_tokens": 0,
             "total_tokens": 0
         })
-        price = stock.get("current_price", 0.0)
-        as_of = stock.get("as_of_date", "")
+        price = stock.get("current_price")
+        has_price = price is not None and price > 0
+        price_str = f"₹{price:.2f}" if has_price else "Unavailable"
+        as_of = stock.get("as_of_date") or "Unknown"
         comp = stock.get("company_name", primary_sym)
         tech = stock.get("technicals", {})
         fund = stock.get("fundamentals", {})
@@ -944,10 +958,10 @@ class MultiAgentDeliberationEngine:
         if p_lower in ("hi", "hello", "hey", "hola", "greetings") or p_lower.startswith(("hi ", "hello ", "hey ")):
             drift_lbl = "Bullish" if tech.get("ret_20d_pct", 0) > 0 else "Consolidating"
             roe_val = fund.get("roe_pct")
-            roe_txt = f"{roe_val:.1f}%" if roe_val is not None else "Solid"
+            roe_txt = f"{roe_val:.1f}%" if roe_val is not None else "Unavailable (awaiting verified financial statement)"
             return (
                 f"Hello! I am your institutional Quant Copilot. I have live telemetry loaded for **{primary_sym}** ({comp}) "
-                f"currently trading at **₹{price:.2f}** (as of {as_of}).\n\n"
+                f"currently trading at **{price_str}** (as of {as_of}).\n\n"
                 f"Our systematic models project a **{drift_lbl}** momentum bias with an ROE of **{roe_txt}**. "
                 f"You can ask me about its historical drawdowns, 52-week swing levels, GARCH volatility cones, "
                 f"or click *'Bull vs Bear Debate'* for a full multi-agent committee deliberation."
@@ -999,12 +1013,12 @@ class MultiAgentDeliberationEngine:
             
             return (
                 f"## Fundamental & Valuation Audit: {primary_sym} ({comp})\n\n"
-                f"• **Return on Equity (ROE):** **{roe_str}** (indicates exceptional capital reinvestment efficiency)\n"
+                f"• **Return on Equity (ROE):** **{roe_str}**\n"
                 f"• **Operating Margin (OPM TTM):** **{opm_str}**\n"
                 f"• **TTM P/E Multiple:** **{pe_str}**\n"
                 f"• **Debt to Equity:** **{de_str}** (clean balance sheet profile)\n"
                 f"• **Sector:** {stock.get('sector', 'NSE Equities')}\n\n"
-                f"Live settled price is **₹{price:.2f}** as of {as_of}."
+                f"Live settled price is **{price_str}** as of {as_of}."
             )
 
         # 4. TRADER DNA / HOLDING / BUY / SIZING / COACHING INTENT
@@ -1014,6 +1028,13 @@ class MultiAgentDeliberationEngine:
         trade_keywords = ["buy", "purchase", "invest", "holding", "holdings", "cooldown", "breakeven", "dna", "coach", "should i", "allocation", "size", "drag", "friction"]
 
         if holding_match or any(k in p_lower for k in trade_keywords):
+            if not has_price:
+                return (
+                    f"## Trader DNA Behavioral & Execution Analysis for {primary_sym}\n\n"
+                    f"• **Live Market Price:** Unavailable (no verified price in database)\n"
+                    f"• **Coaching Guard:** `VETOED_NO_PRICE`\n"
+                    f"• **Coaching Advice:** Position sizing and fee-drag calculations are withheld until a verified market price is available."
+                )
             target_20 = fc.get("expected_20d_price", round(price * 1.05, 2))
             stop_floor = fc.get("invalidation_floor", round(price * 0.95, 2))
             eval_res = self.trader_dna.evaluate_proposed_trade(primary_sym, price, target_20, stop_floor)
@@ -1054,19 +1075,21 @@ class MultiAgentDeliberationEngine:
         tier = ml.get("conviction_tier", "MOMENTUM_ACCUMULATION")
         conviction = ml.get("conviction_score", 75)
 
-        target_20 = fc.get("expected_20d_price", round(price * 1.05, 2))
-        stop_floor = fc.get("invalidation_floor", round(price * 0.95, 2))
+        target_20 = fc.get("expected_20d_price") if fc.get("expected_20d_price") is not None else (round(price * 1.05, 2) if has_price else None)
+        stop_floor = fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.95, 2) if has_price else None)
+        target_20_str = f"₹{target_20:.2f}" if target_20 is not None else "Unavailable"
+        stop_floor_str = f"₹{stop_floor:.2f}" if stop_floor is not None else "Unavailable"
 
         cat_str = ""
         if catalysts:
             cat_str = f" Recent price catalyst: *\"{catalysts[0].get('causal_headline', '')}\"*."
 
         return (
-            f"**{primary_sym} ({stock.get('company_name', primary_sym)})** is trading at **₹{price:.2f}**, positioned **{above_200}** its 200-day SMA ({sma200_str}) with **{mom_20d:+.2f}%** 20-day price momentum.{cat_str}\n\n"
+            f"**{primary_sym} ({stock.get('company_name', primary_sym)})** is trading at **{price_str}**, positioned **{above_200}** its 200-day SMA ({sma200_str}) with **{mom_20d:+.2f}%** 20-day price momentum.{cat_str}\n\n"
             f"### Multi-Horizon Systematic Alpha\n"
             f"• **20-Day Forecast Drift:** **{ml_ret:+.2f}%** (`{ml_bps:+.1f} bps` excess vs benchmark)\n"
             f"• **Algorithm Conviction:** `{tier}` ({conviction}/100 machine weight)\n"
-            f"• **GARCH Probability Bounds:** Expected Target: **₹{target_20:.2f}** | Invalidation Floor: **₹{stop_floor:.2f}**\n\n"
+            f"• **GARCH Probability Bounds:** Expected Target: **{target_20_str}** | Invalidation Floor: **{stop_floor_str}**\n\n"
             f"### Fundamental Profile\n"
             f"• **Return on Equity (ROE):** {roe_str} | **TTM P/E Multiple:** {pe_str} | **Debt/Equity:** {fund.get('debt_to_equity', '—')}x"
         )
@@ -1081,7 +1104,9 @@ class MultiAgentDeliberationEngine:
         d1 = stocks.get(s1, {})
         d2 = stocks.get(s2, {})
 
-        p1, p2 = d1.get("current_price", 0.0), d2.get("current_price", 0.0)
+        p1, p2 = d1.get("current_price"), d2.get("current_price")
+        p1_str = f"₹{p1:.2f}" if (p1 is not None and p1 > 0) else "Unavailable"
+        p2_str = f"₹{p2:.2f}" if (p2 is not None and p2 > 0) else "Unavailable"
         t1, t2 = d1.get("technicals", {}), d2.get("technicals", {})
         f1, f2 = d1.get("fundamentals", {}), d2.get("fundamentals", {})
         ml1, ml2 = d1.get("ml_forecast", {}), d2.get("ml_forecast", {})
@@ -1099,7 +1124,7 @@ class MultiAgentDeliberationEngine:
             f"## Head-to-Head Quantitative Comparison: {s1} vs {s2}\n\n"
             f"| Metric | **{s1}** | **{s2}** | Advantage |\n"
             f"| :--- | :--- | :--- | :--- |\n"
-            f"| **Current Price** | ₹{p1:.2f} | ₹{p2:.2f} | — |\n"
+            f"| **Current Price** | {p1_str} | {p2_str} | — |\n"
             f"| **20D Momentum** | {t1.get('ret_20d_pct', 0.0):+.2f}% | {t2.get('ret_20d_pct', 0.0):+.2f}% | **{s1 if t1.get('ret_20d_pct', 0) > t2.get('ret_20d_pct', 0) else s2}** |\n"
             f"| **20D ML Alpha** | `{bps1:+.1f} bps` | `{bps2:+.1f} bps` | **{s1 if bps1 > bps2 else s2}** |\n"
             f"| **Conviction Tier** | `{ml1.get('conviction_tier', 'MODERATE')}` | `{ml2.get('conviction_tier', 'MODERATE')}` | — |\n"
@@ -1130,9 +1155,10 @@ class MultiAgentDeliberationEngine:
         if screener:
             for s in screener[:5]:
                 sym = s.get("symbol", "")
-                price = s.get("close", 0.0)
-                score = s.get("composite_score", 0.0)
-                scr_lines.append(f"• **{sym}**: ₹{price:.2f} · Factor Score: **{score:.1f}**")
+                price = s.get("close")
+                score = s.get("composite_score") or 0.0
+                p_disp = f"₹{price:.2f}" if (price is not None and price > 0) else "Unavailable"
+                scr_lines.append(f"• **{sym}**: {p_disp} · Factor Score: **{score:.1f}**")
 
         return (
             f"## Institutional Watchlist & Alpha Screener Overview\n\n"
@@ -1438,8 +1464,11 @@ class MultiAgentDeliberationEngine:
         opm_val = f.get("opm_pct")
         roe_str = f"{roe_val:.1f}%" if roe_val is not None else "Awaiting Statement"
         opm_str = f"{opm_val:.1f}%" if opm_val is not None else "Awaiting Statement"
-        exp_target = fc.get("target_objective") if fc.get("target_objective") is not None else round(price * 1.08, 2)
-        upper_80 = fc.get("upper_80") if fc.get("upper_80") is not None else round(price * 1.10, 2)
+        has_price = price is not None and price > 0
+        exp_target = fc.get("target_objective") if fc.get("target_objective") is not None else (round(price * 1.08, 2) if has_price else None)
+        upper_80 = fc.get("upper_80") if fc.get("upper_80") is not None else (round(price * 1.10, 2) if has_price else None)
+        exp_target_str = f"₹{exp_target:.2f}" if exp_target is not None else "Unavailable"
+        upper_80_str = f"₹{upper_80:.2f}" if upper_80 is not None else "Unavailable"
         ann_vol = fc.get("annualized_volatility") if fc.get("annualized_volatility") is not None else 0.22
         sma_200 = t.get("sma_200")
         sma_str = f"₹{sma_200:.2f}" if sma_200 is not None else "N/A"
@@ -1457,7 +1486,7 @@ class MultiAgentDeliberationEngine:
 
         ml = ctx.get("ml_forecast", {})
         ml_snippet = ""
-        if ml and not ml.get("error"):
+        if ml and not ml.get("error") and ml.get("valid") is not False:
             champ = ml.get("champion_model", "HistGradientBoosting")
             fc_20 = ml.get("forecasts", {}).get("20D", {})
             fc_60 = ml.get("forecasts", {}).get("60D", {})
@@ -1476,9 +1505,9 @@ class MultiAgentDeliberationEngine:
             f"   - High return on incremental invested capital enables self-funded capacity additions without shareholding dilution.\n\n"
             f"2. **Trend Momentum & Technical Structure:**\n"
             f"   - The stock is currently {above_200} (200 SMA: {sma_str}).\n"
-            f"   - 20-day return momentum stands at **{ret_20d:+.2f}%**, indicating institutional accumulation during market pullbacks.{ml_snippet}\n\n"
+            f"   - 20-day return momentum stands at **{ret_20d:+.2f}%** (derived from settled EOD closes).{ml_snippet}\n\n"
             f"4. **Econometric Probability Cone:**\n"
-            f"   - The 20-Day GARCH(1,1) model projects an expected drift target of **₹{exp_target:.2f}** with an upper 80% confidence bound of **₹{upper_80:.2f}**.\n"
+            f"   - The 20-Day GARCH(1,1) model projects an expected drift target of **{exp_target_str}** with an upper 80% confidence bound of **{upper_80_str}**.\n"
             f"   - Downside risk is cushioned by historical volatility anchoring at **{ann_vol*100:.1f}%**.{news_snippet}"
         )
 
@@ -1493,8 +1522,11 @@ class MultiAgentDeliberationEngine:
         de_val = f.get("debt_to_equity")
         pe_str = f"{pe_val:.1f}x" if pe_val is not None else "Awaiting Statement"
         de_str = f"{de_val:.2f}x" if de_val is not None else "Awaiting Statement"
-        stop_floor = fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else round(price * 0.94, 2)
-        tail_95 = fc.get("lower_95") if fc.get("lower_95") is not None else round(price * 0.90, 2)
+        has_price = price is not None and price > 0
+        stop_floor = fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.94, 2) if has_price else None)
+        tail_95 = fc.get("lower_95") if fc.get("lower_95") is not None else (round(price * 0.90, 2) if has_price else None)
+        stop_floor_str = f"₹{stop_floor:.2f} (-{((price - stop_floor)/price)*100:.1f}% risk)" if (has_price and stop_floor is not None) else "Unavailable"
+        tail_95_str = f"₹{tail_95:.2f}" if tail_95 is not None else "Unavailable"
 
         in10y = macro.get("india_10y_yield_pct")
         in10y_str = f"{in10y:.2f}%" if in10y is not None else "unconfigured (CCIL feed pending)"
@@ -1505,7 +1537,7 @@ class MultiAgentDeliberationEngine:
 
         ml = ctx.get("ml_forecast", {})
         ml_bear_snippet = ""
-        if ml and not ml.get("error"):
+        if ml and not ml.get("error") and ml.get("valid") is not False:
             fc_5 = ml.get("forecasts", {}).get("5D", {})
             ml_bear_snippet = (
                 f"\n\n4. **Algorithmic Invalidation & Fast-Horizon Hurdle:**\n"
@@ -1517,10 +1549,10 @@ class MultiAgentDeliberationEngine:
             f"### Bear Thesis: Valuation Friction & Tail-Risk Constraints\n\n"
             f"1. **Valuation Multiple & Expectation Treadmill:**\n"
             f"   - TTM P/E multiple stands at **{pe_str}**; leaves zero tolerance for quarterly earnings slippage or margin compression.\n"
-            f"   - Current multiple sits in the upper quartile of sectoral valuations.\n\n"
+            f"   - Valuation sensitivity should be evaluated against historical earnings and peer multiples (no sector percentile rank computed).\n\n"
             f"2. **Downside Tail-Risk Envelope:**\n"
-            f"   - GARCH(1,1) dispersion highlights an 80% downside invalidation floor at **₹{stop_floor:.2f}** (-{((price - stop_floor)/price)*100:.1f}% risk).\n"
-            f"   - Under extreme 95% tail-risk stress scenarios, the volatility cone extends down to **₹{tail_95:.2f}**.\n\n"
+            f"   - GARCH(1,1) dispersion highlights an 80% downside invalidation floor at **{stop_floor_str}**.\n"
+            f"   - Under extreme 95% tail-risk stress scenarios, the volatility cone extends down to **{tail_95_str}**.\n\n"
             f"3. **Macro Headwinds & Leverage Pressure:**\n"
             f"   - Debt-to-Equity is positioned at **{de_str}**; sovereign yield dynamics (India 10Y G-Sec: **{in10y_str}**) impact corporate refinancing hurdles.\n"
             f"   - Currency & commodity pressure (USD/INR at **{usd_str}**, Brent at **{brent_str}**) drives imported inflation and operating margin friction.{ml_bear_snippet}"
@@ -1535,10 +1567,11 @@ class MultiAgentDeliberationEngine:
         ml = ctx.get("ml_forecast", {})
 
         is_above_sma = t.get("price_above_sma200", False)
-        target = fc.get("target_objective", round(price * 1.08, 2))
-        stop = fc.get("invalidation_floor", round(price * 0.94, 2))
-        upside = ((target / price) - 1.0) * 100 if price > 0 else 8.0
-        risk = ((price - stop) / price) * 100 if price > 0 else 6.0
+        has_price = price is not None and price > 0
+        target = fc.get("target_objective") if fc.get("target_objective") is not None else (round(price * 1.08, 2) if has_price else None)
+        stop = fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.94, 2) if has_price else None)
+        upside = ((target / price) - 1.0) * 100 if (has_price and target is not None) else 0.0
+        risk = ((price - stop) / price) * 100 if (has_price and stop is not None) else 0.0
         rr_ratio = round(upside / max(0.1, risk), 2)
 
         # ─────────────────────────────────────────────────────────────────────────
@@ -1562,7 +1595,7 @@ class MultiAgentDeliberationEngine:
         ml_snippet = ""
         ml_boost = 0
         meta_prob = 0.60
-        if ml and not ml.get("error"):
+        if ml and not ml.get("error") and ml.get("valid") is not False:
             champ_model = ml.get("champion_model", "HistGradientBoosting")
             overall_rank_ic = ml.get("overall_rank_ic", 0.035)
             ml_conviction = ml.get("conviction_score", 70)
@@ -1628,37 +1661,42 @@ class MultiAgentDeliberationEngine:
         except Exception:
             pass
 
-        sizer_res = self.position_sizer.solve_position_size(
-            capital=avail_cap,
-            entry_price=price,
-            stop_loss=stop,
-            target_price=target,
-            meta_prob=meta_prob,
-            candidate_symbol=sym,
-            open_positions=open_holdings,
-            custom_size_multiplier=float(profile.get("size_multiplier", 1.0)) * spillover_mult
-        )
+        sizer_res = None
+        if has_price and target is not None and stop is not None:
+            sizer_res = self.position_sizer.solve_position_size(
+                capital=avail_cap,
+                entry_price=price,
+                stop_loss=stop,
+                target_price=target,
+                meta_prob=meta_prob,
+                candidate_symbol=sym,
+                open_positions=open_holdings,
+                custom_size_multiplier=float(profile.get("size_multiplier", 1.0)) * spillover_mult
+            )
 
         eval_res: Dict[str, Any] = {}
-        try:
-            eval_res = self.trader_dna.evaluate_proposed_trade(
-                symbol=sym,
-                entry_price=price,
-                target_price=target,
-                stop_price=stop,
-                budget=sizer_res.allocated_capital if sizer_res.can_trade else min(1500.0, avail_cap),
-                holding_horizon_days=20
-            )
-        except Exception as ee:
-            logger.debug(f"[COPILOT] Trade evaluation failed: {ee}")
+        if has_price and target is not None and stop is not None:
+            try:
+                eval_res = self.trader_dna.evaluate_proposed_trade(
+                    symbol=sym,
+                    entry_price=price,
+                    target_price=target,
+                    stop_price=stop,
+                    budget=sizer_res.allocated_capital if (sizer_res and sizer_res.can_trade) else min(1500.0, avail_cap),
+                    holding_horizon_days=20
+                )
+            except Exception as ee:
+                logger.debug(f"[COPILOT] Trade evaluation failed: {ee}")
 
         # ─────────────────────────────────────────────────────────────────────────
         # HARD VETO OVERRIDE EVALUATION
         # ─────────────────────────────────────────────────────────────────────────
         hard_veto_reasons: List[str] = []
+        if not has_price:
+            hard_veto_reasons.append("PRICE_UNAVAILABLE: No verified market price available for position sizing.")
         if pit_stale:
             hard_veto_reasons.append("STALE_OR_FABRICATED_FUNDAMENTALS: Lacks verified point-in-time financial statements.")
-        if not sizer_res.can_trade:
+        if sizer_res is not None and not sizer_res.can_trade:
             hard_veto_reasons.extend(sizer_res.veto_reasons)
         if eval_res.get("coaching_status") == "COOLDOWN_ACTIVE":
             hard_veto_reasons.append(f"COOLDOWN_ACTIVE: {eval_res.get('advice')}")
@@ -1666,7 +1704,7 @@ class MultiAgentDeliberationEngine:
             hard_veto_reasons.extend(eval_res.get("violations"))
 
         coaching_snippet = ""
-        if eval_res:
+        if eval_res and sizer_res is not None:
             coaching_snippet = (
                 f"\n\n### Micro-Capital Execution & Trader DNA Coach\n"
                 f"- **Coaching Guard:** `{eval_res.get('coaching_status')}`\n"
@@ -1701,18 +1739,23 @@ class MultiAgentDeliberationEngine:
                 "\n".join(f"- `{v}`" for v in hard_veto_reasons)
             )
 
+        price_str = f"₹{price:.2f}" if has_price else "Unavailable"
+        target_str = f"₹{target:.2f}" if target is not None else "Unavailable"
+        stop_str = f"₹{stop:.2f}" if stop is not None else "Unavailable"
+        rr_disp = sizer_res.net_rr if (sizer_res is not None and sizer_res.can_trade) else rr_ratio
+
         memo = (
             f"## Portfolio Manager Judicial Decision\n\n"
             f"**Recommendation:** `{verdict}`  \n"
-            f"**Conviction Score:** `{conviction}/100` · **Risk/Reward Asymmetry:** `{sizer_res.net_rr if sizer_res.can_trade else rr_ratio}:1`\n\n"
+            f"**Conviction Score:** `{conviction}/100` · **Risk/Reward Asymmetry:** `{rr_disp}:1`\n\n"
             f"---\n\n"
             f"### Synthesis of Arguments\n"
             f"- **Weighing the Bull Case:** Operating capital compounding (ROE: {f.get('roe_pct', 'N/A')}%) and positive 20-day institutional momentum outweigh cyclical multiple concerns.\n"
-            f"- **Factoring the Bear Constraints:** Econometric invalidation floor at ₹{stop:.2f} bounds downside capital exposure.{ml_snippet}{regime_snippet}\n\n"
+            f"- **Factoring the Bear Constraints:** Econometric invalidation floor at {stop_str} bounds downside capital exposure.{ml_snippet}{regime_snippet}\n\n"
             f"### Execution Parameters\n"
-            f"- **Entry Anchor:** `₹{price:.2f}` (Current Settled Price)\n"
-            f"- **Upside Objective (80% CI Target):** `₹{target:.2f}` (`+{upside:.1f}%`)\n"
-            f"- **Invalidation Floor (Stop Loss):** `₹{stop:.2f}` (`-{risk:.1f}%`)\n"
+            f"- **Entry Anchor:** `{price_str}` (Current Settled Price)\n"
+            f"- **Upside Objective (80% CI Target):** `{target_str}` (`+{upside:.1f}%`)\n"
+            f"- **Invalidation Floor (Stop Loss):** `{stop_str}` (`-{risk:.1f}%`)\n"
             f"- **Position Horizon:** `2 to 8 Weeks` · Rebalance on 200 SMA violation.{coaching_snippet}{veto_block}"
         )
 
@@ -1723,7 +1766,17 @@ class MultiAgentDeliberationEngine:
             "stop_loss": stop,
             "can_trade": len(hard_veto_reasons) == 0,
             "hard_veto_reasons": hard_veto_reasons,
-            "position_sizing": sizer_res.__dict__,
+            "position_sizing": sizer_res.__dict__ if sizer_res is not None else {
+                "can_trade": False,
+                "allocated_capital": 0.0,
+                "shares": 0,
+                "veto_reasons": ["PRICE_UNAVAILABLE: No verified market price available for position sizing."],
+                "net_rr": 0.0,
+                "gross_rr": 0.0,
+                "fee_drag_pct": 0.0,
+                "win_friction": 0.0,
+                "roundtrip_friction": 0.0,
+            },
             "coaching": eval_res,
             "trader_dna_eval": eval_res,
             "regime_analogs": regime_report.to_dict() if regime_report and hasattr(regime_report, "to_dict") else None,
@@ -1761,19 +1814,21 @@ class MultiAgentDeliberationEngine:
             verdict_meta: Dict[str, Any] = {}
 
             if is_live_llm_configured():
+                has_p = price is not None and price > 0
                 roe_fmt = f"{fundamentals.get('roe_pct'):.1f}%" if fundamentals.get('roe_pct') is not None else "N/A"
                 opm_fmt = f"{fundamentals.get('opm_pct'):.1f}%" if fundamentals.get('opm_pct') is not None else "N/A"
-                ret_fmt = f"{technicals.get('ret_20d_pct'):+.2f}%" if technicals.get('ret_20d_pct') is not None else "0.00%"
-                target_fmt = f"₹{forecast.get('expected_20d_price', price):.2f}" if forecast.get('expected_20d_price') is not None else f"₹{price:.2f}"
+                ret_fmt = f"{technicals.get('ret_20d_pct'):+.2f}%" if technicals.get('ret_20d_pct') is not None else "N/A"
+                target_fmt = f"₹{forecast.get('expected_20d_price'):.2f}" if forecast.get('expected_20d_price') is not None else (f"₹{price:.2f}" if has_p else "Unavailable")
                 pe_fmt = f"{fundamentals.get('ttm_pe'):.1f}x" if fundamentals.get('ttm_pe') is not None else "N/A"
                 de_fmt = f"{fundamentals.get('debt_to_equity'):.2f}x" if fundamentals.get('debt_to_equity') is not None else "N/A"
-                floor_fmt = f"₹{forecast.get('invalidation_floor', price * 0.94):.2f}" if forecast.get('invalidation_floor') is not None else f"₹{price * 0.94:.2f}"
+                floor_fmt = f"₹{forecast.get('invalidation_floor'):.2f}" if forecast.get('invalidation_floor') is not None else (f"₹{price * 0.94:.2f}" if has_p else "Unavailable")
+                price_fmt = f"₹{price:.2f}" if has_p else "Unavailable"
 
                 try:
                     bull_content = await self._stream_llm_role(
                         role="Bullish Research & Momentum Analyst",
                         instruction=(
-                            f"Present the strongest data-backed bullish thesis for {primary_sym} ({company_name}) at ₹{price:.2f}. "
+                            f"Present the strongest data-backed bullish thesis for {primary_sym} ({company_name}) at {price_fmt}. "
                             f"Cite ROE ({roe_fmt}), OPM ({opm_fmt}), "
                             f"20D momentum ({ret_fmt}), and GARCH 20D target {target_fmt}."
                         ),
@@ -1813,13 +1868,14 @@ class MultiAgentDeliberationEngine:
             token_usage = telemetry.get("token_usage") or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
             fc = forecast or {}
+            has_p = price is not None and price > 0
             result = {
                 "symbol": primary_sym,
-                "verdict": verdict_meta.get("verdict", "TACTICAL_SWING_LONG"),
-                "conviction_score": verdict_meta.get("conviction_score", 75),
+                "verdict": verdict_meta.get("verdict", "ABSTAIN"),
+                "conviction_score": verdict_meta.get("conviction_score"),
                 "entry_price": price,
-                "target_price": verdict_meta.get("target_price") or fc.get("expected_20d_price", round(price * 1.05, 2)),
-                "stop_loss": verdict_meta.get("stop_loss") or fc.get("invalidation_floor", round(price * 0.95, 2)),
+                "target_price": verdict_meta.get("target_price") if verdict_meta.get("target_price") is not None else (fc.get("expected_20d_price") if fc.get("expected_20d_price") is not None else (round(price * 1.05, 2) if has_p else None)),
+                "stop_loss": verdict_meta.get("stop_loss") if verdict_meta.get("stop_loss") is not None else (fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.95, 2) if has_p else None)),
                 "can_trade": verdict_meta.get("can_trade", True),
                 "hard_veto_reasons": verdict_meta.get("hard_veto_reasons", []),
                 "position_sizing": verdict_meta.get("position_sizing", {}),
@@ -1875,15 +1931,18 @@ class MultiAgentDeliberationEngine:
         model_used = telemetry.get("model_id") or ("groq:gpt-oss-120b" if live_llm else "local:deterministic-quant")
         token_usage = telemetry.get("token_usage") or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
+        ml_fc_obj = primary_stock.get("ml_forecast") or {}
+        conv_score = ml_fc_obj.get("conviction_score") if ml_fc_obj.get("valid") else None
         result = {
             "symbol": primary_sym,
             "verdict": "QUANT_ANALYSIS_COMPLETE",
-            "conviction_score": primary_stock.get("ml_forecast", {}).get("conviction_score", 75),
-            "entry_price": price,
-            "target_price": fc.get("expected_20d_price", round(price * 1.05, 2)),
-            "stop_loss": fc.get("invalidation_floor", round(price * 0.95, 2)),
+            "conviction_score": conv_score,
+            "entry_price": price if price else None,
+            "target_price": fc.get("expected_20d_price"),
+            "stop_loss": fc.get("invalidation_floor"),
             "conversational_response": reply_content,
             "ml_forecast": primary_stock.get("ml_forecast"),
+            "price_evidence": primary_stock.get("price_evidence"),
             "model_used": model_used,
             "token_usage": token_usage
         }

@@ -26,7 +26,7 @@ logger = logging.getLogger("notifications.web_push")
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DATA_DIR = os.path.join(ROOT_DIR, "data")
-DB_PATH = os.path.join(DATA_DIR, "market_lab.db")
+DB_PATH = os.getenv("MIL_DATABASE_PATH") or os.getenv("DATABASE_PATH") or os.path.join(DATA_DIR, "market_lab.db")
 VAPID_FILE = os.path.join(DATA_DIR, "vapid.json")
 VAPID_PEM_PATH = os.path.join(DATA_DIR, "vapid_private.pem")
 DEFAULT_CLAIMS_EMAIL = "mailto:support@marketintelligencelab.com"
@@ -36,8 +36,11 @@ _CACHED_KEYS: Optional[Dict[str, str]] = None
 
 
 def _get_db():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    return DatabaseManager(DB_PATH).get_connection()
+    target_db = DB_PATH
+    if target_db == os.path.join(DATA_DIR, "market_lab.db"):
+        target_db = os.getenv("MIL_DATABASE_PATH") or os.getenv("DATABASE_PATH") or target_db
+    os.makedirs(os.path.dirname(os.path.abspath(target_db)), exist_ok=True)
+    return DatabaseManager(target_db).get_connection()
 
 
 def init_push_tables():

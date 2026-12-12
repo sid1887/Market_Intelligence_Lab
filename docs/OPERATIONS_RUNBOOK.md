@@ -74,3 +74,13 @@ cd frontend && npm run dev
 MIL_OFFLINE_TEST_MODE=1 PYTHONPATH=. ./.venv/bin/pytest tests/test_phase4_recovery_and_freshness.py --tb=short -q
 cd frontend && npx tsc --noEmit && npm run build
 ```
+
+---
+
+## 5. Current Workstream Contracts & Historical Documents
+- **Hermetic Test Isolation**: `tests/conftest.py` unconditionally forces `MIL_DATABASE_PATH`, `DATABASE_PATH`, and `MIL_OFFLINE_TEST_MODE=1` to a fresh temp DB before any `src.*` import whenever `MIL_ALLOW_LIVE_DB_TESTS != "1"`.
+- **Canonical ML Serving & Warm-Up**: Both `GET /api/v1/ml/forecast/{symbol}` and `GET /api/v1/ml/forecast/{symbol}/shap` route through `WalkForwardMLTrainer.predict_for_symbol`, excluding `burn_in_complete = 0` (`< 21` sessions) across `quant_factors_daily`, physical `factors_daily`, `.milz`, and serving. Render ML forecasts remain withheld (`valid: false`) until champion artifacts and SHA-256 manifests are delivered.
+- **Champion Artifact Handoff (`cloud_ml_tournament.yml` -> Render)**: `scripts/train_and_package_champions.py` hydrates `data/cloud_seed_snapshot.json.gz` into a clean runner DB, verifies `verified_symbol_count`, `verified_factor_count` (joined to eligible verified OHLCV), and `nifty50_tri_count`, fails closed as `INSUFFICIENT_DATA` or `NOT_PROMOTED` when gates are unmet, and transfers promoted `.joblib` bundles via `POST /api/v1/internal/sync-champion-artifacts` using the dedicated `MIL_ARTIFACT_SYNC_SECRET` (no fallback to general internal sync tokens because `joblib.load()` is a trusted-code deserialization boundary).
+- **EOD Snapshot Persistence (`cloud_eod_sync.yml`)**: `scripts/cloud_worker.py --mode eod` pushes live OHLCV/factor deltas to Render `POST /api/v1/internal/sync` and exports `data/cloud_seed_snapshot.json.gz` as a 14-day workflow artifact (`if-no-files-found: error`). Automatic Git commits/pushes remain disabled during overhaul; re-enabling Git snapshot persistence or wiring external durable object storage for Render cold-start survival requires explicit authorization.
+- **B2 Recovery Scope**: Part A (read-only dry-run verified across `504/504` `NSE_PRIMARY` sessions, `458,596` candidate bars + `NIFTY 50 TRI`) is kept separate from Part B (`securities_master` alias/rename migrations). Neither is executed without explicit authorization.
+- **Historical Reports**: Legacy root reports (`AUDIT_BASELINE.md`, `milestone_b5_*.md`, `p0_remediation_evidence.json`) are historical snapshots superseded by `MIL_ENGINEERING_MASTER_PLAN.md` and this runbook.

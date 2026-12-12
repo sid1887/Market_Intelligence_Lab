@@ -16,16 +16,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: "pip"
 
       - name: Install Fast Worker Dependencies
@@ -42,9 +42,32 @@ jobs:
         run: |
           python scripts/cloud_worker.py --mode eod
 
-      - name: Commit & Push Updated Cloud Seed Snapshot
+      - name: Verify Fresh Snapshot Export & Metadata Checksum
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/cloud_seed_snapshot.json.gz 2>/dev/null || true
-          git diff --staged --quiet || (git commit -m "chore(data): daily EOD OHLCV & factor snapshot sync [skip ci]" && git push)
+          python -c '
+          import hashlib, json
+          from pathlib import Path
+          meta = json.loads(Path("data/cloud_seed_snapshot_export_meta.json").read_text(encoding="utf-8"))
+          actual_sha = hashlib.sha256(Path("data/cloud_seed_snapshot.json.gz").read_bytes()).hexdigest()
+          assert actual_sha == meta["snapshot_sha256"], "Snapshot SHA-256 mismatch vs export metadata!"
+          assert meta["ohlcv_rows"] > 0, "Exported snapshot has 0 OHLCV rows!"
+          assert meta.get("max_ohlcv_date"), "Exported snapshot missing max_ohlcv_date!"
+          assert meta.get("snapshot_age_days") is not None and meta["snapshot_age_days"] <= meta.get("max_allowed_age_days", 5), f"Exported snapshot too stale: age={meta.get(\"snapshot_age_days\")}d"
+          assert meta.get("synced") is True, "Backend EOD sync did not succeed (synced != True)!"
+          print(f"[EOD-GATE] Fresh snapshot verified: max_ohlcv={meta[\"max_ohlcv_date\"]} ohlcv={meta[\"ohlcv_rows\"]} factors={meta[\"factor_rows\"]} synced={meta[\"synced\"]} sha256={actual_sha[:12]}...")
+          '
+
+      - name: Upload Downloadable EOD Snapshot Audit Artifact (Non-Runtime)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mil-eod-cloud-seed-snapshot
+          path: |
+            data/cloud_seed_snapshot.json.gz
+            data/cloud_seed_snapshot_export_meta.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Auto-Commit & Push Disabled During Overhaul
+        if: false
+        run: |
+          echo "Workflow auto-commit/push disabled during overhaul; push manually after review."

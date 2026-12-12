@@ -186,3 +186,21 @@ def test_07_candidate_sources_fallback_matrix(test_fetcher):
     assert "NSE_PRIMARY" in source_ids
     assert "NSE_SEC_BHAVDATA_MODERN" in source_ids
     assert "BSE_MIRROR" in source_ids
+
+
+def test_08_special_weekend_session_allowed_ordinary_weekend_blocked(test_fetcher):
+    """
+    Test 8: Special weekend session (2026-11-08 Diwali Muhurat Trading) checks cache/sources,
+    while ordinary closed weekend (2026-11-07 Saturday) fails closed without attempting fetch.
+    """
+    # Ordinary Saturday -> must not attempt fetch
+    assert test_fetcher.fetch_daily_bhavcopy("2026-11-07") is None
+    assert test_fetcher.last_fetch_meta["fetch_attempted"] is False
+
+    # Sunday 2026-11-08 Muhurat Trading -> must check cache and return cached UDIFF ZIP
+    target_cache = test_fetcher.cache_dir / "2026" / "11" / "BhavCopy_NSE_CM_0_0_0_20261108_F_0000.csv.zip"
+    create_mock_zip(target_cache, "BhavCopy_NSE_CM_0_0_0_20261108_F_0000.csv", "TradDt,BizDt\n")
+    res_path = test_fetcher.fetch_daily_bhavcopy("2026-11-08")
+    assert res_path == target_cache
+    assert test_fetcher.last_fetch_meta["fetch_attempted"] is True
+    assert test_fetcher.last_fetch_meta["source_id"] == "NSE_PRIMARY"

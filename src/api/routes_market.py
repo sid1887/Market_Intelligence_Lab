@@ -476,7 +476,7 @@ def get_stock_tearsheet(
 
     # Check OHLCV presence and bar count (reading only necessary columns)
     cur.execute(
-        f"SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()} ORDER BY trading_date DESC LIMIT 1",
+        f"SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty, source, price_basis, provenance_class, data_status FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()} ORDER BY trading_date DESC LIMIT 1",
         (sym,)
     )
     ohlcv_row = cur.fetchone()
@@ -506,7 +506,7 @@ def get_stock_tearsheet(
         if in_memory_candles:
             ohlcv_count = len(in_memory_candles)
             cur.execute(
-                f"SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()} ORDER BY trading_date DESC LIMIT 1",
+                f"SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty, source, price_basis, provenance_class, data_status FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()} ORDER BY trading_date DESC LIMIT 1",
                 (sym,)
             )
             latest_row = cur.fetchone()
@@ -784,25 +784,43 @@ def get_stock_tearsheet(
                 opm_pct = safe_float(r2[0], 2)
 
     # Coalesce fundamental ratios from audited financial_statements_annual if still None
+    fund_basis = "OBSERVED_FACTORS" if any(v is not None for v in (roe_pct, debt_to_equity, ttm_pe, opm_pct)) else "UNAVAILABLE"
+    fund_period_end = factors_row["trading_date"] if (factors_row and fund_basis == "OBSERVED_FACTORS") else None
+    fund_filing_date = None
     if debt_to_equity is None or opm_pct is None or roe_pct is None:
         try:
+            as_of_dt = ohlcv_row["trading_date"]
+            fa_cols = {r[1] for r in cur.execute("PRAGMA table_info(financial_statements_annual)").fetchall()}
+            fa_imp_sql = "AND COALESCE(is_sector_imputed, 0) = 0" if "is_sector_imputed" in fa_cols else ""
             cur.execute(
-                """
-                SELECT total_debt, total_equity, ebitda, revenue, net_profit
+                f"""
+                SELECT total_debt, total_equity, ebitda, revenue, net_profit, period_end_date, filing_date
                 FROM financial_statements_annual
-                WHERE symbol = ? AND total_equity IS NOT NULL AND total_equity > 0
+                WHERE symbol = ?
+                  AND total_equity IS NOT NULL AND total_equity > 0
+                  {fa_imp_sql}
+                  AND COALESCE(filing_date, period_end_date) IS NOT NULL
+                  AND COALESCE(filing_date, period_end_date) <= ?
                 ORDER BY period_end_date DESC LIMIT 1
                 """,
-                (sym,)
+                (sym, as_of_dt)
             )
             fa_row = cur.fetchone()
             if fa_row:
+                used_annual = False
                 if debt_to_equity is None and fa_row["total_debt"] is not None and fa_row["total_equity"]:
                     debt_to_equity = round(float(fa_row["total_debt"]) / float(fa_row["total_equity"]), 4)
+                    used_annual = True
                 if opm_pct is None and fa_row["ebitda"] is not None and fa_row["revenue"] and float(fa_row["revenue"]) > 0:
                     opm_pct = round(float(fa_row["ebitda"]) / float(fa_row["revenue"]) * 100.0, 2)
+                    used_annual = True
                 if roe_pct is None and fa_row["net_profit"] is not None and fa_row["total_equity"] and float(fa_row["total_equity"]) > 0:
                     roe_pct = round(float(fa_row["net_profit"]) / float(fa_row["total_equity"]) * 100.0, 2)
+                    used_annual = True
+                if used_annual:
+                    fund_basis = "COMPUTED_FROM_ANNUAL" if fund_basis == "UNAVAILABLE" else "MIXED_FACTORS_AND_ANNUAL"
+                    fund_period_end = fa_row["period_end_date"]
+                    fund_filing_date = fa_row["filing_date"]
         except Exception:
             pass
 
@@ -1025,7 +1043,12 @@ def get_stock_tearsheet(
             "volume": ohlcv_vol,
             "delivery_qty": ohlcv_deliv_qty,
             "delivery_pct": delivery_pct,
-            "turnover_cr": turnover_cr
+            "turnover_cr": turnover_cr,
+            "price_source": ohlcv_row["source"] if "source" in ohlcv_row.keys() else None,
+            "price_basis": ohlcv_row["price_basis"] if "price_basis" in ohlcv_row.keys() else None,
+            "provenance_class": ohlcv_row["provenance_class"] if "provenance_class" in ohlcv_row.keys() else None,
+            "data_status": ohlcv_row["data_status"] if "data_status" in ohlcv_row.keys() else None,
+            "quote_type": "EOD",
         },
         "technicals": {
             "ret_1d": ret1d,
@@ -1053,6 +1076,11 @@ def get_stock_tearsheet(
             "debt_to_equity": debt_to_equity,
             "ttm_pe": ttm_pe,
             "opm_pct": opm_pct
+        },
+        "fundamentals_provenance": {
+            "basis": fund_basis,
+            "period_end_date": fund_period_end,
+            "filing_date": fund_filing_date,
         },
         "ml_forecast": ml_forecast,
         "catalyst": catalyst,

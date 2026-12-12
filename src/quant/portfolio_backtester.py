@@ -409,71 +409,41 @@ class PortfolioBacktester:
         daily_yield_factor = ((1.0 + cash_hurdle_rate) ** (1.0 / 252.0)) - 1.0 if cash_hurdle_rate > 0 else 0.0
 
         # 5. Day-by-Day Walk-Forward Simulation Loop
+        # Signals computed at EOD t are queued and executed at Session t+1 Open (no T+0 look-ahead in Day t EOD NAV)
+        pending_rebalance: Optional[Dict[str, Any]] = None
+
         for step_idx, date_str in enumerate(trading_dates):
-            # Evaluate if rebalance session
-            is_rebalance_session = (step_idx % cadence == 0)
+            # 5a. Execute any pending rebalance queued at EOD t-1 using Session t Open prices
+            if pending_rebalance is not None:
+                signal_date = pending_rebalance["signal_date"]
+                target_weights = pending_rebalance["target_weights"]
+                target_symbols = pending_rebalance["target_symbols"]
+                b_val = pending_rebalance["b_val"]
+                target_cash_weight = pending_rebalance["target_cash_weight"]
+                target_equity_weight = pending_rebalance["target_equity_weight"]
+                pending_rebalance = None
 
-            if is_rebalance_session:
                 total_rebalances += 1
-
-                # 5a. Current Portfolio Valuation before trades
+                exec_prices: Dict[str, float] = {}
                 current_stock_value = 0.0
-                for sym, qty in holdings.items():
-                    price = price_map.get((sym, date_str)) or last_known_close.get(sym, 0.0)
-                    if price > 0:
-                        last_known_close[sym] = price
-                    current_stock_value += qty * price
+                all_symbols = sorted(set(list(holdings.keys()) + target_symbols))
+                for sym in all_symbols:
+                    p = open_price_map.get((sym, date_str)) or price_map.get((sym, date_str)) or last_known_close.get(sym, 0.0)
+                    if p > 0:
+                        exec_prices[sym] = p
+                    if sym in holdings:
+                        current_stock_value += holdings[sym] * exec_prices.get(sym, last_known_close.get(sym, 0.0))
 
                 nav_before = cash + current_stock_value
                 if nav_before <= 0:
                     nav_before = initial_capital
 
-                # 5b. Score universe point-in-time
-                ranked_candidates = self._score_universe_at_date(date_str, strategy_mode, active_models)
-
-                # Pillar 1: Turnover Hysteresis Buffer (+delta on incumbent holdings)
-                if hysteresis_buffer > 0 and len(holdings) > 0:
-                    current_held_set = set(holdings.keys())
-                    buffered_candidates = []
-                    for sym, s_val in ranked_candidates:
-                        bonus = hysteresis_buffer if sym in current_held_set else 0.0
-                        buffered_candidates.append((sym, s_val + bonus))
-                    buffered_candidates.sort(key=lambda x: x[1], reverse=True)
-                    top_candidates = buffered_candidates[:top_n]
-                else:
-                    top_candidates = ranked_candidates[:top_n]
-
-                target_symbols = [c[0] for c in top_candidates]
-
-                # Pillar 2: Regime-Gated Dynamic Cash Allocation
-                b_val = breadth_map.get(date_str, 0.60)
-                if enable_dynamic_cash and b_val is not None:
-                    if b_val >= 0.50:
-                        target_cash_weight = 0.00
-                    elif b_val >= 0.35:
-                        target_cash_weight = 0.20
-                    else:
-                        target_cash_weight = 0.40
-                else:
-                    target_cash_weight = 0.00
-
-                target_equity_weight = 1.0 - target_cash_weight
-
-                target_weights: Dict[str, float] = {}
-                if target_symbols:
-                    w_each = target_equity_weight / len(target_symbols)
-                    for sym in target_symbols:
-                        target_weights[sym] = w_each
-
-                # 5c. Calculate Target Quantities & Plan Trades (ADR-0009: Execution at Session t+1 Open)
-                all_symbols = sorted(set(list(holdings.keys()) + target_symbols))
                 sells_queue: List[Dict[str, Any]] = []
                 buys_queue: List[Dict[str, Any]] = []
                 turnover_volume = 0.0
-                next_date_str = trading_dates[step_idx + 1] if step_idx + 1 < len(trading_dates) else date_str
 
                 for sym in all_symbols:
-                    p = open_price_map.get((sym, next_date_str)) or price_map.get((sym, next_date_str)) or price_map.get((sym, date_str)) or last_known_close.get(sym, 0.0)
+                    p = exec_prices.get(sym, 0.0)
                     if p <= 0:
                         continue
 
@@ -503,7 +473,7 @@ class PortfolioBacktester:
                 session_friction = 0.0
                 session_orders = 0
 
-                # 5d. EXECUTE SELLS FIRST (Recycle capital)
+                # EXECUTE SELLS FIRST (Recycle capital)
                 for s in sells_queue:
                     sym = s["symbol"]
                     s_qty = s["quantity"]
@@ -527,14 +497,13 @@ class PortfolioBacktester:
                     else:
                         holdings[sym] = rem_qty
 
-                # 5e. EXECUTE BUYS SECOND (With Cash Solvency Clamping)
+                # EXECUTE BUYS SECOND (With Cash Solvency Clamping)
                 for b in buys_queue:
                     sym = b["symbol"]
                     desired_qty = b["desired_quantity"]
                     p = b["price"]
                     curr_qty = b["current_qty"]
 
-                    # Solvency clamp: strictly enforce non-negative cash
                     cost_per_share = p * (1.0 + b_friction_rate)
                     max_affordable = math.floor(cash / cost_per_share) if cost_per_share > 0 else 0
                     exec_qty = min(desired_qty, max_affordable)
@@ -555,14 +524,13 @@ class PortfolioBacktester:
                     holdings[sym] = curr_qty + exec_qty
                     last_known_close[sym] = p
 
-                # Recompute NAV after rebalance
-                new_invested = sum(holdings[s] * (price_map.get((s, date_str)) or last_known_close.get(s, 0.0)) for s in holdings)
+                new_invested = sum(holdings[s] * exec_prices.get(s, last_known_close.get(s, 0.0)) for s in holdings)
                 nav_after = cash + new_invested
                 turnover_pct = (turnover_volume / (2.0 * nav_before) * 100.0) if nav_before > 0 else 0.0
 
                 rebalance_log.append({
-                    "date": date_str,
-                    "execution_date": next_date_str,
+                    "date": signal_date,
+                    "execution_date": date_str,
                     "nav": round(nav_after, 2),
                     "nav_before": round(nav_before, 2),
                     "nav_after": round(nav_after, 2),
@@ -582,7 +550,7 @@ class PortfolioBacktester:
                 cash += daily_interest
                 total_cash_yield_earned += daily_interest
 
-            # 5g. End-of-Day Mark-to-Market Valuation
+            # 5g. End-of-Day Mark-to-Market Valuation (strictly at EOD t Close)
             daily_invested = 0.0
             for sym, qty in holdings.items():
                 p = price_map.get((sym, date_str)) or last_known_close.get(sym, 0.0)
@@ -606,6 +574,52 @@ class PortfolioBacktester:
                 "drawdown_pct": 0.0,            # Populated in pass below
                 "benchmark_drawdown_pct": 0.0   # Populated in pass below
             })
+
+            # 5h. Evaluate Rebalance Signal at EOD t for execution at Session t+1 Open
+            is_rebalance_session = (step_idx % cadence == 0)
+            if is_rebalance_session and step_idx + 1 < len(trading_dates):
+                ranked_candidates = self._score_universe_at_date(date_str, strategy_mode, active_models)
+
+                if hysteresis_buffer > 0 and len(holdings) > 0:
+                    current_held_set = set(holdings.keys())
+                    buffered_candidates = []
+                    for sym, s_val in ranked_candidates:
+                        bonus = hysteresis_buffer if sym in current_held_set else 0.0
+                        buffered_candidates.append((sym, s_val + bonus))
+                    buffered_candidates.sort(key=lambda x: x[1], reverse=True)
+                    top_candidates = buffered_candidates[:top_n]
+                else:
+                    top_candidates = ranked_candidates[:top_n]
+
+                target_symbols = [c[0] for c in top_candidates]
+
+                b_val = breadth_map.get(date_str, 0.60)
+                if enable_dynamic_cash and b_val is not None:
+                    if b_val >= 0.50:
+                        target_cash_weight = 0.00
+                    elif b_val >= 0.35:
+                        target_cash_weight = 0.20
+                    else:
+                        target_cash_weight = 0.40
+                else:
+                    target_cash_weight = 0.00
+
+                target_equity_weight = 1.0 - target_cash_weight
+
+                target_weights: Dict[str, float] = {}
+                if target_symbols:
+                    w_each = target_equity_weight / len(target_symbols)
+                    for sym in target_symbols:
+                        target_weights[sym] = w_each
+
+                pending_rebalance = {
+                    "signal_date": date_str,
+                    "target_weights": target_weights,
+                    "target_symbols": target_symbols,
+                    "b_val": b_val,
+                    "target_cash_weight": target_cash_weight,
+                    "target_equity_weight": target_equity_weight,
+                }
 
         # 6. Compute Drawdown Curves
         peak_nav = initial_capital

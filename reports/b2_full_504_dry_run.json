@@ -1,0 +1,4143 @@
+{
+  "product_eligible_eq_universe": 1128,
+  "total_authoritative_sessions": 504,
+  "total_bounded_missing_symbol_sessions": 558647,
+  "sourced_sessions": 504,
+  "failed_sessions": 0,
+  "expected_recoverable_upserts_from_sourced_sessions": 458596,
+  "total_unrecovered_symbol_sessions": 100051,
+  "unrecovered_reason_counts": {
+    "BEFORE_FIRST_OBSERVED_ARCHIVE_BAR_NULL_LISTING_DATE": 71658,
+    "RENAMED_OR_POST_MIGRATION_LTIM_TO_LTM": 187,
+    "OTHER_SERIES_POLICY_EXCLUSION": 26402,
+    "UNRESOLVED_ABSENT_WITHIN_OBSERVED_SPAN": 911,
+    "UNRESOLVED_NEVER_OBSERVED_IN_504_ARCHIVES": 504,
+    "UNRESOLVED_POST_LAST_OBSERVED_NULL_DELISTING": 389
+  },
+  "non_eq_series_breakdown": {
+    "BE": 23861,
+    "SM": 2042,
+    "BZ": 380,
+    "ST": 119
+  },
+  "top_20_unrecovered_symbols": [
+    [
+      "DRONACHRYA",
+      504
+    ],
+    [
+      "BRIGHTOUTD",
+      481
+    ],
+    [
+      "BAHETI",
+      481
+    ],
+    [
+      "EVONILE",
+      479
+    ],
+    [
+      "BLSPOLY",
+      478
+    ],
+    [
+      "ABCIND",
+      477
+    ],
+    [
+      "EDELALTS",
+      477
+    ],
+    [
+      "INDTONER",
+      476
+    ],
+    [
+      "ARHAM",
+      476
+    ],
+    [
+      "BONDADA",
+      475
+    ],
+    [
+      "ICICILIFE",
+      471
+    ],
+    [
+      "BONFIG",
+      471
+    ],
+    [
+      "IIRM",
+      470
+    ],
+    [
+      "FUSIONCX",
+      470
+    ],
+    [
+      "HDFIRE",
+      469
+    ],
+    [
+      "ASHIKAG",
+      467
+    ],
+    [
+      "GSPLTRANS",
+      466
+    ],
+    [
+      "ADROITIND",
+      466
+    ],
+    [
+      "EBIX",
+      465
+    ],
+    [
+      "APOORVA",
+      465
+    ]
+  ],
+  "source_id_counts": {
+    "NSE_PRIMARY": 504
+  },
+  "failure_reason_counts": {},
+  "per_session_summary": [
+    {
+      "date": "2024-11-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 797,
+      "expected_upserts_for_missing_rows": 797,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-11-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 798,
+      "expected_upserts_for_missing_rows": 798,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 801,
+      "expected_upserts_for_missing_rows": 801,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 802,
+      "expected_upserts_for_missing_rows": 802,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 802,
+      "expected_upserts_for_missing_rows": 802,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 802,
+      "expected_upserts_for_missing_rows": 802,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 801,
+      "expected_upserts_for_missing_rows": 801,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 810,
+      "expected_upserts_for_missing_rows": 810,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 809,
+      "expected_upserts_for_missing_rows": 809,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 809,
+      "expected_upserts_for_missing_rows": 809,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 807,
+      "expected_upserts_for_missing_rows": 807,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 808,
+      "expected_upserts_for_missing_rows": 808,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 810,
+      "expected_upserts_for_missing_rows": 810,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 811,
+      "expected_upserts_for_missing_rows": 811,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 811,
+      "expected_upserts_for_missing_rows": 811,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 810,
+      "expected_upserts_for_missing_rows": 810,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 810,
+      "expected_upserts_for_missing_rows": 810,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 814,
+      "expected_upserts_for_missing_rows": 814,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 814,
+      "expected_upserts_for_missing_rows": 814,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 813,
+      "expected_upserts_for_missing_rows": 813,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 814,
+      "expected_upserts_for_missing_rows": 814,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 821,
+      "expected_upserts_for_missing_rows": 821,
+      "failure_reason": null
+    },
+    {
+      "date": "2024-12-31",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 819,
+      "expected_upserts_for_missing_rows": 819,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 818,
+      "expected_upserts_for_missing_rows": 818,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 818,
+      "expected_upserts_for_missing_rows": 818,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 819,
+      "expected_upserts_for_missing_rows": 819,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 821,
+      "expected_upserts_for_missing_rows": 821,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 822,
+      "expected_upserts_for_missing_rows": 822,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 821,
+      "expected_upserts_for_missing_rows": 821,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 821,
+      "expected_upserts_for_missing_rows": 821,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 819,
+      "expected_upserts_for_missing_rows": 819,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 822,
+      "expected_upserts_for_missing_rows": 822,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 821,
+      "expected_upserts_for_missing_rows": 821,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 822,
+      "expected_upserts_for_missing_rows": 822,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 821,
+      "expected_upserts_for_missing_rows": 821,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 821,
+      "expected_upserts_for_missing_rows": 821,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 826,
+      "expected_upserts_for_missing_rows": 826,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 826,
+      "expected_upserts_for_missing_rows": 826,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 826,
+      "expected_upserts_for_missing_rows": 826,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 825,
+      "expected_upserts_for_missing_rows": 825,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 825,
+      "expected_upserts_for_missing_rows": 825,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 829,
+      "expected_upserts_for_missing_rows": 829,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 829,
+      "expected_upserts_for_missing_rows": 829,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-01-31",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 829,
+      "expected_upserts_for_missing_rows": 829,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 832,
+      "expected_upserts_for_missing_rows": 832,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 832,
+      "expected_upserts_for_missing_rows": 832,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 833,
+      "expected_upserts_for_missing_rows": 833,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 833,
+      "expected_upserts_for_missing_rows": 833,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 832,
+      "expected_upserts_for_missing_rows": 832,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 832,
+      "expected_upserts_for_missing_rows": 832,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 836,
+      "expected_upserts_for_missing_rows": 836,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 837,
+      "expected_upserts_for_missing_rows": 837,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 836,
+      "expected_upserts_for_missing_rows": 836,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 836,
+      "expected_upserts_for_missing_rows": 836,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 835,
+      "expected_upserts_for_missing_rows": 835,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 840,
+      "expected_upserts_for_missing_rows": 840,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 839,
+      "expected_upserts_for_missing_rows": 839,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 838,
+      "expected_upserts_for_missing_rows": 838,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 837,
+      "expected_upserts_for_missing_rows": 837,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 834,
+      "expected_upserts_for_missing_rows": 834,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 835,
+      "expected_upserts_for_missing_rows": 835,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 836,
+      "expected_upserts_for_missing_rows": 836,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 836,
+      "expected_upserts_for_missing_rows": 836,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-02-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 836,
+      "expected_upserts_for_missing_rows": 836,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 837,
+      "expected_upserts_for_missing_rows": 837,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 837,
+      "expected_upserts_for_missing_rows": 837,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 836,
+      "expected_upserts_for_missing_rows": 836,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 833,
+      "expected_upserts_for_missing_rows": 833,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 833,
+      "expected_upserts_for_missing_rows": 833,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 837,
+      "expected_upserts_for_missing_rows": 837,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 837,
+      "expected_upserts_for_missing_rows": 837,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 839,
+      "expected_upserts_for_missing_rows": 839,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 839,
+      "expected_upserts_for_missing_rows": 839,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 840,
+      "expected_upserts_for_missing_rows": 840,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 840,
+      "expected_upserts_for_missing_rows": 840,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 840,
+      "expected_upserts_for_missing_rows": 840,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 840,
+      "expected_upserts_for_missing_rows": 840,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 840,
+      "expected_upserts_for_missing_rows": 840,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 844,
+      "expected_upserts_for_missing_rows": 844,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-03-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 859,
+      "expected_upserts_for_missing_rows": 859,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 859,
+      "expected_upserts_for_missing_rows": 859,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 862,
+      "expected_upserts_for_missing_rows": 862,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 861,
+      "expected_upserts_for_missing_rows": 861,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 861,
+      "expected_upserts_for_missing_rows": 861,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 858,
+      "expected_upserts_for_missing_rows": 858,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 858,
+      "expected_upserts_for_missing_rows": 858,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 858,
+      "expected_upserts_for_missing_rows": 858,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 858,
+      "expected_upserts_for_missing_rows": 858,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-04-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 859,
+      "expected_upserts_for_missing_rows": 859,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 860,
+      "expected_upserts_for_missing_rows": 860,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 859,
+      "expected_upserts_for_missing_rows": 859,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 859,
+      "expected_upserts_for_missing_rows": 859,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 858,
+      "expected_upserts_for_missing_rows": 858,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 858,
+      "expected_upserts_for_missing_rows": 858,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 858,
+      "expected_upserts_for_missing_rows": 858,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 855,
+      "expected_upserts_for_missing_rows": 855,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 855,
+      "expected_upserts_for_missing_rows": 855,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 853,
+      "expected_upserts_for_missing_rows": 853,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 854,
+      "expected_upserts_for_missing_rows": 854,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 859,
+      "expected_upserts_for_missing_rows": 859,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 852,
+      "expected_upserts_for_missing_rows": 852,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-05-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 852,
+      "expected_upserts_for_missing_rows": 852,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 853,
+      "expected_upserts_for_missing_rows": 853,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 851,
+      "expected_upserts_for_missing_rows": 851,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 851,
+      "expected_upserts_for_missing_rows": 851,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 850,
+      "expected_upserts_for_missing_rows": 850,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 849,
+      "expected_upserts_for_missing_rows": 849,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 848,
+      "expected_upserts_for_missing_rows": 848,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 850,
+      "expected_upserts_for_missing_rows": 850,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 847,
+      "expected_upserts_for_missing_rows": 847,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 842,
+      "expected_upserts_for_missing_rows": 842,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 842,
+      "expected_upserts_for_missing_rows": 842,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 841,
+      "expected_upserts_for_missing_rows": 841,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 829,
+      "expected_upserts_for_missing_rows": 829,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 828,
+      "expected_upserts_for_missing_rows": 828,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 828,
+      "expected_upserts_for_missing_rows": 828,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 825,
+      "expected_upserts_for_missing_rows": 825,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 826,
+      "expected_upserts_for_missing_rows": 826,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 826,
+      "expected_upserts_for_missing_rows": 826,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 828,
+      "expected_upserts_for_missing_rows": 828,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 828,
+      "expected_upserts_for_missing_rows": 828,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 828,
+      "expected_upserts_for_missing_rows": 828,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-06-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 832,
+      "expected_upserts_for_missing_rows": 832,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 832,
+      "expected_upserts_for_missing_rows": 832,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 830,
+      "expected_upserts_for_missing_rows": 830,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 827,
+      "expected_upserts_for_missing_rows": 827,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 831,
+      "expected_upserts_for_missing_rows": 831,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 832,
+      "expected_upserts_for_missing_rows": 832,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 832,
+      "expected_upserts_for_missing_rows": 832,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 833,
+      "expected_upserts_for_missing_rows": 833,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 833,
+      "expected_upserts_for_missing_rows": 833,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 838,
+      "expected_upserts_for_missing_rows": 838,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 839,
+      "expected_upserts_for_missing_rows": 839,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 839,
+      "expected_upserts_for_missing_rows": 839,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 839,
+      "expected_upserts_for_missing_rows": 839,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 839,
+      "expected_upserts_for_missing_rows": 839,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 842,
+      "expected_upserts_for_missing_rows": 842,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 841,
+      "expected_upserts_for_missing_rows": 841,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 843,
+      "expected_upserts_for_missing_rows": 843,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-07-31",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 844,
+      "expected_upserts_for_missing_rows": 844,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 846,
+      "expected_upserts_for_missing_rows": 846,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 850,
+      "expected_upserts_for_missing_rows": 850,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 851,
+      "expected_upserts_for_missing_rows": 851,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 852,
+      "expected_upserts_for_missing_rows": 852,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 851,
+      "expected_upserts_for_missing_rows": 851,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 851,
+      "expected_upserts_for_missing_rows": 851,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 852,
+      "expected_upserts_for_missing_rows": 852,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 852,
+      "expected_upserts_for_missing_rows": 852,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 852,
+      "expected_upserts_for_missing_rows": 852,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 853,
+      "expected_upserts_for_missing_rows": 853,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 855,
+      "expected_upserts_for_missing_rows": 855,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 856,
+      "expected_upserts_for_missing_rows": 856,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 857,
+      "expected_upserts_for_missing_rows": 857,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 862,
+      "expected_upserts_for_missing_rows": 862,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 863,
+      "expected_upserts_for_missing_rows": 863,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 864,
+      "expected_upserts_for_missing_rows": 864,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-08-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 864,
+      "expected_upserts_for_missing_rows": 864,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 866,
+      "expected_upserts_for_missing_rows": 866,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 865,
+      "expected_upserts_for_missing_rows": 865,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 865,
+      "expected_upserts_for_missing_rows": 865,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 865,
+      "expected_upserts_for_missing_rows": 865,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 865,
+      "expected_upserts_for_missing_rows": 865,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 875,
+      "expected_upserts_for_missing_rows": 875,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 895,
+      "expected_upserts_for_missing_rows": 895,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 894,
+      "expected_upserts_for_missing_rows": 894,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 894,
+      "expected_upserts_for_missing_rows": 894,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 894,
+      "expected_upserts_for_missing_rows": 894,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 904,
+      "expected_upserts_for_missing_rows": 904,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 903,
+      "expected_upserts_for_missing_rows": 903,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 905,
+      "expected_upserts_for_missing_rows": 905,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 904,
+      "expected_upserts_for_missing_rows": 904,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 904,
+      "expected_upserts_for_missing_rows": 904,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 911,
+      "expected_upserts_for_missing_rows": 911,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 913,
+      "expected_upserts_for_missing_rows": 913,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 913,
+      "expected_upserts_for_missing_rows": 913,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 911,
+      "expected_upserts_for_missing_rows": 911,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 911,
+      "expected_upserts_for_missing_rows": 911,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 914,
+      "expected_upserts_for_missing_rows": 914,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-09-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 915,
+      "expected_upserts_for_missing_rows": 915,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 917,
+      "expected_upserts_for_missing_rows": 917,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 917,
+      "expected_upserts_for_missing_rows": 917,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 921,
+      "expected_upserts_for_missing_rows": 921,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 922,
+      "expected_upserts_for_missing_rows": 922,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 921,
+      "expected_upserts_for_missing_rows": 921,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 919,
+      "expected_upserts_for_missing_rows": 919,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 919,
+      "expected_upserts_for_missing_rows": 919,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 922,
+      "expected_upserts_for_missing_rows": 922,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 924,
+      "expected_upserts_for_missing_rows": 924,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 925,
+      "expected_upserts_for_missing_rows": 925,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 924,
+      "expected_upserts_for_missing_rows": 924,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 925,
+      "expected_upserts_for_missing_rows": 925,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 927,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 927,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 926,
+      "expected_upserts_for_missing_rows": 926,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 926,
+      "expected_upserts_for_missing_rows": 926,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 925,
+      "expected_upserts_for_missing_rows": 925,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-10-31",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 924,
+      "expected_upserts_for_missing_rows": 924,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 926,
+      "expected_upserts_for_missing_rows": 926,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 925,
+      "expected_upserts_for_missing_rows": 925,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 925,
+      "expected_upserts_for_missing_rows": 925,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 923,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 926,
+      "expected_upserts_for_missing_rows": 926,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 926,
+      "expected_upserts_for_missing_rows": 926,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 926,
+      "expected_upserts_for_missing_rows": 926,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 926,
+      "expected_upserts_for_missing_rows": 926,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 927,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 928,
+      "expected_upserts_for_missing_rows": 928,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 928,
+      "expected_upserts_for_missing_rows": 928,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 930,
+      "expected_upserts_for_missing_rows": 930,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 931,
+      "expected_upserts_for_missing_rows": 931,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-11-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 931,
+      "expected_upserts_for_missing_rows": 931,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 931,
+      "expected_upserts_for_missing_rows": 931,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 935,
+      "expected_upserts_for_missing_rows": 935,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 935,
+      "expected_upserts_for_missing_rows": 935,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 934,
+      "expected_upserts_for_missing_rows": 934,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 934,
+      "expected_upserts_for_missing_rows": 934,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 936,
+      "expected_upserts_for_missing_rows": 936,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 937,
+      "expected_upserts_for_missing_rows": 937,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 939,
+      "expected_upserts_for_missing_rows": 939,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 938,
+      "expected_upserts_for_missing_rows": 938,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 938,
+      "expected_upserts_for_missing_rows": 938,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 942,
+      "expected_upserts_for_missing_rows": 942,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 941,
+      "expected_upserts_for_missing_rows": 941,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 941,
+      "expected_upserts_for_missing_rows": 941,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 941,
+      "expected_upserts_for_missing_rows": 941,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 942,
+      "expected_upserts_for_missing_rows": 942,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 943,
+      "expected_upserts_for_missing_rows": 943,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 943,
+      "expected_upserts_for_missing_rows": 943,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 944,
+      "expected_upserts_for_missing_rows": 944,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 944,
+      "expected_upserts_for_missing_rows": 944,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 949,
+      "expected_upserts_for_missing_rows": 949,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 950,
+      "expected_upserts_for_missing_rows": 950,
+      "failure_reason": null
+    },
+    {
+      "date": "2025-12-31",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 950,
+      "expected_upserts_for_missing_rows": 950,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 950,
+      "expected_upserts_for_missing_rows": 950,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 950,
+      "expected_upserts_for_missing_rows": 950,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 952,
+      "expected_upserts_for_missing_rows": 952,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 953,
+      "expected_upserts_for_missing_rows": 953,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 953,
+      "expected_upserts_for_missing_rows": 953,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 953,
+      "expected_upserts_for_missing_rows": 953,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 952,
+      "expected_upserts_for_missing_rows": 952,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 956,
+      "expected_upserts_for_missing_rows": 956,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 956,
+      "expected_upserts_for_missing_rows": 956,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 955,
+      "expected_upserts_for_missing_rows": 955,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 956,
+      "expected_upserts_for_missing_rows": 956,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 958,
+      "expected_upserts_for_missing_rows": 958,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 959,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 960,
+      "expected_upserts_for_missing_rows": 960,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 956,
+      "expected_upserts_for_missing_rows": 956,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 956,
+      "expected_upserts_for_missing_rows": 956,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 959,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 959,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 959,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-01-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 959,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 960,
+      "expected_upserts_for_missing_rows": 960,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 960,
+      "expected_upserts_for_missing_rows": 960,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 961,
+      "expected_upserts_for_missing_rows": 961,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 961,
+      "expected_upserts_for_missing_rows": 961,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 961,
+      "expected_upserts_for_missing_rows": 961,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 960,
+      "expected_upserts_for_missing_rows": 960,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 962,
+      "expected_upserts_for_missing_rows": 962,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 962,
+      "expected_upserts_for_missing_rows": 962,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 962,
+      "expected_upserts_for_missing_rows": 962,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 962,
+      "expected_upserts_for_missing_rows": 962,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 962,
+      "expected_upserts_for_missing_rows": 962,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 966,
+      "expected_upserts_for_missing_rows": 966,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 967,
+      "expected_upserts_for_missing_rows": 967,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 963,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 963,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-02-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 962,
+      "expected_upserts_for_missing_rows": 962,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 963,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 963,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 963,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 962,
+      "expected_upserts_for_missing_rows": 962,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 966,
+      "expected_upserts_for_missing_rows": 966,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-03-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 968,
+      "expected_upserts_for_missing_rows": 968,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 968,
+      "expected_upserts_for_missing_rows": 968,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 968,
+      "expected_upserts_for_missing_rows": 968,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 969,
+      "expected_upserts_for_missing_rows": 969,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 969,
+      "expected_upserts_for_missing_rows": 969,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 969,
+      "expected_upserts_for_missing_rows": 969,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 969,
+      "expected_upserts_for_missing_rows": 969,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 969,
+      "expected_upserts_for_missing_rows": 969,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 970,
+      "expected_upserts_for_missing_rows": 970,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 970,
+      "expected_upserts_for_missing_rows": 970,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 969,
+      "expected_upserts_for_missing_rows": 969,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 958,
+      "expected_upserts_for_missing_rows": 958,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 992,
+      "expected_upserts_for_missing_rows": 992,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 992,
+      "expected_upserts_for_missing_rows": 992,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 991,
+      "expected_upserts_for_missing_rows": 991,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 990,
+      "expected_upserts_for_missing_rows": 990,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 989,
+      "expected_upserts_for_missing_rows": 989,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 991,
+      "expected_upserts_for_missing_rows": 991,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 989,
+      "expected_upserts_for_missing_rows": 989,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 989,
+      "expected_upserts_for_missing_rows": 989,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-04-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 982,
+      "expected_upserts_for_missing_rows": 982,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 983,
+      "expected_upserts_for_missing_rows": 983,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 982,
+      "expected_upserts_for_missing_rows": 982,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 982,
+      "expected_upserts_for_missing_rows": 982,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 982,
+      "expected_upserts_for_missing_rows": 982,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 981,
+      "expected_upserts_for_missing_rows": 981,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 982,
+      "expected_upserts_for_missing_rows": 982,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 979,
+      "expected_upserts_for_missing_rows": 979,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 979,
+      "expected_upserts_for_missing_rows": 979,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 978,
+      "expected_upserts_for_missing_rows": 978,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 976,
+      "expected_upserts_for_missing_rows": 976,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 975,
+      "expected_upserts_for_missing_rows": 975,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 983,
+      "expected_upserts_for_missing_rows": 983,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 984,
+      "expected_upserts_for_missing_rows": 984,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 983,
+      "expected_upserts_for_missing_rows": 983,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 982,
+      "expected_upserts_for_missing_rows": 982,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 980,
+      "expected_upserts_for_missing_rows": 980,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 980,
+      "expected_upserts_for_missing_rows": 980,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 980,
+      "expected_upserts_for_missing_rows": 980,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-05-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 978,
+      "expected_upserts_for_missing_rows": 978,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 977,
+      "expected_upserts_for_missing_rows": 977,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 977,
+      "expected_upserts_for_missing_rows": 977,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 977,
+      "expected_upserts_for_missing_rows": 977,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 975,
+      "expected_upserts_for_missing_rows": 975,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 974,
+      "expected_upserts_for_missing_rows": 974,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 976,
+      "expected_upserts_for_missing_rows": 943,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 976,
+      "expected_upserts_for_missing_rows": 943,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 978,
+      "expected_upserts_for_missing_rows": 944,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 976,
+      "expected_upserts_for_missing_rows": 942,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 976,
+      "expected_upserts_for_missing_rows": 942,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 976,
+      "expected_upserts_for_missing_rows": 942,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 977,
+      "expected_upserts_for_missing_rows": 943,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 976,
+      "expected_upserts_for_missing_rows": 942,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 973,
+      "expected_upserts_for_missing_rows": 939,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 970,
+      "expected_upserts_for_missing_rows": 937,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 972,
+      "expected_upserts_for_missing_rows": 939,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 970,
+      "expected_upserts_for_missing_rows": 937,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 969,
+      "expected_upserts_for_missing_rows": 936,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 969,
+      "expected_upserts_for_missing_rows": 936,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 967,
+      "expected_upserts_for_missing_rows": 933,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-06-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 966,
+      "expected_upserts_for_missing_rows": 932,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 967,
+      "expected_upserts_for_missing_rows": 932,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 961,
+      "expected_upserts_for_missing_rows": 926,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 924,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 957,
+      "expected_upserts_for_missing_rows": 922,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 955,
+      "expected_upserts_for_missing_rows": 920,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 954,
+      "expected_upserts_for_missing_rows": 919,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 952,
+      "expected_upserts_for_missing_rows": 918,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 951,
+      "expected_upserts_for_missing_rows": 916,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 951,
+      "expected_upserts_for_missing_rows": 916,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 952,
+      "expected_upserts_for_missing_rows": 917,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 953,
+      "expected_upserts_for_missing_rows": 918,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 954,
+      "expected_upserts_for_missing_rows": 919,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 954,
+      "expected_upserts_for_missing_rows": 918,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 921,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 921,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 958,
+      "expected_upserts_for_missing_rows": 920,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 959,
+      "expected_upserts_for_missing_rows": 920,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 960,
+      "expected_upserts_for_missing_rows": 920,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 965,
+      "expected_upserts_for_missing_rows": 925,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 924,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 924,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 966,
+      "expected_upserts_for_missing_rows": 925,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-07-31",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 922,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 964,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 921,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 921,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 962,
+      "expected_upserts_for_missing_rows": 920,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 961,
+      "expected_upserts_for_missing_rows": 919,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 963,
+      "expected_upserts_for_missing_rows": 921,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 976,
+      "expected_upserts_for_missing_rows": 934,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 978,
+      "expected_upserts_for_missing_rows": 935,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 978,
+      "expected_upserts_for_missing_rows": 935,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 979,
+      "expected_upserts_for_missing_rows": 936,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1027,
+      "expected_upserts_for_missing_rows": 980,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1028,
+      "expected_upserts_for_missing_rows": 924,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1027,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1030,
+      "expected_upserts_for_missing_rows": 924,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1029,
+      "expected_upserts_for_missing_rows": 923,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1035,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1032,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1034,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1032,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1035,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-08-31",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1039,
+      "expected_upserts_for_missing_rows": 930,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1038,
+      "expected_upserts_for_missing_rows": 930,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1039,
+      "expected_upserts_for_missing_rows": 930,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1034,
+      "expected_upserts_for_missing_rows": 928,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1036,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1043,
+      "expected_upserts_for_missing_rows": 934,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1042,
+      "expected_upserts_for_missing_rows": 934,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1042,
+      "expected_upserts_for_missing_rows": 933,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-10",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1044,
+      "expected_upserts_for_missing_rows": 935,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1045,
+      "expected_upserts_for_missing_rows": 936,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1048,
+      "expected_upserts_for_missing_rows": 937,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1051,
+      "expected_upserts_for_missing_rows": 938,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1054,
+      "expected_upserts_for_missing_rows": 939,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1053,
+      "expected_upserts_for_missing_rows": 938,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1056,
+      "expected_upserts_for_missing_rows": 940,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1059,
+      "expected_upserts_for_missing_rows": 943,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1060,
+      "expected_upserts_for_missing_rows": 943,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-24",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1059,
+      "expected_upserts_for_missing_rows": 942,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1058,
+      "expected_upserts_for_missing_rows": 941,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1064,
+      "expected_upserts_for_missing_rows": 945,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1063,
+      "expected_upserts_for_missing_rows": 944,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-09-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1065,
+      "expected_upserts_for_missing_rows": 945,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1063,
+      "expected_upserts_for_missing_rows": 947,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1074,
+      "expected_upserts_for_missing_rows": 958,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1075,
+      "expected_upserts_for_missing_rows": 958,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1075,
+      "expected_upserts_for_missing_rows": 958,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1076,
+      "expected_upserts_for_missing_rows": 959,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1076,
+      "expected_upserts_for_missing_rows": 958,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1084,
+      "expected_upserts_for_missing_rows": 966,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1082,
+      "expected_upserts_for_missing_rows": 963,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-14",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1082,
+      "expected_upserts_for_missing_rows": 964,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-15",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1083,
+      "expected_upserts_for_missing_rows": 965,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1085,
+      "expected_upserts_for_missing_rows": 966,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1087,
+      "expected_upserts_for_missing_rows": 967,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-21",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1087,
+      "expected_upserts_for_missing_rows": 968,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-22",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1090,
+      "expected_upserts_for_missing_rows": 971,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1093,
+      "expected_upserts_for_missing_rows": 973,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1095,
+      "expected_upserts_for_missing_rows": 975,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1094,
+      "expected_upserts_for_missing_rows": 974,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-28",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1095,
+      "expected_upserts_for_missing_rows": 975,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-29",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1095,
+      "expected_upserts_for_missing_rows": 927,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-10-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1098,
+      "expected_upserts_for_missing_rows": 930,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1101,
+      "expected_upserts_for_missing_rows": 933,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1117,
+      "expected_upserts_for_missing_rows": 943,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1115,
+      "expected_upserts_for_missing_rows": 945,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-05",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1117,
+      "expected_upserts_for_missing_rows": 992,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-06",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1120,
+      "expected_upserts_for_missing_rows": 995,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1119,
+      "expected_upserts_for_missing_rows": 1119,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1122,
+      "expected_upserts_for_missing_rows": 997,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-11",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1121,
+      "expected_upserts_for_missing_rows": 997,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-12",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1122,
+      "expected_upserts_for_missing_rows": 997,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-13",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1121,
+      "expected_upserts_for_missing_rows": 998,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-16",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1123,
+      "expected_upserts_for_missing_rows": 997,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-17",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1123,
+      "expected_upserts_for_missing_rows": 997,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-18",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1121,
+      "expected_upserts_for_missing_rows": 998,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-19",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1120,
+      "expected_upserts_for_missing_rows": 997,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-20",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1119,
+      "expected_upserts_for_missing_rows": 997,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-23",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1118,
+      "expected_upserts_for_missing_rows": 1118,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-25",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1120,
+      "expected_upserts_for_missing_rows": 1120,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-26",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1121,
+      "expected_upserts_for_missing_rows": 1121,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-27",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1121,
+      "expected_upserts_for_missing_rows": 1121,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-11-30",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1121,
+      "expected_upserts_for_missing_rows": 1121,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-12-01",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1119,
+      "expected_upserts_for_missing_rows": 1119,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-12-02",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1121,
+      "expected_upserts_for_missing_rows": 1121,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-12-03",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1119,
+      "expected_upserts_for_missing_rows": 1119,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-12-04",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1116,
+      "expected_upserts_for_missing_rows": 1116,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-12-07",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1121,
+      "expected_upserts_for_missing_rows": 1121,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-12-08",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1120,
+      "expected_upserts_for_missing_rows": 1120,
+      "failure_reason": null
+    },
+    {
+      "date": "2026-12-09",
+      "source_id": "NSE_PRIMARY",
+      "from_cache": true,
+      "parsed_eligible_eq_count": 1120,
+      "expected_upserts_for_missing_rows": 1120,
+      "failure_reason": null
+    }
+  ]
+}

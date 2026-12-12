@@ -1996,10 +1996,16 @@ export default function CopilotDrawer({
                       </div>
                       )}
 
+                      {mlForecast.valid !== false && (
                       <div className="flex items-center justify-between pt-1 text-[10px] border-t border-indigo-900/40">
                         <span className="text-slate-400">
-                          Rank IC: <strong className="text-indigo-300">+{(mlForecast.overall_rank_ic ?? 0.035).toFixed(4)}</strong>
+                          Rank IC: <strong className="text-indigo-300">
+                            {mlForecast.overall_rank_ic !== null && mlForecast.overall_rank_ic !== undefined
+                              ? `${mlForecast.overall_rank_ic >= 0 ? "+" : ""}${mlForecast.overall_rank_ic.toFixed(4)}`
+                              : "N/A"}
+                          </strong>
                         </span>
+                        {mlForecast.conviction_tier && (
                         <span className={`px-2 py-0.5 rounded font-bold ${
                           mlForecast.conviction_tier === "STRONG_ALPHA"
                             ? "bg-emerald-950 text-emerald-300 border border-emerald-800"
@@ -2009,9 +2015,12 @@ export default function CopilotDrawer({
                             ? "bg-amber-950 text-amber-300 border border-amber-800"
                             : "bg-rose-950 text-rose-300 border border-rose-800"
                         }`}>
-                          {mlForecast.conviction_tier?.replace(/_/g, " ") || "ALPHA"} ({mlForecast.conviction_score ?? 70}/100)
+                          {mlForecast.conviction_tier.replace(/_/g, " ")}
+                          {mlForecast.conviction_score !== null && mlForecast.conviction_score !== undefined ? ` (${mlForecast.conviction_score}/100)` : ""}
                         </span>
+                        )}
                       </div>
+                      )}
 
                       {/* Top Feature Attributions */}
                       {mlForecast.feature_attributions && mlForecast.feature_attributions.length > 0 && (

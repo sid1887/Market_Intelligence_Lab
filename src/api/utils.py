@@ -15,7 +15,9 @@ import pandas as pd
 
 
 DATABASE_PATH = os.path.abspath(
-    os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", "market_lab.db")
+    os.getenv("MIL_DATABASE_PATH")
+    or os.getenv("DATABASE_PATH")
+    or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", "market_lab.db")
 )
 
 _DB_MANAGER_SINGLETON: Optional[Any] = None

@@ -42,9 +42,9 @@ IST = timezone(timedelta(hours=5, minutes=30))
 class AutonomousPlatformDaemon:
     """Autonomous background daemon executing EOD settlement, telemetry loops, and supervisor auditing."""
 
-    def __init__(self, db_path: str = "data/market_lab.db"):
-        self.db_path = db_path
+    def __init__(self, db_path: Optional[str] = None):
         self.db = DatabaseManager(db_path)
+        self.db_path = self.db.db_path
         self.supervisor = SupervisorStateMachine(self.db)
         self.macro_client = MacroClient()
         self.news_client = NewsClient(self.db)

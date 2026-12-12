@@ -31,7 +31,7 @@ def mask_token(token: Optional[str]) -> str:
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DATA_DIR = os.path.join(ROOT_DIR, "data")
-DB_PATH = os.path.join(DATA_DIR, "market_lab.db")
+DB_PATH = os.getenv("MIL_DATABASE_PATH") or os.getenv("DATABASE_PATH") or os.path.join(DATA_DIR, "market_lab.db")
 
 from src.storage.database import DatabaseManager
 
@@ -43,8 +43,11 @@ _last_send_time: float = 0.0
 
 
 def _get_db():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    return DatabaseManager(DB_PATH).get_connection()
+    target_db = DB_PATH
+    if target_db == os.path.join(DATA_DIR, "market_lab.db"):
+        target_db = os.getenv("MIL_DATABASE_PATH") or os.getenv("DATABASE_PATH") or target_db
+    os.makedirs(os.path.dirname(os.path.abspath(target_db)), exist_ok=True)
+    return DatabaseManager(target_db).get_connection()
 
 
 def init_telegram_tables():

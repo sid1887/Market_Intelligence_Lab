@@ -69,6 +69,7 @@ class NSEArchiveFetcher:
         })
         # In-memory month cache: (year, month) -> {symbol: [bars]}
         self._month_cache: Dict[tuple[int, int], Dict[str, List[Dict[str, Any]]]] = {}
+        self.last_fetch_meta: Dict[str, Any] = {}
 
     def get_archive_url_and_filename(self, target_date: date) -> tuple[str, str, bool]:
         """
@@ -151,8 +152,19 @@ class NSEArchiveFetcher:
         else:
             t_date = trading_date
 
-        # Skip weekends (Saturday=5, Sunday=6)
-        if t_date.weekday() >= 5:
+        date_str = t_date.strftime("%Y-%m-%d")
+        from src.quant.calendar import is_trading_session
+        is_sess, sess_reason = is_trading_session(date_str)
+        if not is_sess:
+            self.last_fetch_meta = {
+                "date": date_str,
+                "session_type": sess_reason,
+                "fetch_attempted": False,
+                "source_id": None,
+                "url": None,
+                "from_cache": False,
+                "failure_reason": f"NON_TRADING_DAY:{sess_reason}",
+            }
             return None
 
         candidates = self.get_candidate_sources(t_date)
@@ -167,10 +179,28 @@ class NSEArchiveFetcher:
             if cached_candidate.exists() and cached_candidate.stat().st_size > 100:
                 if cand["is_zip"]:
                     if zipfile.is_zipfile(cached_candidate):
+                        self.last_fetch_meta = {
+                            "date": date_str,
+                            "session_type": sess_reason,
+                            "fetch_attempted": True,
+                            "source_id": cand["source_id"],
+                            "url": cand["url"],
+                            "from_cache": True,
+                            "failure_reason": None,
+                        }
                         return cached_candidate
                     else:
                         cached_candidate.unlink(missing_ok=True)
                 else:
+                    self.last_fetch_meta = {
+                        "date": date_str,
+                        "session_type": sess_reason,
+                        "fetch_attempted": True,
+                        "source_id": cand["source_id"],
+                        "url": cand["url"],
+                        "from_cache": True,
+                        "failure_reason": None,
+                    }
                     return cached_candidate
 
         # 2. Check fallback udiff directory for primary modern filename
@@ -180,10 +210,20 @@ class NSEArchiveFetcher:
             if udiff_fallback.exists() and zipfile.is_zipfile(udiff_fallback):
                 target_dest = dest_dir / primary_cand["filename"]
                 target_dest.write_bytes(udiff_fallback.read_bytes())
+                self.last_fetch_meta = {
+                    "date": date_str,
+                    "session_type": sess_reason,
+                    "fetch_attempted": True,
+                    "source_id": primary_cand["source_id"],
+                    "url": primary_cand["url"],
+                    "from_cache": True,
+                    "failure_reason": None,
+                }
                 return target_dest
 
         # 3. Download across candidate matrix with retry jitter & rotating User-Agent
         max_retries = 2
+        attempt_errors: List[str] = []
         for cand in candidates:
             cand_url = cand["url"]
             cand_fn = cand["filename"]
@@ -206,23 +246,46 @@ class NSEArchiveFetcher:
                             if zipfile.is_zipfile(temp_path):
                                 temp_path.replace(dest_path)
                                 logger.info(f"Downloaded {cand_fn} ({len(resp.content)} bytes) via {cand['source_id']}.")
+                                self.last_fetch_meta = {
+                                    "date": date_str,
+                                    "session_type": sess_reason,
+                                    "fetch_attempted": True,
+                                    "source_id": cand["source_id"],
+                                    "url": cand_url,
+                                    "from_cache": False,
+                                    "failure_reason": None,
+                                }
                                 return dest_path
                             else:
+                                attempt_errors.append(f"{cand['source_id']}:INVALID_ZIP")
                                 temp_path.unlink(missing_ok=True)
                         else:
                             temp_path.replace(dest_path)
                             logger.info(f"Downloaded CSV {cand_fn} ({len(resp.content)} bytes) via {cand['source_id']}.")
+                            self.last_fetch_meta = {
+                                "date": date_str,
+                                "session_type": sess_reason,
+                                "fetch_attempted": True,
+                                "source_id": cand["source_id"],
+                                "url": cand_url,
+                                "from_cache": False,
+                                "failure_reason": None,
+                            }
                             return dest_path
                     elif resp.status_code == 404:
+                        attempt_errors.append(f"{cand['source_id']}:HTTP_404")
                         logger.debug(f"{cand['source_id']} returned 404 for {t_date}.")
                         break  # Skip retries for this 404 candidate and try next candidate
                     elif resp.status_code in (403, 429, 500, 502, 503, 504):
+                        attempt_errors.append(f"{cand['source_id']}:HTTP_{resp.status_code}")
                         backoff = (1.5 ** attempt) + random.uniform(0.1, 0.4)
                         logger.warning(f"HTTP {resp.status_code} for {cand_url}. Backoff {backoff:.2f}s (attempt {attempt}/{max_retries}).")
                         time.sleep(backoff)
                     else:
+                        attempt_errors.append(f"{cand['source_id']}:HTTP_{resp.status_code}")
                         break
                 except (requests.RequestException, OSError) as exc:
+                    attempt_errors.append(f"{cand['source_id']}:{type(exc).__name__}")
                     backoff = (1.5 ** attempt) + random.uniform(0.1, 0.4)
                     logger.warning(f"Network error on {cand_url}: {exc}. Backoff {backoff:.2f}s.")
                     time.sleep(backoff)
@@ -231,6 +294,15 @@ class NSEArchiveFetcher:
                         temp_path.unlink(missing_ok=True)
 
         logger.warning(f"Failed to fetch bhavcopy for {t_date} across all candidate sources.")
+        self.last_fetch_meta = {
+            "date": date_str,
+            "session_type": sess_reason,
+            "fetch_attempted": True,
+            "source_id": None,
+            "url": None,
+            "from_cache": False,
+            "failure_reason": ";".join(attempt_errors) if attempt_errors else "ALL_CANDIDATES_FAILED",
+        }
         return None
 
     def parse_bhavcopy(

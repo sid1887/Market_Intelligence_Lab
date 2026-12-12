@@ -339,7 +339,7 @@ def test_ml_trainer_factors_daily_and_milz_exclude_contaminated_rows(tmp_path: P
     from src.storage.compression_engine import MilzArchiveEngine
 
     db = _create_temp_db(tmp_path)
-    dates = pd.date_range("2026-06-01", periods=120, freq="B").strftime("%Y-%m-%d").tolist()
+    dates = pd.date_range("2026-06-01", periods=150, freq="B").strftime("%Y-%m-%d").tolist()
     bad_dates = set(dates[-5:])  # Last 5 dates contaminated
 
     with db.get_connection() as conn:
@@ -370,10 +370,10 @@ def test_ml_trainer_factors_daily_and_milz_exclude_contaminated_rows(tmp_path: P
             conn.execute(
                 """
                 INSERT INTO quant_factors_daily (
-                    symbol, trading_date, sma_50, sma_200, ret_20d, ret_5d, volatility_annualized, is_orphaned
-                ) VALUES ('INFY', ?, ?, ?, 0.02, 0.01, 0.20, 0)
+                    symbol, trading_date, sma_20, sma_50, sma_200, ret_20d, ret_5d, volatility_annualized, rsi_14, is_orphaned
+                ) VALUES ('INFY', ?, ?, ?, ?, 0.02, 0.01, 0.20, 55.0, 0)
                 """,
-                (dt, px, px),
+                (dt, px, px, px),
             )
             milz_rows.append({
                 "symbol": "INFY", "trading_date": dt,
@@ -446,7 +446,7 @@ def test_milz_training_path_fails_closed_on_db_lookup_error(tmp_path: Path):
     from src.storage.compression_engine import MilzArchiveEngine
 
     db = _create_temp_db(tmp_path)
-    dates = pd.date_range("2026-06-01", periods=120, freq="B").strftime("%Y-%m-%d").tolist()
+    dates = pd.date_range("2026-06-01", periods=150, freq="B").strftime("%Y-%m-%d").tolist()
     arch_rows = [
         {
             "symbol": "ARCHONLY", "trading_date": dt,
@@ -512,7 +512,7 @@ def test_milz_rejects_mismatched_prices_for_verified_key(tmp_path: Path):
     from src.storage.compression_engine import MilzArchiveEngine
 
     db = _create_temp_db(tmp_path)
-    dates = pd.date_range("2026-06-01", periods=120, freq="B").strftime("%Y-%m-%d").tolist()
+    dates = pd.date_range("2026-06-01", periods=150, freq="B").strftime("%Y-%m-%d").tolist()
     mismatched_date = dates[50]
     milz_rows = []
 
@@ -582,7 +582,7 @@ def test_milz_rejects_small_price_mismatch_and_volume_vwap_delivery_trades_misma
     from src.storage.compression_engine import MilzArchiveEngine
 
     db = _create_temp_db(tmp_path)
-    dates = pd.date_range("2026-06-01", periods=120, freq="B").strftime("%Y-%m-%d").tolist()
+    dates = pd.date_range("2026-06-01", periods=150, freq="B").strftime("%Y-%m-%d").tolist()
     d_small_px = dates[30]
     d_vol = dates[35]
     d_vwap = dates[40]

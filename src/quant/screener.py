@@ -304,15 +304,20 @@ class FactorScreener:
             fd_sma20 = "COALESCE(q.sma_20, fd.sma_20) AS sma_20" if has_fd else "q.sma_20 AS sma_20"
             fd_sma50 = "COALESCE(q.sma_50, fd.sma_50) AS sma_50" if has_fd else "q.sma_50 AS sma_50"
             fd_sma200 = "COALESCE(q.sma_200, fd.sma_200) AS sma_200" if has_fd else "q.sma_200 AS sma_200"
-            fd_ret1d = "COALESCE(q.ret_1d, fd.ret_1d, 0.0) AS ret_1d" if has_fd else "COALESCE(q.ret_1d, 0.0) AS ret_1d"
-            fd_ret5d = "COALESCE(q.ret_5d, fd.ret_5d, 0.0) AS ret_5d" if has_fd else "COALESCE(q.ret_5d, 0.0) AS ret_5d"
-            fd_ret20d = "COALESCE(q.ret_20d, fd.ret_20d, fd.ret_5d * 4.0, fd.ret_1d * 20.0, 0.0) AS ret_20d" if has_fd else "COALESCE(q.ret_20d, 0.0) AS ret_20d"
-            fd_vol_ann = "COALESCE(q.volatility_annualized, fd.volatility_annualized, fd.volatility_20d, 0.20) AS volatility_annualized" if has_fd else "COALESCE(q.volatility_annualized, 0.20) AS volatility_annualized"
-            fd_vol20d = "COALESCE(fd.volatility_20d, q.volatility_annualized, 0.20) AS volatility_20d" if has_fd else "COALESCE(q.volatility_annualized, 0.20) AS volatility_20d"
-            fd_rsi14 = "COALESCE(fd.rsi_14, 50.0) AS rsi_14" if has_fd else "50.0 AS rsi_14"
+            fd_ret1d = "COALESCE(q.ret_1d, fd.ret_1d) AS ret_1d" if has_fd else "q.ret_1d AS ret_1d"
+            fd_ret5d = "COALESCE(q.ret_5d, fd.ret_5d) AS ret_5d" if has_fd else "q.ret_5d AS ret_5d"
+            fd_ret20d = "COALESCE(q.ret_20d, fd.ret_20d) AS ret_20d" if has_fd else "q.ret_20d AS ret_20d"
+            fd_vol_ann = "COALESCE(q.volatility_annualized, fd.volatility_annualized, fd.volatility_20d) AS volatility_annualized" if has_fd else "q.volatility_annualized AS volatility_annualized"
+            fd_vol20d = "COALESCE(fd.volatility_20d, q.volatility_annualized) AS volatility_20d" if has_fd else "q.volatility_annualized AS volatility_20d"
+            fd_rsi14 = "fd.rsi_14 AS rsi_14" if has_fd else "NULL AS rsi_14"
             fd_join = "LEFT JOIN factors_daily fd ON q.symbol = fd.symbol AND q.trading_date = fd.trading_date" if has_fd else ""
 
-            fa_join = """
+            fa_cols = {r[1] for r in conn.execute("PRAGMA table_info(financial_statements_annual)").fetchall()} if has_fa else set()
+            ff_cols = {r[1] for r in conn.execute("PRAGMA table_info(fundamental_factors_daily)").fetchall()} if has_ff else set()
+            fa_imp_pred = "AND COALESCE(is_sector_imputed, 0) = 0" if "is_sector_imputed" in fa_cols else ""
+            ff_imp_pred = "AND COALESCE(is_sector_imputed, 0) = 0" if "is_sector_imputed" in ff_cols else ""
+
+            fa_join = f"""
             LEFT JOIN (
                 SELECT symbol, 
                        ROUND((net_profit / NULLIF(total_equity, 0)) * 100.0, 2) AS calc_roe,
@@ -321,24 +326,29 @@ class FactorScreener:
                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY period_end_date DESC) as r_num
                 FROM financial_statements_annual
                 WHERE net_profit IS NOT NULL
+                  {fa_imp_pred}
+                  AND (? IS NULL OR COALESCE(filing_date, period_end_date) <= ?)
             ) fa ON q.symbol = fa.symbol AND fa.r_num = 1
             """ if has_fa else ""
 
-            ff_join = """
+            ff_join = f"""
             LEFT JOIN (
                 SELECT symbol, roe_pct, operating_margin_ttm, debt_to_equity,
                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trading_date DESC) as r_num
                 FROM fundamental_factors_daily
+                WHERE (? IS NULL OR trading_date <= ?)
+                  {ff_imp_pred}
             ) ff ON q.symbol = ff.symbol AND ff.r_num = 1
             """ if has_ff else ""
 
-            # Join each symbol's latest valid verified fundamental record from quant_factors_daily
+            # Join each symbol's latest valid verified fundamental record from quant_factors_daily (PIT <= effective_date)
             qf_join = """
             LEFT JOIN (
                 SELECT symbol, roe_pct AS qf_roe, opm_pct AS qf_opm, debt_to_equity AS qf_de,
                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trading_date DESC) as r_num
                 FROM quant_factors_daily
                 WHERE roe_pct IS NOT NULL AND ABS(roe_pct - 12.0) > 1e-6
+                  AND (? IS NULL OR trading_date <= ?)
             ) qf ON q.symbol = qf.symbol AND qf.r_num = 1
             """
 
@@ -443,7 +453,12 @@ class FactorScreener:
                     {extra_where}
                     ORDER BY q.symbol ASC;
                     """
-                    exact_params = [effective_date, effective_date, effective_date]
+                    pit_params = [effective_date, effective_date]
+                    if has_fa:
+                        pit_params.extend([effective_date, effective_date])
+                    if has_ff:
+                        pit_params.extend([effective_date, effective_date])
+                    exact_params = [effective_date, effective_date] + pit_params + [effective_date]
                     if universe:
                         exact_params.extend(universe)
                     df = pd.read_sql_query(exact_sql, conn, params=exact_params)
@@ -480,10 +495,15 @@ class FactorScreener:
                 {extra_where}
                 ORDER BY q.symbol ASC;
                 """
+                pit_params = [effective_date, effective_date]
+                if has_fa:
+                    pit_params.extend([effective_date, effective_date])
+                if has_ff:
+                    pit_params.extend([effective_date, effective_date])
                 fallback_params = (
-                    [effective_date, effective_date, effective_date, effective_date]
+                    [effective_date, effective_date, effective_date, effective_date] + pit_params
                     if effective_date
-                    else [effective_date, effective_date]
+                    else [effective_date, effective_date] + pit_params
                 )
                 if universe:
                     fallback_params.extend(universe)

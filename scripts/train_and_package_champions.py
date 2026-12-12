@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""
+Canonical WalkForwardMLTrainer training, snapshot hydration, promotion-gate,
+artifact-packaging, and authenticated Render sync CLI.
+
+On a clean runner, explicitly hydrates a verified snapshot (--snapshot-path) into
+a working SQLite DB if --db-path is empty/absent, records exact data provenance
+(source, schema_version, max dates, verified symbol & TRI counts), fails closed
+as INSUFFICIENT_DATA if requirements are unmet, and transfers verified promoted
+artifacts to Render via POST /api/v1/internal/sync-champion-artifacts.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from src.data.price_policy import sql_verified_research_filter
+from src.quant.ml_trainer import (
+    FEATURE_SCHEMA_VERSION,
+    WalkForwardMLTrainer,
+    _compute_file_sha256,
+)
+from src.storage.database import DatabaseManager
+from src.storage.hydration import hydrate_from_snapshot
+
+
+def _collect_data_provenance(
+    db: DatabaseManager,
+    source_label: str,
+    snapshot_path: Optional[str],
+) -> Dict[str, Any]:
+    res_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
+    res_filter_o = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+    with db.connection_scope(read_only=True) as conn:
+        schema_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        ohlcv_stats = conn.execute(
+            f"SELECT COUNT(DISTINCT symbol), MAX(trading_date) FROM ohlcv_daily WHERE {res_filter}"
+        ).fetchone()
+        factor_stats = conn.execute(
+            f"""
+            SELECT COUNT(*), MAX(q.trading_date)
+            FROM quant_factors_daily q
+            JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+            WHERE COALESCE(q.is_orphaned, 0) = 0 AND {res_filter_o}
+            """
+        ).fetchone()
+        tri_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM index_daily WHERE index_name = 'NIFTY 50' AND index_type = 'TRI'"
+            ).fetchone()[0]
+        )
+    return {
+        "source": source_label,
+        "snapshot_path": snapshot_path,
+        "schema_version": schema_ver,
+        "verified_symbol_count": int(ohlcv_stats[0] or 0),
+        "max_ohlcv_date": ohlcv_stats[1],
+        "verified_factor_count": int(factor_stats[0] or 0),
+        "max_factor_date": factor_stats[1],
+        "nifty50_tri_count": tri_count,
+    }
+
+
+def build_sync_payload(
+    db: DatabaseManager,
+    models_dir: Path,
+    manifest: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Builds the authenticated /internal/sync-champion-artifacts payload from promoted horizons."""
+    artifacts: List[Dict[str, Any]] = []
+    with db.connection_scope(read_only=True) as conn:
+        for h_key, h_info in (manifest.get("horizons") or {}).items():
+            if not h_info.get("promoted"):
+                continue
+            h = int(h_key.rstrip("D"))
+            art_path = models_dir / h_info["artifact"]
+            raw_bytes = art_path.read_bytes()
+            row = conn.execute(
+                """
+                SELECT run_id, model_family, horizon_days, train_start_date, train_end_date,
+                       total_samples, unique_symbols, oos_ic_mean, oos_rank_ic_mean, oos_ic_ir,
+                       oos_hit_rate_pct, top_decile_spread_bps, feature_weights_json, hyperparameters_json
+                FROM ml_training_runs
+                WHERE run_id = ?
+                """,
+                (h_info["run_id"],),
+            ).fetchone()
+            if not row:
+                continue
+            artifacts.append({
+                "horizon_days": h,
+                "run_id": row["run_id"],
+                "model_family": row["model_family"],
+                "train_start_date": row["train_start_date"],
+                "train_end_date": row["train_end_date"],
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "sha256": h_info["sha256"],
+                "artifact_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                "total_samples": int(row["total_samples"] or 0),
+                "unique_symbols": int(row["unique_symbols"] or 0),
+                "oos_ic_mean": float(row["oos_ic_mean"] or 0.0),
+                "oos_rank_ic_mean": float(row["oos_rank_ic_mean"] or 0.0),
+                "oos_ic_ir": float(row["oos_ic_ir"] or 0.0),
+                "oos_hit_rate_pct": float(row["oos_hit_rate_pct"] or 50.0),
+                "top_decile_spread_bps": float(row["top_decile_spread_bps"] or 0.0),
+                "feature_weights_json": row["feature_weights_json"] or "{}",
+                "hyperparameters_json": row["hyperparameters_json"] or "{}",
+            })
+    return {"manifest": manifest, "artifacts": artifacts}
+
+
+def push_artifacts_to_render(
+    payload: Dict[str, Any],
+    render_url: str,
+    artifact_sync_token: str,
+    timeout: float = 60.0,
+    client: Optional[httpx.Client] = None,
+) -> Dict[str, Any]:
+    """Transfers verified champion artifacts to Render's dedicated artifact sync endpoint."""
+    url = f"{render_url.rstrip('/')}/api/v1/internal/sync-champion-artifacts"
+    headers = {"X-Artifact-Sync-Secret": artifact_sync_token}
+    if client is not None:
+        resp = client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        return resp.json()
+    with httpx.Client(timeout=timeout) as http_client:
+        resp = http_client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        return resp.json()
+
+
+def run_and_verify(
+    db_path: Optional[str] = None,
+    models_dir: str = "data/models",
+    horizons: Optional[List[int]] = None,
+    archive_path: Optional[Path] = None,
+    snapshot_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Hydrate snapshot if requested, train WalkForwardMLTrainer, and verify artifact checksums."""
+    horizons = horizons or [5, 20, 60]
+    m_dir = Path(models_dir)
+    m_dir.mkdir(parents=True, exist_ok=True)
+    db = DatabaseManager(db_path) if db_path else DatabaseManager()
+
+    source_label = "EXISTING_DB"
+    if snapshot_path:
+        snap_file = Path(snapshot_path)
+        if not snap_file.exists():
+            manifest = {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "status": "INSUFFICIENT_DATA",
+                "reason": f"SNAPSHOT_NOT_FOUND:{snapshot_path}",
+                "data_provenance": {"source": "SNAPSHOT", "snapshot_path": snapshot_path},
+                "horizons": {f"{h}D": {"promoted": False, "status": "NOT_PROMOTED", "artifact": None, "sha256": None} for h in horizons},
+            }
+            (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            return manifest
+        with db.connection_scope(read_only=True) as conn:
+            existing_rows = int(conn.execute("SELECT COUNT(*) FROM ohlcv_daily").fetchone()[0])
+        if existing_rows == 0:
+            hydrate_from_snapshot(db, snapshot_path=str(snap_file))
+            source_label = "HYDRATED_SNAPSHOT"
+
+    provenance = _collect_data_provenance(db, source_label=source_label, snapshot_path=snapshot_path)
+    if provenance["verified_symbol_count"] == 0 or provenance["nifty50_tri_count"] == 0 or provenance["verified_factor_count"] == 0:
+        if provenance["verified_symbol_count"] == 0:
+            reason = "NO_VERIFIED_OHLCV"
+        elif provenance["nifty50_tri_count"] == 0:
+            reason = "MISSING_NIFTY_50_TRI_BENCHMARK"
+        else:
+            reason = "NO_VERIFIED_FACTORS"
+        manifest = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "status": "INSUFFICIENT_DATA",
+            "reason": reason,
+            "data_provenance": provenance,
+            "horizons": {f"{h}D": {"promoted": False, "status": "NOT_PROMOTED", "artifact": None, "sha256": None} for h in horizons},
+        }
+        (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return manifest
+
+    trainer_kwargs: Dict[str, Any] = {
+        "models_dir": m_dir,
+        "summary_path": str(m_dir / "walkforward_tournament_summary.json"),
+    }
+    if archive_path is not None:
+        trainer_kwargs["archive_path"] = archive_path
+    trainer = WalkForwardMLTrainer(db, **trainer_kwargs)
+    summary = trainer.run_training_tournament(horizons=horizons)
+    manifest_horizons: Dict[str, Any] = {}
+
+    with db.connection_scope(read_only=True) as conn:
+        for h in horizons:
+            row = conn.execute(
+                """
+                SELECT run_id, model_family, train_end_date, hyperparameters_json
+                FROM ml_training_runs
+                WHERE horizon_days = ? AND is_champion = 1
+                ORDER BY trained_at DESC LIMIT 1
+                """,
+                (int(h),),
+            ).fetchone()
+
+            if not row:
+                manifest_horizons[f"{h}D"] = {
+                    "promoted": False,
+                    "status": "NOT_PROMOTED",
+                    "artifact": None,
+                    "sha256": None,
+                }
+                continue
+
+            hp = {}
+            try:
+                hp = json.loads(row["hyperparameters_json"] or "{}")
+            except Exception:
+                hp = {}
+
+            if hp.get("promotion_verdict") != "PROMOTED":
+                manifest_horizons[f"{h}D"] = {
+                    "promoted": False,
+                    "status": "NOT_PROMOTED",
+                    "run_id": row["run_id"],
+                    "artifact": None,
+                    "sha256": None,
+                }
+                continue
+
+            art_path = m_dir / f"ml_champion_{h}d.joblib"
+            sha_path = m_dir / f"ml_champion_{h}d.sha256"
+            if not art_path.exists() or not sha_path.exists():
+                manifest_horizons[f"{h}D"] = {
+                    "promoted": False,
+                    "status": "ARTIFACT_MISSING",
+                    "run_id": row["run_id"],
+                    "artifact": str(art_path),
+                    "sha256": None,
+                }
+                continue
+
+            actual_sha = _compute_file_sha256(art_path)
+            recorded_sha = sha_path.read_text(encoding="utf-8").strip()
+            if actual_sha != recorded_sha:
+                manifest_horizons[f"{h}D"] = {
+                    "promoted": False,
+                    "status": "ARTIFACT_CHECKSUM_MISMATCH",
+                    "run_id": row["run_id"],
+                    "artifact": str(art_path),
+                    "sha256": None,
+                }
+                continue
+
+            manifest_horizons[f"{h}D"] = {
+                "promoted": True,
+                "status": "PROMOTED",
+                "run_id": row["run_id"],
+                "model_family": row["model_family"],
+                "train_end_date": row["train_end_date"],
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "artifact": art_path.name,
+                "sha256": actual_sha,
+            }
+
+    any_promoted = any(v.get("promoted") for v in manifest_horizons.values())
+    manifest = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "status": "PROMOTED" if any_promoted else "NOT_PROMOTED",
+        "data_provenance": provenance,
+        "horizons": manifest_horizons,
+        "tournament_status": summary.get("status") if isinstance(summary, dict) else "COMPLETED",
+    }
+    (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train and package canonical WalkForwardMLTrainer champions.")
+    parser.add_argument("--db-path", default="/tmp/mil_runner_train.db", help="Working SQLite DB path.")
+    parser.add_argument("--snapshot-path", default="data/cloud_seed_snapshot.json.gz", help="Snapshot to hydrate if DB is empty.")
+    parser.add_argument("--models-dir", default="data/models", help="Output directory for champion artifacts.")
+    parser.add_argument("--push-to-render", action="store_true", help="Transfer promoted artifacts to Render internal sync endpoint.")
+    args = parser.parse_args()
+
+    manifest = run_and_verify(
+        db_path=args.db_path,
+        models_dir=args.models_dir,
+        snapshot_path=args.snapshot_path,
+    )
+    print(json.dumps(manifest, indent=2))
+
+    if manifest.get("status") == "INSUFFICIENT_DATA":
+        print(f"[TRAIN-GATE] Failing closed: INSUFFICIENT_DATA ({manifest.get('reason')})", file=sys.stderr)
+        sys.exit(2)
+
+    if args.push_to_render:
+        db = DatabaseManager(args.db_path)
+        payload = build_sync_payload(db, Path(args.models_dir), manifest)
+        if not payload["artifacts"]:
+            print("[TRAIN-GATE] No horizons promoted; skipping Render artifact transfer (live forecasts remain NOT_PROMOTED).")
+            return
+        render_url = os.getenv("RENDER_API_URL") or os.getenv("RENDER_BACKEND_URL")
+        token = os.getenv("MIL_ARTIFACT_SYNC_SECRET", "").strip()
+        if not render_url or not token:
+            print("[TRAIN-GATE] Missing RENDER_API_URL or MIL_ARTIFACT_SYNC_SECRET for --push-to-render.", file=sys.stderr)
+            sys.exit(3)
+        res = push_artifacts_to_render(payload, render_url=render_url, artifact_sync_token=token)
+        print(f"[TRAIN-GATE] Render sync response: {json.dumps(res)}")
+
+
+if __name__ == "__main__":
+    main()

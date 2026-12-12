@@ -325,14 +325,17 @@ async def get_factor_ic_decay() -> Dict[str, Any]:
 @router.get("/ml/forecast/{symbol}/shap")
 async def get_symbol_shap_drivers(symbol: str) -> Dict[str, Any]:
     sym = symbol.strip().upper()
-    cache_p = Path("data/models/precomputed_forecasts.json")
-    if cache_p.exists():
-        try:
-            with open(cache_p, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            entry = (data.get("forecasts") or data).get(sym)
-            if entry:
-                return {"symbol": sym, "forecast": entry}
-        except Exception:
-            pass
-    return {"symbol": sym, "forecast": None}
+    from src.api.utils import DATABASE_PATH, sanitize_for_json
+    from src.quant.ml_trainer import WalkForwardMLTrainer
+    from src.storage.database import DatabaseManager
+
+    trainer = WalkForwardMLTrainer(DatabaseManager(DATABASE_PATH))
+    fc = trainer.predict_for_symbol(sym)
+    is_valid = bool(isinstance(fc, dict) and fc.get("valid") is True)
+    return sanitize_for_json({
+        "symbol": sym,
+        "forecast": fc if is_valid else None,
+        "valid": is_valid,
+        "status": fc.get("status") if isinstance(fc, dict) else "UNAVAILABLE",
+        "reason": fc.get("reason") if isinstance(fc, dict) else "UNAVAILABLE",
+    })

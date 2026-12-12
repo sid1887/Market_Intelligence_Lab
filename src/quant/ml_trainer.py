@@ -364,18 +364,22 @@ def _load_verified_factor_panel_sqlite(
         q.sma_20,
         q.sma_50,
         q.sma_200,
-        COALESCE(q.ret_20d, 0.0) AS ret_20d,
+        q.ret_20d AS ret_20d,
         COALESCE(q.ret_5d, 0.0) AS ret_5d,
         COALESCE(
             (o.close / NULLIF(LAG(o.close, 60) OVER (PARTITION BY q.symbol ORDER BY q.trading_date ASC), 0)) - 1.0,
-            q.ret_20d * 3.0,
-            0.0
+            q.ret_20d * 3.0
         ) AS ret_60d,
-        COALESCE(q.vol_20d_annualized / 15.87, q.volatility_annualized / 15.87, 0.20) AS volatility_20d,
-        COALESCE(q.rsi_14, 50.0) AS rsi_14
+        COALESCE(q.vol_20d_annualized / 15.87, q.volatility_annualized / 15.87) AS volatility_20d,
+        q.rsi_14 AS rsi_14
     FROM quant_factors_daily q
     JOIN ohlcv_daily o ON q.symbol = o.symbol AND q.trading_date = o.trading_date
     WHERE COALESCE(q.is_orphaned, 0) = 0
+      AND q.burn_in_complete = 1
+      AND COALESCE(q.sessions_available, 21) >= 21
+      AND q.ret_20d IS NOT NULL
+      AND q.sma_20 IS NOT NULL
+      AND q.rsi_14 IS NOT NULL
       AND o.close IS NOT NULL AND o.close > 0
       AND o.is_eligible_for_live_analytics = 1
       AND {tr_filter}
@@ -494,7 +498,7 @@ class WalkForwardMLTrainer:
         self.db = db
         self.summary_path = Path(summary_path)
         self.archive_path = Path(archive_path)
-        self.models_dir = Path(models_dir) if models_dir is not None else self.summary_path.parent
+        self.models_dir = Path(models_dir) if models_dir is not None else Path(os.getenv("MIL_MODELS_DIR", str(self.summary_path.parent)))
 
     def extract_training_dataset(self, horizon_days: int = 20, feature_set: str = "alpha_v2_flow_pead") -> pd.DataFrame:
         """
@@ -638,12 +642,22 @@ class WalkForwardMLTrainer:
                         chunk_df["raw_fwd"] = (chunk_df["forward_close"] / chunk_df["close"]) - 1.0
                         chunk_df["forward_return"] = chunk_df["raw_fwd"]
 
-                        # Fast returns
-                        chunk_df["ret_1d"] = chunk_df.groupby("symbol")["close"].pct_change(1).fillna(0.0)
-                        chunk_df["ret_5d"] = chunk_df.groupby("symbol")["close"].pct_change(5).fillna(0.0)
-                        chunk_df["ret_20d"] = chunk_df.groupby("symbol")["close"].pct_change(20).fillna(0.0)
-                        chunk_df["ret_60d"] = chunk_df.groupby("symbol")["close"].pct_change(60).fillna(0.0)
-                        chunk_df["volatility_20d"] = chunk_df.groupby("symbol")["ret_1d"].rolling(20).std().reset_index(0, drop=True).fillna(0.02)
+                        # Fast returns (preserve NaN during 20-session indicator warm-up; never impute neutral 0.0)
+                        chunk_df["ret_1d"] = chunk_df.groupby("symbol")["close"].pct_change(1)
+                        chunk_df["ret_5d"] = chunk_df.groupby("symbol")["close"].pct_change(5)
+                        chunk_df["ret_20d"] = chunk_df.groupby("symbol")["close"].pct_change(20)
+                        chunk_df["ret_60d"] = chunk_df.groupby("symbol")["close"].pct_change(60)
+                        chunk_df["volatility_20d"] = chunk_df.groupby("symbol")["ret_1d"].rolling(20).std().reset_index(0, drop=True)
+                        # Drop indicator warm-up rows (< 21st observation per symbol, 0-indexed < 20)
+                        # so pct_change(20) is strictly genuine and never neutral-imputed.
+                        warmup_mask = (
+                            (chunk_df.groupby("symbol").cumcount() >= 20)
+                            & chunk_df["ret_20d"].notna()
+                            & chunk_df["volatility_20d"].notna()
+                        )
+                        chunk_df = chunk_df[warmup_mask].copy()
+                        if chunk_df.empty:
+                            continue
 
                         # Moving averages
                         chunk_df["sma_50"] = chunk_df.groupby("symbol")["close"].rolling(50).mean().reset_index(0, drop=True).fillna(chunk_df["close"])
@@ -704,26 +718,36 @@ class WalkForwardMLTrainer:
             if factors_daily_rows >= 100:
                 tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
                 sql = f"""
-                SELECT 
-                    f.symbol,
-                    f.trading_date,
-                    o.open,
-                    o.high,
-                    o.low,
-                    f.close,
-                    o.volume,
-                    f.sma_50,
-                    f.sma_200,
-                    COALESCE(f.ret_20d, 0.0) as ret_20d,
-                    COALESCE(f.ret_5d, 0.0) as ret_5d,
-                    COALESCE(f.momentum_1y, f.ret_20d * 3.0, 0.0) as ret_60d,
-                    COALESCE(f.volatility_20d, 0.20) as volatility_20d,
-                    COALESCE(f.rsi_14, 50.0) as rsi_14
-                FROM factors_daily f
-                JOIN ohlcv_daily o ON f.symbol = o.symbol AND f.trading_date = o.trading_date
-                WHERE f.close IS NOT NULL AND f.close > 0
-                  AND {tr_filter}
-                ORDER BY f.symbol, f.trading_date ASC
+                WITH ranked_factors AS (
+                    SELECT
+                        f.symbol,
+                        f.trading_date,
+                        o.open,
+                        o.high,
+                        o.low,
+                        f.close,
+                        o.volume,
+                        f.sma_50,
+                        f.sma_200,
+                        f.ret_20d AS ret_20d,
+                        COALESCE(f.ret_5d, 0.0) AS ret_5d,
+                        COALESCE(f.momentum_1y, f.ret_20d * 3.0) AS ret_60d,
+                        f.volatility_20d AS volatility_20d,
+                        f.rsi_14 AS rsi_14,
+                        ROW_NUMBER() OVER (PARTITION BY f.symbol ORDER BY f.trading_date ASC) AS sess_rn
+                    FROM factors_daily f
+                    JOIN ohlcv_daily o ON f.symbol = o.symbol AND f.trading_date = o.trading_date
+                    WHERE f.close IS NOT NULL AND f.close > 0
+                      AND {tr_filter}
+                )
+                SELECT
+                    symbol, trading_date, open, high, low, close, volume,
+                    sma_50, sma_200, ret_20d, ret_5d, ret_60d, volatility_20d, rsi_14
+                FROM ranked_factors
+                WHERE sess_rn >= 21
+                  AND ret_20d IS NOT NULL
+                  AND rsi_14 IS NOT NULL
+                ORDER BY symbol, trading_date ASC
                 """
                 df = pd.read_sql_query(sql, conn)
             else:

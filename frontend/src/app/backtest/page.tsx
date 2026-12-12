@@ -286,6 +286,36 @@ export default function BacktestPage() {
               />
             </div>
 
+            {/* Start Date */}
+            <div className="space-y-1.5">
+              <label htmlFor="backtest-start-date" className="text-slate-400 font-mono flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
+                <span>Start Date</span>
+              </label>
+              <input
+                id="backtest-start-date"
+                type="date"
+                value={startDate}
+                max={endDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                className="w-full bg-[#050810] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-slate-100 font-mono focus:outline-none focus:border-cyan-400 focus:shadow-[0_0_15px_rgba(6,182,212,0.2)] tabular-nums"
+              />
+            </div>
+
+            {/* End Date */}
+            <div className="space-y-1.5">
+              <label htmlFor="backtest-end-date" className="text-slate-400 font-mono flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
+                <span>End Date</span>
+              </label>
+              <input
+                id="backtest-end-date"
+                type="date"
+                value={endDate}
+                min={startDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                className="w-full bg-[#050810] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-slate-100 font-mono focus:outline-none focus:border-cyan-400 focus:shadow-[0_0_15px_rgba(6,182,212,0.2)] tabular-nums"
+              />
+            </div>
+
             {/* Run Button */}
             <div className="flex items-end">
               <motion.button

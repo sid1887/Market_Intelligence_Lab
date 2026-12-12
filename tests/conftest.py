@@ -15,11 +15,11 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 # Isolate default DB BEFORE any src.* module imports trigger DatabaseManager singleton initialization
-if os.getenv("MIL_ALLOW_LIVE_DB_TESTS") != "1" and not os.getenv("MIL_DATABASE_PATH"):
+if os.getenv("MIL_ALLOW_LIVE_DB_TESTS") != "1":
     _EARLY_TMP_DB = str(Path(tempfile.mkdtemp(prefix="mil_pytest_")) / "early_test.db")
     os.environ["MIL_DATABASE_PATH"] = _EARLY_TMP_DB
     os.environ["DATABASE_PATH"] = _EARLY_TMP_DB
-    os.environ.setdefault("MIL_OFFLINE_TEST_MODE", "1")
+    os.environ["MIL_OFFLINE_TEST_MODE"] = "1"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -76,6 +76,18 @@ def ensure_test_database_hydrated(tmp_path_factory: pytest.TempPathFactory):
     os.environ["DATABASE_PATH"] = isolated_db
 
     import src.api.utils as api_utils
+    _repo_prod_db = os.path.abspath(os.path.join(ROOT_DIR, "data", "market_lab.db"))
+    if os.path.abspath(api_utils.DATABASE_PATH) == _repo_prod_db:
+        raise RuntimeError(
+            f"Fail-closed hermetic isolation violation: api_utils.DATABASE_PATH={api_utils.DATABASE_PATH} "
+            "points to repository production DB without MIL_ALLOW_LIVE_DB_TESTS=1."
+        )
+    if "src.api.main" in sys.modules:
+        import src.api.main as api_main
+        if os.path.abspath(api_main.db_manager.db_path) == _repo_prod_db:
+            raise RuntimeError(
+                "Fail-closed hermetic isolation violation: api_main.db_manager points to repository production DB."
+            )
     api_utils.DATABASE_PATH = isolated_db
     DatabaseManager(isolated_db)
     yield

@@ -253,7 +253,8 @@ SPECIAL_TRADING_SESSIONS: Dict[str, str] = {
     "2024-11-01": "Special Session (Diwali Muhurat Trading)",
     "2025-02-01": "Special Weekend Session (Union Budget)",
     "2025-10-21": "Special Session (Diwali Muhurat Trading)",
-    "2026-02-01": "Special Weekend Session (Union Budget)"
+    "2026-02-01": "Special Weekend Session (Union Budget)",
+    "2026-11-08": "Special Session (Diwali Muhurat Trading)",
 }
 
 def parse_date(date_str: str) -> datetime.date:

@@ -29,7 +29,8 @@ def get_db() -> DatabaseManager:
     global _DEFAULT_DB
     if _DEFAULT_DB is not None:
         return _DEFAULT_DB
-    db_path = os.getenv("MIL_DATABASE_PATH", "data/market_lab.db")
+    from src.api import utils as api_utils
+    db_path = os.getenv("MIL_DATABASE_PATH") or api_utils.DATABASE_PATH
     return DatabaseManager(db_path)
 
 
@@ -68,7 +69,7 @@ def enqueue_job(
     with db.get_connection() as conn:
         cur = conn.cursor()
 
-        # Check if identical job is already queued, running, or previously executed
+        # Check if identical active job is already queued or running; allow re-submission if terminal
         cur.execute("""
             SELECT job_id, status, created_at FROM job_runs 
             WHERE idempotency_key = ?
@@ -77,15 +78,18 @@ def enqueue_job(
 
         if existing:
             job_id, current_status, created_at = existing[0], existing[1], existing[2]
-            return JobSubmissionResponse(
-                job_id=job_id,
-                job_type=req.job_type,
-                status=current_status,
-                idempotency_key=idempotency_key,
-                status_url=f"/api/v1/jobs/{job_id}",
-                stream_url=f"/api/v1/events/stream?job_id={job_id}",
-                created_at=created_at
-            )
+            if current_status in ("QUEUED", "RUNNING"):
+                return JobSubmissionResponse(
+                    job_id=job_id,
+                    job_type=req.job_type,
+                    status=current_status,
+                    idempotency_key=idempotency_key,
+                    status_url=f"/api/v1/jobs/{job_id}",
+                    stream_url=f"/api/v1/events/stream?job_id={job_id}",
+                    created_at=created_at
+                )
+            # Terminal job exists with same base key; scope new submission with unique nonce
+            idempotency_key = hashlib.sha256(f"{raw_hash}:{uuid.uuid4().hex}".encode()).hexdigest()
 
         new_job_id = f"job_{uuid.uuid4().hex[:12]}"
         cur.execute("""

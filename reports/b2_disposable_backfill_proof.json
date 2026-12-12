@@ -1,0 +1,715 @@
+{
+  "disposable_db_path": "/tmp/b2_disposable_proof/market_lab.db",
+  "integrity_and_hashes": {
+    "prod_db_sha256_before": "f1b2130b295c090dfaa13ed4aed014385ad15dc9d39cfd8ac275cb8a0850dde8",
+    "prod_db_sha256_after": "f1b2130b295c090dfaa13ed4aed014385ad15dc9d39cfd8ac275cb8a0850dde8",
+    "prod_db_untouched": true,
+    "prod_pragma_integrity_check": "ok",
+    "disposable_pragma_integrity_before": "ok",
+    "disposable_pragma_integrity_after": "ok"
+  },
+  "stratified_sample": {
+    "vendor_adjusted_excluded_sample": [
+      "ABREL",
+      "ANDHRAPAP",
+      "ANUP",
+      "ARROWGREEN",
+      "BANG",
+      "BELLACASA",
+      "BLBLIMITED",
+      "GMRP&UI",
+      "HINDWAREAP",
+      "HLEGLAS"
+    ],
+    "stale_official_sample": [
+      "ADDIND",
+      "ADVAIT",
+      "ANSALBU",
+      "APOLLOHOSP",
+      "BLACKROSE",
+      "BNAGROCHEM",
+      "EXCELSOFT",
+      "HINDUNILVR",
+      "INNOVISION",
+      "TITAN"
+    ],
+    "seed": 42
+  },
+  "archive_sourcing": {
+    "expected_sessions_nov2_to_latest": 27,
+    "sourced_dates_count": 27,
+    "sourced_date_range": {
+      "min": "2026-11-02",
+      "max": "2026-12-09"
+    },
+    "unsourced_dates": [],
+    "missing_symbol_dates_count": 1,
+    "missing_symbol_dates": [
+      {
+        "date": "2026-11-08",
+        "symbol": "ANSALBU"
+      }
+    ],
+    "per_date_audit": [
+      {
+        "date": "2026-11-02",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261102_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-03",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261103_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-04",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261104_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-05",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261105_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-06",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261106_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-08",
+        "session_type": "Special Session (Diwali Muhurat Trading)",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261108_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 19
+      },
+      {
+        "date": "2026-11-09",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261109_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-11",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261111_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-12",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261112_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-13",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261113_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-16",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261116_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-17",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261117_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-18",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261118_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-19",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261119_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-20",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261120_F_0000.csv.zip",
+        "from_cache": true,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-23",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261123_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-25",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261125_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-26",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261126_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-27",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261127_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-11-30",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261130_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-12-01",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261201_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-12-02",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261202_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-12-03",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261203_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-12-04",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261204_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-12-07",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261207_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-12-08",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261208_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      },
+      {
+        "date": "2026-12-09",
+        "session_type": "Trading Session",
+        "fetch_attempted": true,
+        "source_id": "NSE_PRIMARY",
+        "url": "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261209_F_0000.csv.zip",
+        "from_cache": false,
+        "failure_reason": null,
+        "parsed_row_count": 20
+      }
+    ]
+  },
+  "universe_repair_feasibility_dry_run": {
+    "active_eq_universe": 1153,
+    "officially_recoverable_symbols": 1148,
+    "latest_session_date": "2026-12-09",
+    "latest_session_active_eq_present_in_archive": 1120,
+    "latest_session_recoverable_present_in_archive": 1120,
+    "latest_session_active_eq_missing_from_archive": [
+      "AFFORDABLE",
+      "AMARAJABAT",
+      "ARVEE",
+      "ASSAMENT",
+      "BAGMANE",
+      "BALAXI",
+      "BALKRISHNA",
+      "BANKA",
+      "BIRET",
+      "BLUECHIP",
+      "BNALTD",
+      "CENTURYTEX",
+      "DCI",
+      "DIGJAMLMTD",
+      "DRAGARWQ",
+      "DRONACHRYA",
+      "ELPROINTL",
+      "FLEXITUFF",
+      "GLOBAL",
+      "GOYALALUM",
+      "GSPL",
+      "GUJGASLTD",
+      "HALEOSLABS",
+      "HARDWYN",
+      "ICICIPRULI"
+    ],
+    "latest_session_active_eq_missing_count": 33,
+    "latest_session_achievable_pct": 97.14,
+    "full_history_sessions": 504,
+    "cached_sessions_available_locally": 128,
+    "uncached_sessions_requiring_live_download": 376,
+    "rate_limit_and_runtime_note": "376 uncached sessions require live NSE/BSE archive HTTP fetches (subject to HTTP 403/429 backoff; ~1-3s/session = ~6-18 min if unblocked)."
+  },
+  "source_bars_parsed": 539,
+  "canonical_upserted_rows": 539,
+  "factor_recompute_counts": {
+    "ABREL": 504,
+    "ANDHRAPAP": 504,
+    "ANUP": 504,
+    "ARROWGREEN": 503,
+    "BANG": 503,
+    "BELLACASA": 345,
+    "BLBLIMITED": 504,
+    "GMRP&UI": 504,
+    "HINDWAREAP": 504,
+    "HLEGLAS": 504,
+    "ADDIND": 78,
+    "ADVAIT": 219,
+    "ANSALBU": 78,
+    "APOLLOHOSP": 505,
+    "BLACKROSE": 92,
+    "BNAGROCHEM": 83,
+    "EXCELSOFT": 257,
+    "HINDUNILVR": 505,
+    "INNOVISION": 177,
+    "TITAN": 505
+  },
+  "before": {
+    "active_eq_verified_at_2026_11_20": 123,
+    "active_eq_verified_at_latest_session": 0,
+    "per_symbol": {
+      "ABREL": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "ANDHRAPAP": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "ANUP": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "ARROWGREEN": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 503,
+        "factor_max_date": "2026-12-09"
+      },
+      "BANG": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 503,
+        "factor_max_date": "2026-12-09"
+      },
+      "BELLACASA": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 345,
+        "factor_max_date": "2026-12-09"
+      },
+      "BLBLIMITED": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "GMRP&UI": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "HINDWAREAP": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "HLEGLAS": {
+        "verified_research_rows": 0,
+        "verified_min_date": null,
+        "verified_max_date": null,
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "ADDIND": {
+        "verified_research_rows": 64,
+        "verified_min_date": "2026-08-18",
+        "verified_max_date": "2026-11-20",
+        "factor_rows": 78,
+        "factor_max_date": "2026-12-09"
+      },
+      "ADVAIT": {
+        "verified_research_rows": 115,
+        "verified_min_date": "2026-06-08",
+        "verified_max_date": "2026-11-20",
+        "factor_rows": 219,
+        "factor_max_date": "2026-12-09"
+      },
+      "ANSALBU": {
+        "verified_research_rows": 63,
+        "verified_min_date": "2026-08-18",
+        "verified_max_date": "2026-11-20",
+        "factor_rows": 78,
+        "factor_max_date": "2026-12-09"
+      },
+      "APOLLOHOSP": {
+        "verified_research_rows": 5,
+        "verified_min_date": "2026-10-29",
+        "verified_max_date": "2026-11-04",
+        "factor_rows": 505,
+        "factor_max_date": "2026-12-09"
+      },
+      "BLACKROSE": {
+        "verified_research_rows": 37,
+        "verified_min_date": "2026-09-28",
+        "verified_max_date": "2026-11-20",
+        "factor_rows": 92,
+        "factor_max_date": "2026-12-09"
+      },
+      "BNAGROCHEM": {
+        "verified_research_rows": 64,
+        "verified_min_date": "2026-08-18",
+        "verified_max_date": "2026-11-20",
+        "factor_rows": 83,
+        "factor_max_date": "2026-12-09"
+      },
+      "EXCELSOFT": {
+        "verified_research_rows": 115,
+        "verified_min_date": "2026-06-08",
+        "verified_max_date": "2026-11-20",
+        "factor_rows": 257,
+        "factor_max_date": "2026-12-09"
+      },
+      "HINDUNILVR": {
+        "verified_research_rows": 5,
+        "verified_min_date": "2026-10-29",
+        "verified_max_date": "2026-11-04",
+        "factor_rows": 505,
+        "factor_max_date": "2026-12-09"
+      },
+      "INNOVISION": {
+        "verified_research_rows": 115,
+        "verified_min_date": "2026-06-08",
+        "verified_max_date": "2026-11-20",
+        "factor_rows": 177,
+        "factor_max_date": "2026-12-09"
+      },
+      "TITAN": {
+        "verified_research_rows": 5,
+        "verified_min_date": "2026-10-29",
+        "verified_max_date": "2026-11-04",
+        "factor_rows": 505,
+        "factor_max_date": "2026-12-09"
+      }
+    }
+  },
+  "after": {
+    "active_eq_verified_at_2026_11_20": 136,
+    "active_eq_verified_at_latest_session": 20,
+    "per_symbol": {
+      "ABREL": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "ANDHRAPAP": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "ANUP": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "ARROWGREEN": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 503,
+        "factor_max_date": "2026-12-09"
+      },
+      "BANG": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 503,
+        "factor_max_date": "2026-12-09"
+      },
+      "BELLACASA": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 345,
+        "factor_max_date": "2026-12-09"
+      },
+      "BLBLIMITED": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "GMRP&UI": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "HINDWAREAP": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "HLEGLAS": {
+        "verified_research_rows": 27,
+        "verified_min_date": "2026-11-02",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 504,
+        "factor_max_date": "2026-12-09"
+      },
+      "ADDIND": {
+        "verified_research_rows": 78,
+        "verified_min_date": "2026-08-18",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 78,
+        "factor_max_date": "2026-12-09"
+      },
+      "ADVAIT": {
+        "verified_research_rows": 128,
+        "verified_min_date": "2026-06-08",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 219,
+        "factor_max_date": "2026-12-09"
+      },
+      "ANSALBU": {
+        "verified_research_rows": 75,
+        "verified_min_date": "2026-08-18",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 78,
+        "factor_max_date": "2026-12-09"
+      },
+      "APOLLOHOSP": {
+        "verified_research_rows": 29,
+        "verified_min_date": "2026-10-29",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 505,
+        "factor_max_date": "2026-12-09"
+      },
+      "BLACKROSE": {
+        "verified_research_rows": 50,
+        "verified_min_date": "2026-09-28",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 92,
+        "factor_max_date": "2026-12-09"
+      },
+      "BNAGROCHEM": {
+        "verified_research_rows": 77,
+        "verified_min_date": "2026-08-18",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 83,
+        "factor_max_date": "2026-12-09"
+      },
+      "EXCELSOFT": {
+        "verified_research_rows": 128,
+        "verified_min_date": "2026-06-08",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 257,
+        "factor_max_date": "2026-12-09"
+      },
+      "HINDUNILVR": {
+        "verified_research_rows": 29,
+        "verified_min_date": "2026-10-29",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 505,
+        "factor_max_date": "2026-12-09"
+      },
+      "INNOVISION": {
+        "verified_research_rows": 128,
+        "verified_min_date": "2026-06-08",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 177,
+        "factor_max_date": "2026-12-09"
+      },
+      "TITAN": {
+        "verified_research_rows": 29,
+        "verified_min_date": "2026-10-29",
+        "verified_max_date": "2026-12-09",
+        "factor_rows": 505,
+        "factor_max_date": "2026-12-09"
+      }
+    }
+  },
+  "verification": {
+    "source_bar_mismatches": [],
+    "invariant_failures": [],
+    "factor_same_date_failures": [],
+    "corporate_action_fixture_checks": {
+      "symbol": "ABREL",
+      "split_ex_date": "2026-11-06",
+      "div_ex_date": "2026-11-13",
+      "pre_split_expected_mult": 0.475,
+      "pre_split_actual_ratio": 0.474995,
+      "mid_expected_mult": 0.95,
+      "mid_actual_ratio": 0.95,
+      "post_div_expected_mult": 1.0,
+      "post_div_actual_ratio": 1.0,
+      "all_exact_match": true
+    }
+  },
+  "nifty_50_tri_recovery_proof": {
+    "expected_post_2026_10_23_sessions": 32,
+    "target_window": {
+      "start": "2026-10-24",
+      "end": "2026-12-09"
+    },
+    "status": "SUCCEEDED",
+    "raw_items": 32,
+    "upserted_rows": 32,
+    "tri_min_date": "2024-10-21",
+    "tri_max_date": "2026-12-09",
+    "tri_total_rows": 530,
+    "null_ohlc_and_positive_close_ok": true,
+    "missing_tri_dates_vs_pri": [],
+    "raw_backup_path": "/tmp/b2_disposable_proof/raw_indices/TRI_Nifty_50_2026-10-24_2026-12-09.json"
+  }
+}

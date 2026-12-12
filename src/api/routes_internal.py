@@ -101,6 +101,43 @@ def verify_internal_token(
     return True
 
 
+def verify_artifact_sync_token(
+    request: Request,
+    x_internal_token: Optional[str] = Header(None, alias="X-Internal-Token"),
+    x_internal_sync_secret: Optional[str] = Header(None, alias="X-Internal-Sync-Secret"),
+    x_artifact_sync_secret: Optional[str] = Header(None, alias="X-Artifact-Sync-Secret"),
+) -> bool:
+    """
+    Dedicated fail-closed token validation for /sync-champion-artifacts.
+    Because this endpoint deserializes joblib model binaries (trusted-code execution
+    boundary), MIL_ARTIFACT_SYNC_SECRET MUST be explicitly configured; general
+    MIL_INTERNAL_SYNC_SECRET / INTERNAL_SYNC_TOKEN are never accepted as fallbacks.
+    """
+    dedicated = os.getenv("MIL_ARTIFACT_SYNC_SECRET", "").strip()
+    if not dedicated:
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: MIL_ARTIFACT_SYNC_SECRET is not configured on this server.",
+        )
+
+    client_ip = request.client.host if (request and request.client) else "unknown"
+    now = time.time()
+    _prune_rate_limit_map(now)
+    attempts = [t for t in _internal_attempt_counts.get(client_ip, []) if now - t < INTERNAL_RATE_LIMIT_WINDOW]
+    _internal_attempt_counts[client_ip] = attempts
+    if len(attempts) >= INTERNAL_RATE_LIMIT_MAX:
+        logger.warning(f"[INTERNAL-SYNC] Rate limited client {client_ip}: too many failed auth attempts.")
+        raise HTTPException(status_code=429, detail="Too many authentication attempts on artifact sync endpoint.")
+
+    provided = (x_artifact_sync_secret or x_internal_sync_secret or x_internal_token or "").strip()
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), dedicated.encode("utf-8")):
+        _internal_attempt_counts[client_ip].append(now)
+        logger.warning("[INTERNAL-SYNC] Rejected: Invalid or missing MIL_ARTIFACT_SYNC_SECRET token.")
+        raise HTTPException(status_code=401, detail="Unauthorized: Invalid artifact sync token.")
+
+    return True
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. STATE EXPORT FOR STATELESS WORKERS
 # ─────────────────────────────────────────────────────────────────────────────
@@ -612,39 +649,70 @@ def sync_internal_state_endpoint(
     # 6. Factor Updates Upsert
     if payload.factor_updates:
         try:
-            with db.get_connection() as conn:
+            with db.write_transaction() as conn:
                 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 fact_tuples = []
                 for f in payload.factor_updates:
                     fact_tuples.append((
                         f["symbol"],
                         f["trading_date"],
-                        f.get("ret_1d", 0.0),
+                        f.get("close_cache"),
+                        f.get("ret_1d"),
                         f.get("ret_5d"),
                         f.get("ret_20d"),
                         f.get("sma_20"),
                         f.get("sma_50"),
                         f.get("sma_200"),
+                        f.get("volatility_annualized"),
+                        f.get("vol_20d_annualized"),
+                        f.get("rsi_14"),
+                        f.get("beta_60d_nifty"),
+                        f.get("volume_ratio_20d"),
+                        f.get("volume_zscore_50d"),
+                        f.get("distance_52w_high"),
+                        f.get("distance_52w_low"),
+                        int(f.get("is_orphaned", 0) or 0),
                         now_iso,
                     ))
                 conn.executemany("""
                     INSERT INTO quant_factors_daily (
-                        symbol, trading_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        symbol, trading_date, close_cache, ret_1d, ret_5d, ret_20d,
+                        sma_20, sma_50, sma_200, volatility_annualized, vol_20d_annualized,
+                        rsi_14, beta_60d_nifty, volume_ratio_20d, volume_zscore_50d,
+                        distance_52w_high, distance_52w_low, is_orphaned, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                        ret_1d=excluded.ret_1d,
-                        ret_5d=excluded.ret_5d,
-                        ret_20d=excluded.ret_20d,
-                        sma_20=excluded.sma_20,
-                        sma_50=excluded.sma_50,
-                        sma_200=excluded.sma_200,
+                        close_cache=COALESCE(excluded.close_cache, quant_factors_daily.close_cache),
+                        ret_1d=COALESCE(excluded.ret_1d, quant_factors_daily.ret_1d),
+                        ret_5d=COALESCE(excluded.ret_5d, quant_factors_daily.ret_5d),
+                        ret_20d=COALESCE(excluded.ret_20d, quant_factors_daily.ret_20d),
+                        sma_20=COALESCE(excluded.sma_20, quant_factors_daily.sma_20),
+                        sma_50=COALESCE(excluded.sma_50, quant_factors_daily.sma_50),
+                        sma_200=COALESCE(excluded.sma_200, quant_factors_daily.sma_200),
+                        volatility_annualized=COALESCE(excluded.volatility_annualized, quant_factors_daily.volatility_annualized),
+                        vol_20d_annualized=COALESCE(excluded.vol_20d_annualized, quant_factors_daily.vol_20d_annualized),
+                        rsi_14=COALESCE(excluded.rsi_14, quant_factors_daily.rsi_14),
+                        beta_60d_nifty=COALESCE(excluded.beta_60d_nifty, quant_factors_daily.beta_60d_nifty),
+                        volume_ratio_20d=COALESCE(excluded.volume_ratio_20d, quant_factors_daily.volume_ratio_20d),
+                        volume_zscore_50d=COALESCE(excluded.volume_zscore_50d, quant_factors_daily.volume_zscore_50d),
+                        distance_52w_high=COALESCE(excluded.distance_52w_high, quant_factors_daily.distance_52w_high),
+                        distance_52w_low=COALESCE(excluded.distance_52w_low, quant_factors_daily.distance_52w_low),
+                        is_orphaned=excluded.is_orphaned,
                         updated_at=excluded.updated_at
                 """, fact_tuples)
-                conn.commit()
                 counts["factor_updates"] = len(fact_tuples)
                 logger.info(f"[INTERNAL-SYNC] Upserted {len(fact_tuples)} quant factor rows.")
         except Exception as e:
             logger.error(f"[INTERNAL-SYNC] Error upserting factor updates: {e}", exc_info=True)
+
+    # Clear stale screener_latest_mv when OHLCV or factor rows change so /screener recomputes fresh verified ranks
+    if payload.ohlcv_bars or payload.factor_updates:
+        try:
+            with db.write_transaction() as conn:
+                conn.execute("DELETE FROM screener_latest_mv")
+            counts["screener_mv_cleared"] = 1
+        except Exception as mv_err:
+            logger.debug(f"[INTERNAL-SYNC] screener_latest_mv clear skipped: {mv_err}")
 
     # 7. Autonomous Closed-Loop Post-Sync Orchestration
     # A. Recompute Portfolio Rebalance Targets (target_allocation_pct)
@@ -704,4 +772,284 @@ def sync_internal_state_endpoint(
         "status": "synced",
         "counts": counts,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    })
+
+
+class ChampionArtifactItem(BaseModel):
+    horizon_days: int
+    run_id: str
+    model_family: str
+    train_start_date: str
+    train_end_date: str
+    feature_schema_version: str
+    sha256: str
+    artifact_b64: str
+    total_samples: int = 0
+    unique_symbols: int = 0
+    oos_ic_mean: float = 0.0
+    oos_rank_ic_mean: float = 0.0
+    oos_ic_ir: float = 0.0
+    oos_hit_rate_pct: float = 50.0
+    top_decile_spread_bps: float = 0.0
+    hyperparameters_json: str = "{}"
+    feature_weights_json: str = "{}"
+
+
+class ChampionArtifactsSyncPayload(BaseModel):
+    manifest: Dict[str, Any] = Field(default_factory=dict)
+    artifacts: List[ChampionArtifactItem] = Field(default_factory=list)
+
+
+ALLOWED_CHAMPION_HORIZONS = {5, 20, 60}
+MAX_ARTIFACTS_PER_SYNC = 3
+MAX_ARTIFACT_B64_CHARS = 35_000_000
+MAX_ARTIFACT_BYTES = 25_000_000
+MAX_TOTAL_ARTIFACT_B64_CHARS = 70_000_000
+MAX_TOTAL_ARTIFACT_BYTES = 50_000_000
+
+
+@router.post("/sync-champion-artifacts")
+def sync_champion_artifacts_endpoint(
+    payload: ChampionArtifactsSyncPayload,
+    _authorized: bool = Depends(verify_artifact_sync_token),
+) -> Dict[str, Any]:
+    """
+    Receives promoted WalkForwardMLTrainer champion artifacts (.joblib) + manifest
+    from external compute runners, validates horizon/schema/manifest/joblib integrity
+    and SHA-256 checksums, stages atomically with full .bak/unlink/DB rollback, updates
+    ml_training_runs, and invalidates caches.
+
+    SECURITY NOTE: joblib deserialization executes Python pickle opcodes; therefore
+    this endpoint treats any caller holding MIL_ARTIFACT_SYNC_SECRET as a fully trusted
+    model/code producer and fails closed if MIL_ARTIFACT_SYNC_SECRET is unset.
+    """
+    import base64
+    import hashlib
+    import io
+    import joblib
+    import shutil
+    from src.quant.ml_trainer import FEATURE_COLUMNS_8, FEATURE_SCHEMA_VERSION, invalidate_forecast_cache
+
+    if not payload.artifacts:
+        raise HTTPException(status_code=400, detail="EMPTY_ARTIFACTS_PAYLOAD")
+    if len(payload.artifacts) > MAX_ARTIFACTS_PER_SYNC:
+        raise HTTPException(status_code=413, detail="TOO_MANY_ARTIFACTS_IN_PAYLOAD")
+
+    total_b64_chars = sum(len(item.artifact_b64 or "") for item in payload.artifacts)
+    if total_b64_chars > MAX_TOTAL_ARTIFACT_B64_CHARS:
+        raise HTTPException(status_code=413, detail="TOTAL_ARTIFACT_PAYLOAD_TOO_LARGE")
+
+    models_dir = Path(os.getenv("MIL_MODELS_DIR", "data/models"))
+    models_dir.mkdir(parents=True, exist_ok=True)
+    db = DatabaseManager(DATABASE_PATH)
+
+    manifest = payload.manifest or {}
+    if manifest.get("status") != "PROMOTED":
+        raise HTTPException(status_code=400, detail="MANIFEST_STATUS_NOT_PROMOTED")
+    if manifest.get("feature_schema_version") != FEATURE_SCHEMA_VERSION:
+        raise HTTPException(status_code=400, detail="MANIFEST_SCHEMA_VERSION_MISMATCH")
+    manifest_horizons = manifest.get("horizons")
+    if not isinstance(manifest_horizons, dict):
+        raise HTTPException(status_code=400, detail="INVALID_OR_MISSING_MANIFEST_HORIZONS")
+
+    seen_horizons: set[int] = set()
+    decoded_items: List[tuple] = []
+    total_raw_bytes = 0
+    for item in payload.artifacts:
+        h = int(item.horizon_days)
+        if h not in ALLOWED_CHAMPION_HORIZONS:
+            raise HTTPException(status_code=400, detail=f"UNSUPPORTED_HORIZON:{h}")
+        if h in seen_horizons:
+            raise HTTPException(status_code=400, detail=f"DUPLICATE_HORIZON:{h}")
+        seen_horizons.add(h)
+
+        if not (item.run_id or "").strip():
+            raise HTTPException(status_code=400, detail=f"MISSING_RUN_ID for {h}D")
+        if item.feature_schema_version != FEATURE_SCHEMA_VERSION:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SCHEMA_VERSION_MISMATCH for {h}D: {item.feature_schema_version} != {FEATURE_SCHEMA_VERSION}",
+            )
+        if int(item.total_samples or 0) < 100:
+            raise HTTPException(status_code=400, detail=f"INSUFFICIENT_OOS_SAMPLES for {h}D")
+
+        try:
+            hp_check = json.loads(item.hyperparameters_json or "{}")
+        except Exception:
+            hp_check = {}
+        if not isinstance(hp_check, dict) or hp_check.get("promotion_verdict") != "PROMOTED":
+            raise HTTPException(status_code=400, detail=f"MISSING_PROMOTED_VERDICT for {h}D")
+
+        h_key = f"{h}D"
+        m_entry = manifest_horizons.get(h_key)
+        expected_name = f"ml_champion_{h}d.joblib"
+        if (
+            not isinstance(m_entry, dict)
+            or m_entry.get("promoted") is not True
+            or m_entry.get("run_id") != item.run_id
+            or m_entry.get("artifact") != expected_name
+            or (m_entry.get("sha256") or "").strip().lower() != item.sha256.strip().lower()
+        ):
+            raise HTTPException(status_code=400, detail=f"MANIFEST_INCONSISTENCY for {h_key}")
+
+        if len(item.artifact_b64) > MAX_ARTIFACT_B64_CHARS:
+            raise HTTPException(status_code=413, detail=f"ARTIFACT_PAYLOAD_TOO_LARGE for {h}D")
+        try:
+            raw_bytes = base64.b64decode(item.artifact_b64.encode("ascii"), validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"INVALID_ARTIFACT_ENCODING for {h}D")
+        if not raw_bytes or len(raw_bytes) > MAX_ARTIFACT_BYTES:
+            raise HTTPException(status_code=413 if len(raw_bytes) > MAX_ARTIFACT_BYTES else 400, detail=f"INVALID_ARTIFACT_SIZE for {h}D")
+        total_raw_bytes += len(raw_bytes)
+        if total_raw_bytes > MAX_TOTAL_ARTIFACT_BYTES:
+            raise HTTPException(status_code=413, detail="TOTAL_ARTIFACT_BYTES_TOO_LARGE")
+
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if not hmac.compare_digest(actual_sha, item.sha256.strip().lower()):
+            raise HTTPException(
+                status_code=400,
+                detail=f"ARTIFACT_CHECKSUM_MISMATCH for {h}D",
+            )
+
+        # Trusted-producer joblib deserialization + schema verification before touching filesystem or DB
+        try:
+            loaded_obj = joblib.load(io.BytesIO(raw_bytes))
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"CORRUPT_JOBLIB_ARTIFACT for {h}D")
+        if (
+            not isinstance(loaded_obj, dict)
+            or not hasattr(loaded_obj.get("model"), "predict")
+            or list(loaded_obj.get("feature_cols") or []) != list(FEATURE_COLUMNS_8)
+            or loaded_obj.get("feature_schema_version") != FEATURE_SCHEMA_VERSION
+        ):
+            raise HTTPException(status_code=400, detail=f"INVALID_ARTIFACT_SCHEMA for {h}D")
+
+        decoded_items.append((item, raw_bytes, actual_sha))
+
+    # Ensure every horizon marked promoted in manifest is included in payload.artifacts
+    manifest_promoted_horizons = {
+        int(k.rstrip("D"))
+        for k, v in manifest_horizons.items()
+        if isinstance(v, dict) and v.get("promoted") is True
+    }
+    if manifest_promoted_horizons != seen_horizons:
+        raise HTTPException(status_code=400, detail="MANIFEST_ARTIFACT_SET_MISMATCH")
+
+    # Track (target_path, backup_path_or_None, existed_before) for full atomic rollback
+    file_journal: List[tuple[Path, Optional[Path], bool]] = []
+    prior_db_rows: Dict[int, List[Dict[str, Any]]] = {}
+    synced_horizons: List[str] = []
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    rollback_failed = False
+    db_committed = False
+
+    def _stage_replace(target_path: Path, data_bytes: bytes) -> None:
+        tmp_path = target_path.with_name(f"{target_path.name}.tmp")
+        tmp_path.write_bytes(data_bytes)
+        existed = target_path.exists()
+        bak_path: Optional[Path] = None
+        if existed:
+            bak_path = target_path.with_name(f"{target_path.name}.bak")
+            shutil.copy2(target_path, bak_path)
+        file_journal.append((target_path, bak_path, existed))
+        os.replace(tmp_path, target_path)
+
+    try:
+        # Snapshot prior ml_training_runs state for affected horizons before mutation
+        with db.connection_scope(read_only=True) as conn:
+            for h in seen_horizons:
+                rows = conn.execute(
+                    "SELECT * FROM ml_training_runs WHERE horizon_days = ?",
+                    (h,),
+                ).fetchall()
+                prior_db_rows[h] = [dict(r) for r in rows]
+
+        for item, raw_bytes, actual_sha in decoded_items:
+            h = int(item.horizon_days)
+            _stage_replace(models_dir / f"ml_champion_{h}d.joblib", raw_bytes)
+            _stage_replace(models_dir / f"ml_champion_{h}d.sha256", actual_sha.encode("utf-8"))
+
+        _stage_replace(models_dir / "champion_manifest.json", json.dumps(payload.manifest, indent=2).encode("utf-8"))
+
+        # Atomically update ml_training_runs promotion records
+        with db.write_transaction() as conn:
+            for item, _raw_bytes, actual_sha in decoded_items:
+                h = int(item.horizon_days)
+                conn.execute("UPDATE ml_training_runs SET is_champion = 0 WHERE horizon_days = ?", (h,))
+                hp = json.loads(item.hyperparameters_json or "{}")
+                hp["promotion_verdict"] = "PROMOTED"
+                hp["artifact_sha256"] = actual_sha
+                hp["feature_schema_version"] = item.feature_schema_version
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO ml_training_runs (
+                        run_id, trained_at, model_family, horizon_days, train_start_date, train_end_date,
+                        total_samples, unique_symbols, oos_ic_mean, oos_rank_ic_mean, oos_ic_ir,
+                        oos_hit_rate_pct, top_decile_spread_bps, feature_weights_json, hyperparameters_json, is_champion
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (
+                        item.run_id, now_iso, item.model_family, h,
+                        item.train_start_date, item.train_end_date,
+                        item.total_samples, item.unique_symbols,
+                        item.oos_ic_mean, item.oos_rank_ic_mean, item.oos_ic_ir,
+                        item.oos_hit_rate_pct, item.top_decile_spread_bps,
+                        item.feature_weights_json, json.dumps(hp),
+                    ),
+                )
+                synced_horizons.append(f"{h}D")
+        db_committed = True
+
+        invalidate_forecast_cache()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        rollback_errors: List[str] = []
+        for target_path, bak_path, existed in reversed(file_journal):
+            try:
+                if existed and bak_path is not None and bak_path.exists():
+                    shutil.copy2(bak_path, target_path)
+                elif not existed and target_path.exists():
+                    target_path.unlink()
+            except Exception as rb_exc:
+                rollback_failed = True
+                rollback_errors.append(f"{target_path.name}: {rb_exc}")
+
+        if db_committed:
+            try:
+                with db.write_transaction() as conn:
+                    for h, prev_rows in prior_db_rows.items():
+                        conn.execute("DELETE FROM ml_training_runs WHERE horizon_days = ?", (h,))
+                        for pr in prev_rows:
+                            cols = list(pr.keys())
+                            placeholders = ", ".join(["?"] * len(cols))
+                            conn.execute(
+                                f"INSERT INTO ml_training_runs ({', '.join(cols)}) VALUES ({placeholders})",
+                                [pr[c] for c in cols],
+                            )
+            except Exception as db_rb_exc:
+                rollback_failed = True
+                rollback_errors.append(f"db_rollback: {db_rb_exc}")
+
+        logger.error(
+            f"[INTERNAL-SYNC] Champion artifact sync failed ({exc}); rollback_errors={rollback_errors}",
+            exc_info=True,
+        )
+        detail = f"CHAMPION_SYNC_FAILED: {exc}"
+        if rollback_errors:
+            detail += f" | ROLLBACK_ERRORS: {'; '.join(rollback_errors)}"
+        raise HTTPException(status_code=500, detail=detail)
+    finally:
+        if not rollback_failed:
+            for _target_path, bak_path, _existed in file_journal:
+                if bak_path is not None and bak_path.exists():
+                    try:
+                        bak_path.unlink()
+                    except Exception:
+                        pass
+
+    return sanitize_for_json({
+        "status": "synced",
+        "synced_horizons": synced_horizons,
+        "timestamp": now_iso,
     })

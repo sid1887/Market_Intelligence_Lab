@@ -76,7 +76,7 @@ class QuantMCPBridge:
         if not qf and not latest_ohlcv and not sm:
             return {"error": f"Symbol {sym} not found in database."}
 
-        price = float(latest_ohlcv["close"]) if latest_ohlcv else (float(qf["close"]) if qf and "close" in qf.keys() else 0.0)
+        price = float(latest_ohlcv["close"]) if latest_ohlcv else (float(qf["close"]) if qf and "close" in qf.keys() else None)
         last_date = str(latest_ohlcv["trading_date"]) if latest_ohlcv else (str(qf["trading_date"]) if qf else None)
         sma200 = float(qf["sma_200"]) if qf and qf["sma_200"] else None
         price_above_sma200 = (price > sma200) if (price and sma200) else False

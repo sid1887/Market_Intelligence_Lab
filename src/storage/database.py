@@ -1,5 +1,6 @@
 import sqlite3
 import os
+import sys
 import re
 import json
 import math
@@ -13,13 +14,28 @@ from typing import List, Dict, Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+class _AutoCloseConnection(sqlite3.Connection):
+    """SQLite connection that deterministically closes itself on `with conn:` exit."""
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            try:
+                self.close()
+            except Exception:
+                pass
+
+
 class DatabaseManager:
     """Manages SQLite database connections, additive schema migrations, and transactional persistence."""
 
     _initialized_paths: set = set()
     _write_lock: threading.RLock = threading.RLock()
 
-    def __init__(self, db_path: str = "data/market_lab.db", skip_init: bool = False):
+    def __init__(self, db_path: Optional[str] = None, skip_init: bool = False):
+        if db_path is None:
+            db_path = os.getenv("MIL_DATABASE_PATH") or os.getenv("DATABASE_PATH") or "data/market_lab.db"
         self.db_path = db_path
         self._mem_conn: Optional[sqlite3.Connection] = None
         if self.db_path == ":memory:":
@@ -30,6 +46,15 @@ class DatabaseManager:
             self.init_schema()
         else:
             abs_p = os.path.abspath(self.db_path)
+            if ("pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST")) and os.getenv("MIL_ALLOW_LIVE_DB_TESTS") != "1":
+                _repo_prod = os.path.abspath(
+                    os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", "market_lab.db")
+                )
+                if abs_p == _repo_prod:
+                    raise RuntimeError(
+                        f"Fail-closed pytest isolation: refused to open repository production DB {abs_p} "
+                        f"during {os.getenv('PYTEST_CURRENT_TEST') or 'pytest_import'} without MIL_ALLOW_LIVE_DB_TESTS=1."
+                    )
             os.makedirs(os.path.dirname(abs_p), exist_ok=True)
             if not skip_init and abs_p not in DatabaseManager._initialized_paths:
                 self.init_schema()
@@ -60,7 +85,7 @@ class DatabaseManager:
     def get_connection(self) -> sqlite3.Connection:
         if self._mem_conn is not None:
             return self._mem_conn
-        conn = sqlite3.connect(self.db_path, timeout=60.0)
+        conn = sqlite3.connect(self.db_path, timeout=60.0, factory=_AutoCloseConnection)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 60000;")
         conn.execute("PRAGMA foreign_keys = ON;")
