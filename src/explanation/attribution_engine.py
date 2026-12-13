@@ -259,17 +259,18 @@ class MovementAttributionEngine:
                      AND m.index_name = 'NIFTY 50'
                      AND m.index_type = 'PRI'
                     WHERE s.index_name = ? AND s.index_type = 'PRI' AND s.trading_date <= ?
-                    ORDER BY s.trading_date DESC LIMIT 61
+                    ORDER BY s.trading_date DESC LIMIT 62
                     """,
                     (b_name, trading_date)
                 )
                 s_rows = cur.fetchall()
                 if len(s_rows) >= 2 and float(s_rows[1][1]) > 0:
                     sector_return = (float(s_rows[0][1]) - float(s_rows[1][1])) / float(s_rows[1][1])
-                    if len(s_rows) >= 21:
-                        # Compute OLS beta of sector index against NIFTY 50 over trailing sessions
-                        # so sector orthogonalization removes actual market beta (preventing double-counting).
-                        ordered = list(reversed(s_rows))
+                    # Estimate sector-vs-Nifty beta strictly from returns up to t-1 (s_rows[1:]),
+                    # excluding the event day `trading_date` (s_rows[0]) from its own beta estimate.
+                    prior_rows = s_rows[1:]
+                    if len(prior_rows) >= 21:
+                        ordered = list(reversed(prior_rows))
                         sec_r = [
                             (float(ordered[i][1]) - float(ordered[i - 1][1])) / float(ordered[i - 1][1])
                             for i in range(1, len(ordered))
@@ -335,6 +336,7 @@ class MovementAttributionEngine:
             "beta_nifty": round(beta_nifty, 4),
             "market_return": round(market_return, 6),
             "beta_sector": round(beta_sector, 4),
+            "beta_sector_vs_nifty": round(beta_sector_vs_nifty, 4),
             "sector_return": round(sector_return, 6),
             "sector_name": sector_name
         }

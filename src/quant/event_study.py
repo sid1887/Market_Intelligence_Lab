@@ -218,6 +218,24 @@ class EventStudyEngine:
         event_slice = aligned[t0_idx + min_offset - 1 : t0_idx + max_event_offset + 1]
         event_dates, event_s_rets, event_b_rets = AlignedSeries.compute_aligned_returns(event_slice, mode, mode)
 
+        # Ensure no benchmark trading session was skipped (e.g. stock halt/missing bar) inside event window
+        if event_dates:
+            ev_start_d, ev_end_d = event_dates[0], event_dates[-1]
+            bench_ev_dates = [
+                str(b["trading_date"]) for b in bench_raw
+                if ev_start_d <= str(b["trading_date"]) <= ev_end_d
+            ]
+            if len(bench_ev_dates) > len(event_dates):
+                return {
+                    "symbol": symbol,
+                    "event_date": effective_event_date,
+                    "status": "INCOMPLETE_EVENT_WINDOW",
+                    "reason": (
+                        f"Stock missing {len(bench_ev_dates) - len(event_dates)} benchmark trading session(s) "
+                        f"inside event window [{ev_start_d}, {ev_end_d}]."
+                    ),
+                }
+
         ar_by_offset: Dict[int, float] = {}
         b_ret_by_offset: Dict[int, float] = {}
         for idx_offset, (d, r_s, r_b) in enumerate(zip(event_dates, event_s_rets, event_b_rets)):
@@ -228,17 +246,21 @@ class EventStudyEngine:
             b_ret_by_offset[offset] = r_b
 
         missing_short = [k for k in range(event_window_short[0], event_window_short[1] + 1) if k not in ar_by_offset]
-        if missing_short:
+        missing_drift = [k for k in range(event_window_drift[0], event_window_drift[1] + 1) if k not in ar_by_offset]
+        if missing_short or missing_drift:
             return {
                 "symbol": symbol,
                 "event_date": effective_event_date,
                 "status": "INCOMPLETE_EVENT_WINDOW",
-                "reason": f"Missing aligned abnormal-return observations at offsets {missing_short} in short event window.",
+                "reason": (
+                    f"Missing aligned abnormal-return observations in event window "
+                    f"(short={missing_short}, drift={missing_drift})."
+                ),
             }
 
         # Cumulative Abnormal Returns with full Campbell-Lo-MacKinlay (1997) finite-sample variance
         # Var(CAR) = L2 * s_e^2 * [1 + L2/L1 + L2 * (mean_b_event - mean_b_est)^2 / var_b_est]
-        l1_est = max(len(est_s_rets), 30)
+        l1_est = max(len(est_s_rets), 1)
         mean_b_est = sum(est_b_rets) / float(len(est_b_rets)) if est_b_rets else 0.0
         var_b_est = sum((b - mean_b_est) ** 2 for b in est_b_rets)
 
@@ -254,10 +276,10 @@ class EventStudyEngine:
         se_car_short = math.sqrt(var_car_short) if var_car_short > 0 else 1e-6
         t_stat_short = car_short / se_car_short
 
-        drift_offsets = [k for k in range(event_window_drift[0], event_window_drift[1] + 1) if k in ar_by_offset]
+        drift_offsets = list(range(event_window_drift[0], event_window_drift[1] + 1))
         car_drift = sum(ar_by_offset[k] for k in drift_offsets)
-        len_drift = max(len(drift_offsets), 1)
-        mean_b_drift = sum(b_ret_by_offset[k] for k in drift_offsets) / float(len_drift) if drift_offsets else mean_b_est
+        len_drift = len(drift_offsets)
+        mean_b_drift = sum(b_ret_by_offset[k] for k in drift_offsets) / float(len_drift)
         bench_adj_drift = (
             (len_drift * ((mean_b_drift - mean_b_est) ** 2)) / var_b_est
             if var_b_est > 1e-12 else 0.0

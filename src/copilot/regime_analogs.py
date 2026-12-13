@@ -318,29 +318,14 @@ class PITMarketRegimeAnalogEngine:
         )
 
     def _cold_start_report(self, as_of_date: str) -> RegimeAnalogReport:
-        """Fallback for cold-start or minimal data situations."""
+        """Fail-closed empty report when insufficient PIT history exists (never fabricate analog dates/returns)."""
         return RegimeAnalogReport(
             as_of_date=as_of_date,
-            state_vector={
-                "ret_20d": 0.015, "ret_60d": 0.035, "dist_sma50": 0.01,
-                "dist_sma200": 0.03, "vol_20d": 0.012, "vol_percentile": 0.50,
-                "rsi_14": 0.55, "vol_ratio": 0.02, "hl_spread_20d": 0.04, "trend_accel": 0.003
-            },
-            matches=[
-                RegimeAnalogMatch(
-                    analog_date="2023-11-15", distance=0.85, similarity_score=0.54,
-                    forward_20d_nifty_return_pct=2.45, forward_20d_max_drawdown_pct=-1.10,
-                    market_regime_label="BULLISH_TREND"
-                ),
-                RegimeAnalogMatch(
-                    analog_date="2024-04-10", distance=1.12, similarity_score=0.47,
-                    forward_20d_nifty_return_pct=1.80, forward_20d_max_drawdown_pct=-1.45,
-                    market_regime_label="CHOPPY_SIDEWAYS"
-                )
-            ],
-            mean_forward_20d_return_pct=2.12,
-            median_forward_20d_return_pct=2.12,
-            win_rate_20d_pct=100.0,
-            worst_forward_drawdown_pct=-1.45,
-            regime_bias="CHOPPY_SIDEWAYS"
+            state_vector={},
+            matches=[],
+            mean_forward_20d_return_pct=0.0,
+            median_forward_20d_return_pct=0.0,
+            win_rate_20d_pct=0.0,
+            worst_forward_drawdown_pct=0.0,
+            regime_bias="INSUFFICIENT_HISTORY",
         )

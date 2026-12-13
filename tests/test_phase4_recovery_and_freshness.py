@@ -4293,20 +4293,28 @@ def test_workstream_a09_cash_dividends_and_long_horizon_nav_reconciliation_both_
 
 def test_workstream_a10_pre_nov2024_special_sessions_and_garch_ito_drift(tmp_path):
     """
-    Verify A-10 pre-Nov 2024 special NSE weekend sessions in calendar.py and
-    GARCH Ito variance-drag adjustment + log-normal cone ordering in forecasting.py.
+    Verify A-10 pre-Nov 2024 special NSE weekend sessions in calendar.py (including
+    2013-11-03 CMTR24773, 2020-02-01 Budget, 2024-01-20 DR) and exact GARCH Ito
+    variance-drag adjustment in forecasting.py.
     """
+    import math
     import numpy as np
     import pandas as pd
     from src.quant.calendar import is_trading_session
     from src.quant.forecasting import EconometricForecaster
 
-    for sp_date in ("2015-02-28", "2019-10-27", "2020-11-14", "2023-11-12", "2024-03-02", "2024-05-18", "2026-11-08"):
+    for sp_date in (
+        "2013-11-03", "2015-02-28", "2016-10-30", "2019-10-27",
+        "2020-02-01", "2020-11-14", "2023-11-12", "2024-01-20",
+        "2024-03-02", "2024-05-18", "2024-11-01", "2025-02-01",
+        "2025-10-21", "2026-02-01", "2026-11-08",
+    ):
         ok, _ = is_trading_session(sp_date)
         assert ok is True, f"Expected special NSE session {sp_date} to be recognized"
 
-    ok_sun, _ = is_trading_session("2024-03-03")
-    assert ok_sun is False
+    for closed_wknd in ("2013-11-02", "2020-02-02", "2024-01-21", "2024-03-03"):
+        ok_wknd, _ = is_trading_session(closed_wknd)
+        assert ok_wknd is False, f"Expected ordinary weekend {closed_wknd} to be closed"
 
     db = DatabaseManager(str(tmp_path / "a10_garch_ito.db"))
     dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=140)]
@@ -4332,17 +4340,45 @@ def test_workstream_a10_pre_nov2024_special_sessions_and_garch_ito_drift(tmp_pat
     fc = EconometricForecaster(db)
     res = fc.generate_forecast("GARCHCO", horizon_days=10, cutoff_date=dates[-1])
     assert len(res["projections"]) == 10
-    for proj in res["projections"]:
+
+    # Hand-calculate exact GARCH Ito variance-drag expected price at step=1 and step=10
+    log_rets = np.diff(np.log(px))
+    var_sample = float(np.var(log_rets, ddof=1))
+    mu_ret = float(np.mean(log_rets))
+    mu_20d = float(np.mean(log_rets[-20:]))
+    var_20d = float(np.var(log_rets[-20:], ddof=1))
+    omega, alpha, beta = EconometricForecaster.fit_garch11(log_rets)
+    persistence = alpha + beta
+    sigma_L2 = omega / max(1e-5, 1.0 - persistence)
+    sigma_T1_2 = max(1e-10, omega + alpha * ((log_rets[-1] - mu_ret) ** 2) + beta * var_sample)
+    anchor_price = float(np.mean(px[-50:]))
+    kappa = 0.045
+
+    cum_ito = 0.0
+    for step in range(1, 11):
+        sig2_h = max(1e-10, sigma_T1_2 if step == 1 else (sigma_L2 + (persistence ** (step - 1)) * (sigma_T1_2 - sigma_L2)))
+        cum_ito += 0.5 * (var_20d - sig2_h)
+        w_curr = math.exp(-kappa * step)
+        drift_with_ito = (mu_20d * ((1.0 - w_curr) / kappa)) + cum_ito
+        exp_log_p = w_curr * math.log(float(px[-1])) + (1.0 - w_curr) * math.log(anchor_price) + drift_with_ito
+        exp_no_ito = round(math.exp(exp_log_p - cum_ito), 2)
+        proj = res["projections"][step - 1]
+        assert proj["expected"] == round(math.exp(exp_log_p), 2)
         assert proj["upper_95"] >= proj["upper_80"] >= proj["expected"] >= proj["lower_80"] >= proj["lower_95"] > 0.0
+        if step == 10:
+            assert abs(cum_ito) > 1e-4
+            assert proj["expected"] != exp_no_ito
 
 
 def test_workstream_a12_attribution_no_beta_double_count_and_clm_variance(tmp_path):
     """
     Verify A-12:
-    1. MovementAttributionEngine orthogonalizes sector return using OLS sector-vs-Nifty beta
-       so a high-beta sector moving strictly with Nifty does not double-count market beta.
-    2. EventStudyEngine includes Campbell-Lo-MacKinlay (1997) benchmark-variance inflation in CAR SE.
+    1. MovementAttributionEngine estimates sector-vs-Nifty beta strictly from returns <= t-1
+       (excluding day t's own return) and orthogonalizes day t's sector return without double-counting.
+    2. EventStudyEngine matches exact hand-calculated Campbell-Lo-MacKinlay (1997) CAR variance/SE
+       and returns INCOMPLETE_EVENT_WINDOW when either short or drift window has missing offsets.
     """
+    import math
     import numpy as np
     import pandas as pd
     from src.explanation.attribution_engine import MovementAttributionEngine
@@ -4351,11 +4387,13 @@ def test_workstream_a12_attribution_no_beta_double_count_and_clm_variance(tmp_pa
     db = DatabaseManager(str(tmp_path / "a12_attr_clm.db"))
     dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=35)]
 
-    # Build NIFTY 50 & NIFTY BANK where NIFTY BANK has exact beta = 1.5 vs NIFTY 50
+    # Prior 33 return sessions (up to t-1) have exact beta = 1.5 vs NIFTY 50;
+    # Day t has a huge outlier sector move (-5.0% vs +2.0% market) that MUST NOT affect beta_sector_vs_nifty!
     rng = np.random.default_rng(12)
     mkt_rets = rng.normal(0.001, 0.01, size=len(dates) - 1)
-    mkt_rets[-1] = 0.02  # Final day: +2.0% market move, +3.0% bank sector move (1.5x market)
     sec_rets = 1.5 * mkt_rets
+    mkt_rets[-1] = 0.02
+    sec_rets[-1] = -0.05  # Day t outlier: if included in OLS, beta drops well below 1.5
 
     mkt_px = [20000.0]
     sec_px = [40000.0]
@@ -4396,48 +4434,76 @@ def test_workstream_a12_attribution_no_beta_double_count_and_clm_variance(tmp_pa
         )
 
     attr = MovementAttributionEngine(db).decompose_movement("HDFCBANK", dates[-1])
-    # Because NIFTY BANK beta vs NIFTY 50 is 1.5 and sector_return = 1.5 * market_return,
-    # orthogonalized sector_component must be ~0.0 (no market beta double-counting!).
-    assert abs(attr["sector_component"]) <= 1e-4
-    assert abs(attr["market_component"] - 1.2 * 0.02) <= 1e-4
+    assert attr["beta_sector_vs_nifty"] == 1.5
+    # Orthogonalized sector_component = -0.05 - (1.5 * 0.02) = -0.08
+    assert abs(attr["sector_component"] - (-0.08)) <= 1e-5
+    assert abs(attr["market_component"] - (1.2 * 0.02)) <= 1e-5
     assert abs(attr["total_return"] - (attr["market_component"] + attr["sector_component"] + attr["residual"])) <= 1e-6
 
-    # Verify EventStudyEngine CLM benchmark-variance inflation term
+    # Verify EventStudyEngine exact hand-calculated CLM variance / t-statistic
     db_es = DatabaseManager(str(tmp_path / "a12_clm.db"))
     es_dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=270)]
     t0_idx = 260
 
-    def _run_es_case(event_bench_shock: float) -> float:
-        with db_es.write_transaction() as conn:
-            conn.execute("DELETE FROM ohlcv_daily")
-            conn.execute("DELETE FROM index_daily")
-            b_p = 20000.0
-            s_p = 100.0
-            for idx_d, d in enumerate(es_dates):
-                if idx_d > 0:
-                    # Mild oscillation in estimation window; shock only in event window [t0-1..t0+1]
-                    b_ret = event_bench_shock if (t0_idx - 1 <= idx_d <= t0_idx + 1) else (0.005 if idx_d % 2 == 0 else -0.005)
-                    eps_s = 0.02 if idx_d == t0_idx else (0.004 if idx_d % 3 == 0 else -0.002)
-                    b_p *= (1.0 + b_ret)
-                    s_p *= (1.0 + 1.0 * b_ret + eps_s)
-                conn.execute(
-                    "INSERT INTO index_daily (index_name, trading_date, index_type, open, high, low, close, source, retrieval_timestamp) VALUES ('NIFTY 50', ?, 'PRI', ?, ?, ?, ?, 'NSE', '2025-01-01T00:00:00Z')",
-                    (d, b_p, b_p, b_p, b_p),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO ohlcv_daily (
-                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
-                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
-                        is_eligible_for_backtest, source, provenance_class, data_status
-                    ) VALUES ('ES_CO', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
-                    """,
-                    (d, s_p, s_p, s_p, s_p, s_p),
-                )
-        res_es = EventStudyEngine(db_es).run_event_study("ES_CO", es_dates[t0_idx])
-        assert res_es["status"] == "SUCCESS"
-        return abs(float(res_es["event_window"]["car_short"]["t_statistic"]))
+    b_prices = [20000.0]
+    s_prices = [100.0]
+    for idx_d in range(1, len(es_dates)):
+        b_ret = 0.08 if (t0_idx - 1 <= idx_d <= t0_idx + 1) else (0.005 if idx_d % 2 == 0 else -0.005)
+        eps_s = 0.02 if idx_d == t0_idx else (0.004 if idx_d % 3 == 0 else -0.002)
+        b_prices.append(b_prices[-1] * (1.0 + b_ret))
+        s_prices.append(s_prices[-1] * (1.0 + 1.0 * b_ret + eps_s))
 
-    t_calm = _run_es_case(0.0)
-    t_shock = _run_es_case(0.08)
-    assert t_shock < t_calm, f"CLM benchmark-variance inflation should reduce |t_stat| during market shock ({t_shock} vs {t_calm})"
+    with db_es.write_transaction() as conn:
+        for d, bp, sp in zip(es_dates, b_prices, s_prices):
+            conn.execute(
+                "INSERT INTO index_daily (index_name, trading_date, index_type, open, high, low, close, source, retrieval_timestamp) VALUES ('NIFTY 50', ?, 'PRI', ?, ?, ?, ?, 'NSE', '2024-01-01T00:00:00Z')",
+                (d, bp, bp, bp, bp),
+            )
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('ES_CO', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, sp, sp, sp, sp, sp),
+            )
+
+    res_es = EventStudyEngine(db_es).run_event_study("ES_CO", es_dates[t0_idx])
+    assert res_es["status"] == "SUCCESS"
+
+    # Hand-calculate CLM CAR[-1,+1] variance using exact estimation window [-252, -21]
+    est_b = [(b_prices[i] - b_prices[i - 1]) / b_prices[i - 1] for i in range(t0_idx - 252, t0_idx - 20)]
+    est_s = [(s_prices[i] - s_prices[i - 1]) / s_prices[i - 1] for i in range(t0_idx - 252, t0_idx - 20)]
+    alpha_h, beta_h, _, s_e_h = EventStudyEngine(db_es).estimate_market_model(est_s, est_b)
+    mean_b_est = sum(est_b) / len(est_b)
+    var_b_est = sum((b - mean_b_est) ** 2 for b in est_b)
+    ev_b = [(b_prices[i] - b_prices[i - 1]) / b_prices[i - 1] for i in range(t0_idx - 1, t0_idx + 2)]
+    ev_s = [(s_prices[i] - s_prices[i - 1]) / s_prices[i - 1] for i in range(t0_idx - 1, t0_idx + 2)]
+    car_h = sum(rs - (alpha_h + beta_h * rb) for rs, rb in zip(ev_s, ev_b))
+    mean_b_ev = sum(ev_b) / 3.0
+    var_car_h = (3 * (s_e_h ** 2)) * (1.0 + (3.0 / len(est_b)) + (3.0 * ((mean_b_ev - mean_b_est) ** 2) / var_b_est))
+    expected_t = round(car_h / math.sqrt(var_car_h), 2)
+    assert res_es["event_window"]["car_short"]["t_statistic"] == expected_t
+
+    # Missing offset in drift window (t0+2) must fail closed as INCOMPLETE_EVENT_WINDOW
+    with db_es.write_transaction() as conn:
+        conn.execute("DELETE FROM ohlcv_daily WHERE symbol = 'ES_CO' AND trading_date = ?", (es_dates[t0_idx + 2],))
+    res_inc = EventStudyEngine(db_es).run_event_study("ES_CO", es_dates[t0_idx])
+    assert res_inc["status"] == "INCOMPLETE_EVENT_WINDOW"
+
+
+def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
+    """
+    Verify A-14: PITMarketRegimeAnalogEngine never fabricates historical analog dates
+    or 100% win rates when insufficient PIT history exists.
+    """
+    from src.copilot.regime_analogs import PITMarketRegimeAnalogEngine
+
+    db = DatabaseManager(str(tmp_path / "a14_empty.db"))
+    report = PITMarketRegimeAnalogEngine(db=db).find_analogs("2026-01-15")
+    assert report.matches == []
+    assert report.regime_bias == "INSUFFICIENT_HISTORY"
+    assert report.win_rate_20d_pct == 0.0
+    assert report.mean_forward_20d_return_pct == 0.0
