@@ -202,12 +202,38 @@ class BacktestEngine:
                 """,
                 (trading_dates[0], trading_dates[-1])
             )
-            price_map: Dict[Tuple[str, str], Dict[str, float]] = {}
+            price_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
             for r in cur.fetchall():
                 price_map[(r[0], r[1])] = {
-                    "open": float(r[2]) if r[2] is not None else float(r[3]),
-                    "close": float(r[3])
+                    "open": float(r[2]) if r[2] is not None and float(r[2]) > 0 else None,
+                    "close": float(r[3]) if r[3] is not None else 0.0,
                 }
+
+            ca_split_map: Dict[Tuple[str, str], float] = {}
+            try:
+                ca_rows = conn.execute(
+                    """
+                    SELECT symbol, ex_date, UPPER(action_type) AS act_type, split_multiplier
+                    FROM corporate_action_adjustments
+                    WHERE ex_date >= ? AND ex_date <= ?
+                      AND COALESCE(is_applied, 1) = 1
+                      AND UPPER(action_type) IN ('SPLIT', 'BONUS')
+                      AND split_multiplier IS NOT NULL AND split_multiplier > 0
+                    ORDER BY created_at DESC
+                    """,
+                    (trading_dates[0], trading_dates[-1]),
+                ).fetchall()
+                seen_ca: set = set()
+                for ca_r in ca_rows:
+                    ca_key = (str(ca_r[0]), str(ca_r[1]), str(ca_r[2]))
+                    if ca_key in seen_ca:
+                        continue
+                    seen_ca.add(ca_key)
+                    mult = float(ca_r[3])
+                    prev_m = ca_split_map.get((str(ca_r[0]), str(ca_r[1])), 1.0)
+                    ca_split_map[(str(ca_r[0]), str(ca_r[1]))] = prev_m * mult
+            except Exception as ca_err:
+                raise RuntimeError(f"Corporate action adjustment lookup failed: {ca_err}") from ca_err
 
         # 3. Portfolio State
         cash = float(initial_capital)
@@ -226,7 +252,28 @@ class BacktestEngine:
 
         # 4. Simulation Day-by-Day Loop
         for idx, date in enumerate(trading_dates):
-            # Execute previously queued rebalance strictly at TODAY'S (T+1) open prices
+            # Apply ex-date SPLIT/BONUS share adjustments + cash-in-lieu for fractional entitlements
+            for sym in list(holdings.keys()):
+                ca_mult = ca_split_map.get((sym, date))
+                if ca_mult and ca_mult > 0 and abs(ca_mult - 1.0) > 1e-9:
+                    exact_qty = holdings[sym] / ca_mult
+                    new_qty = math.floor(exact_qty + 1e-9)
+                    frac_shares = max(0.0, exact_qty - new_qty)
+                    if frac_shares > 1e-9:
+                        p_info = price_map.get((sym, date)) or {}
+                        ref_p = p_info.get("open") or p_info.get("close") or (
+                            last_known_close.get(sym, 0.0) * ca_mult if sym in last_known_close else 0.0
+                        )
+                        if ref_p and ref_p > 0:
+                            cash += frac_shares * float(ref_p)
+                    if new_qty <= 0:
+                        del holdings[sym]
+                    else:
+                        holdings[sym] = new_qty
+                    if sym in last_known_close and last_known_close[sym] > 0:
+                        last_known_close[sym] = last_known_close[sym] * ca_mult
+
+            # Execute previously queued rebalance strictly at TODAY'S (T+1) open prices (no close/stale fallback)
             if pending_rebalance is not None:
                 decision_date, target_symbols, target_weights = pending_rebalance
                 pending_rebalance = None
@@ -237,19 +284,20 @@ class BacktestEngine:
                 prev_t_fees = total_turnover_fees
                 prev_slip = total_slippage_cost
 
-                # Current portfolio valuation at T+1 execution prices
+                # Current portfolio valuation at T+1 execution prices (NAV fallback only; fills require valid open)
                 current_stock_value = 0.0
                 current_prices: Dict[str, float] = {}
                 for sym, qty in holdings.items():
                     price_info = price_map.get((sym, exec_date))
                     if price_info and price_info.get("open") is not None and float(price_info["open"]) > 0:
-                        p = float(price_info["open"])
+                        p_open = float(price_info["open"])
+                        current_prices[sym] = p_open
+                        val_p = p_open
                     elif price_info and price_info.get("close") is not None and float(price_info["close"]) > 0:
-                        p = float(price_info["close"])
+                        val_p = float(price_info["close"])
                     else:
-                        p = last_known_close.get(sym, 0.0)
-                    current_prices[sym] = p
-                    current_stock_value += qty * p
+                        val_p = last_known_close.get(sym, 0.0)
+                    current_stock_value += qty * val_p
 
                 total_nav = cash + current_stock_value
 
@@ -302,16 +350,12 @@ class BacktestEngine:
                             "dp_charge": round(dp, 2)
                         })
 
-                # Execute BUYS with available cash at T+1 open
+                # Execute BUYS with available cash strictly at T+1 open (no close/stale fallback)
                 for sym in target_symbols:
                     price_info = price_map.get((sym, exec_date))
                     if price_info and price_info.get("open") is not None and float(price_info["open"]) > 0:
                         p = float(price_info["open"])
-                    elif price_info and price_info.get("close") is not None and float(price_info["close"]) > 0:
-                        p = float(price_info["close"])
                     else:
-                        p = last_known_close.get(sym, 0.0)
-                    if p <= 0:
                         continue
 
                     curr_qty = holdings.get(sym, 0)

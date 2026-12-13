@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
-import { getJob, getEventStreamUrl, JobRun, JobEventPayload } from "@/lib/api";
+import { getJob, getEventStreamUrl, JobRun } from "@/lib/api";
 
 export interface JobStreamOptions {
   onComplete?: (result: Record<string, unknown> | null) => void;
@@ -102,28 +102,52 @@ export function useJobStream(jobId: string | null, options: JobStreamOptions = {
 
     const handlePayload = (eventType: string, dataStr: string) => {
       try {
-        const payload: JobEventPayload = JSON.parse(dataStr);
-        const newStatus = (payload.status || eventType) as JobStreamState["status"];
-        const newProgress = typeof payload.progress_pct === "number" ? payload.progress_pct : undefined;
-        const newStage = payload.stage || null;
-        const newMessage = payload.message || null;
-        const errorDetail = payload.error || null;
+        const raw = JSON.parse(dataStr) as Record<string, unknown>;
+        const nested = (raw.payload && typeof raw.payload === "object" ? raw.payload : {}) as Record<string, unknown>;
+        const rawStage = (raw.stage ?? nested.stage ?? null) as string | null;
+
+        let derivedStatus: JobStreamState["status"] | undefined =
+          (nested.status as JobStreamState["status"] | undefined) ||
+          (raw.status as JobStreamState["status"] | undefined);
+        if (!derivedStatus) {
+          if (eventType === "TERMINAL") {
+            if (rawStage === "FAILED") derivedStatus = "FAILED";
+            else if (rawStage === "CANCELLED") derivedStatus = "CANCELLED";
+            else derivedStatus = "SUCCEEDED";
+          } else if (eventType === "STATE_CHANGE" && rawStage) {
+            derivedStatus = rawStage as JobStreamState["status"];
+          } else if (eventType === "PROGRESS") {
+            derivedStatus = "RUNNING";
+          } else if (eventType !== "message" && eventType !== "HEARTBEAT") {
+            derivedStatus = eventType as JobStreamState["status"];
+          }
+        }
+
+        const newProgress =
+          typeof nested.progress_pct === "number"
+            ? nested.progress_pct
+            : typeof raw.progress_pct === "number"
+              ? raw.progress_pct
+              : undefined;
+        const newMessage = (nested.message ?? raw.message ?? null) as string | null;
+        const errorDetail = (nested.error ?? raw.error ?? null) as string | null;
 
         setState((prev) => ({
           ...prev,
-          status: newStatus || prev.status,
+          status: derivedStatus || prev.status,
           progress: newProgress !== undefined ? newProgress : prev.progress,
-          stage: newStage || prev.stage,
+          stage: rawStage || prev.stage,
           stageMessage: newMessage || prev.stageMessage,
           error: errorDetail || prev.error,
         }));
 
-        if (newStatus === "SUCCEEDED" || eventType === "SUCCEEDED") {
-          onCompleteRef.current?.(payload.result || payload);
+        if (derivedStatus === "SUCCEEDED" || eventType === "SUCCEEDED") {
+          const resultObj = (nested.result ?? (Object.keys(nested).length > 0 ? nested : raw.result) ?? raw) as Record<string, unknown>;
+          onCompleteRef.current?.(resultObj);
           if (autoCloseOnTerminal) {
             closeStream();
           }
-        } else if (newStatus === "FAILED" || eventType === "FAILED") {
+        } else if (derivedStatus === "FAILED" || eventType === "FAILED") {
           onErrorRef.current?.(errorDetail || "Job execution failed");
           if (autoCloseOnTerminal) {
             closeStream();
@@ -138,7 +162,7 @@ export function useJobStream(jobId: string | null, options: JobStreamOptions = {
       handlePayload("message", event.data);
     };
 
-    const eventNames = ["QUEUED", "RUNNING", "PROGRESS", "STAGE_UPDATE", "SUCCEEDED", "FAILED", "HEARTBEAT"];
+    const eventNames = ["STATE_CHANGE", "QUEUED", "RUNNING", "PROGRESS", "STAGE_UPDATE", "TERMINAL", "SUCCEEDED", "FAILED", "HEARTBEAT"];
     eventNames.forEach((evName) => {
       source.addEventListener(evName, (e: MessageEvent) => {
         handlePayload(evName, e.data);

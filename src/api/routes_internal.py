@@ -613,106 +613,98 @@ def sync_internal_state_endpoint(
         except Exception as e:
             logger.error(f"[INTERNAL-SYNC] Error updating precomputed forecasts: {e}", exc_info=True)
 
-    # 5. OHLCV Bars Upsert
-    if payload.ohlcv_bars:
-        try:
-            from src.data.price_policy import upsert_ohlcv_records
-            with db.get_connection() as conn:
-                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                bar_dicts = [
-                    {
-                        "symbol": b["symbol"],
-                        "trading_date": b["trading_date"],
-                        "series": b.get("series", "EQ"),
-                        "open": b.get("open"),
-                        "high": b.get("high"),
-                        "low": b.get("low"),
-                        "close": b["close"],
-                        "prev_close": b.get("prev_close"),
-                        "volume": b.get("volume", 0),
-                        "turnover": b.get("turnover"),
-                        "delivery_qty": b.get("delivery_qty"),
-                        "trades_count": b.get("trades_count"),
-                        "source": b.get("source") or "INTERNAL_SYNC",
-                        "retrieval_timestamp": now_iso,
-                        "auto_adjust": False,
-                    }
-                    for b in payload.ohlcv_bars
-                ]
-                written = upsert_ohlcv_records(conn, bar_dicts, default_source="INTERNAL_SYNC", auto_adjust=False)
-                conn.commit()
-                counts["ohlcv_bars"] = written
-                logger.info(f"[INTERNAL-SYNC] Upserted {written} daily OHLCV bars.")
-        except Exception as e:
-            logger.error(f"[INTERNAL-SYNC] Error upserting OHLCV bars: {e}", exc_info=True)
-
-    # 6. Factor Updates Upsert
-    if payload.factor_updates:
-        try:
-            with db.write_transaction() as conn:
-                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                fact_tuples = []
-                for f in payload.factor_updates:
-                    fact_tuples.append((
-                        f["symbol"],
-                        f["trading_date"],
-                        f.get("close_cache"),
-                        f.get("ret_1d"),
-                        f.get("ret_5d"),
-                        f.get("ret_20d"),
-                        f.get("sma_20"),
-                        f.get("sma_50"),
-                        f.get("sma_200"),
-                        f.get("volatility_annualized"),
-                        f.get("vol_20d_annualized"),
-                        f.get("rsi_14"),
-                        f.get("beta_60d_nifty"),
-                        f.get("volume_ratio_20d"),
-                        f.get("volume_zscore_50d"),
-                        f.get("distance_52w_high"),
-                        f.get("distance_52w_low"),
-                        int(f.get("is_orphaned", 0) or 0),
-                        now_iso,
-                    ))
-                conn.executemany("""
-                    INSERT INTO quant_factors_daily (
-                        symbol, trading_date, close_cache, ret_1d, ret_5d, ret_20d,
-                        sma_20, sma_50, sma_200, volatility_annualized, vol_20d_annualized,
-                        rsi_14, beta_60d_nifty, volume_ratio_20d, volume_zscore_50d,
-                        distance_52w_high, distance_52w_low, is_orphaned, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                        close_cache=COALESCE(excluded.close_cache, quant_factors_daily.close_cache),
-                        ret_1d=COALESCE(excluded.ret_1d, quant_factors_daily.ret_1d),
-                        ret_5d=COALESCE(excluded.ret_5d, quant_factors_daily.ret_5d),
-                        ret_20d=COALESCE(excluded.ret_20d, quant_factors_daily.ret_20d),
-                        sma_20=COALESCE(excluded.sma_20, quant_factors_daily.sma_20),
-                        sma_50=COALESCE(excluded.sma_50, quant_factors_daily.sma_50),
-                        sma_200=COALESCE(excluded.sma_200, quant_factors_daily.sma_200),
-                        volatility_annualized=COALESCE(excluded.volatility_annualized, quant_factors_daily.volatility_annualized),
-                        vol_20d_annualized=COALESCE(excluded.vol_20d_annualized, quant_factors_daily.vol_20d_annualized),
-                        rsi_14=COALESCE(excluded.rsi_14, quant_factors_daily.rsi_14),
-                        beta_60d_nifty=COALESCE(excluded.beta_60d_nifty, quant_factors_daily.beta_60d_nifty),
-                        volume_ratio_20d=COALESCE(excluded.volume_ratio_20d, quant_factors_daily.volume_ratio_20d),
-                        volume_zscore_50d=COALESCE(excluded.volume_zscore_50d, quant_factors_daily.volume_zscore_50d),
-                        distance_52w_high=COALESCE(excluded.distance_52w_high, quant_factors_daily.distance_52w_high),
-                        distance_52w_low=COALESCE(excluded.distance_52w_low, quant_factors_daily.distance_52w_low),
-                        is_orphaned=excluded.is_orphaned,
-                        updated_at=excluded.updated_at
-                """, fact_tuples)
-                counts["factor_updates"] = len(fact_tuples)
-                logger.info(f"[INTERNAL-SYNC] Upserted {len(fact_tuples)} quant factor rows.")
-        except Exception as e:
-            logger.error(f"[INTERNAL-SYNC] Error upserting factor updates: {e}", exc_info=True)
-
-    # Clear stale screener_latest_mv when OHLCV or factor rows change so /screener recomputes fresh verified ranks
+    # 5 & 6. Atomic OHLCV Bars + Factor Updates + screener_latest_mv Invalidation
+    # Single write_transaction guarantees zero partial commits if any write or cache invalidation fails, making retries safe & idempotent.
     if payload.ohlcv_bars or payload.factor_updates:
         try:
             with db.write_transaction() as conn:
+                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                if payload.ohlcv_bars:
+                    from src.data.price_policy import upsert_ohlcv_records
+                    bar_dicts = [
+                        {
+                            "symbol": b["symbol"],
+                            "trading_date": b["trading_date"],
+                            "series": b.get("series", "EQ"),
+                            "open": b.get("open"),
+                            "high": b.get("high"),
+                            "low": b.get("low"),
+                            "close": b["close"],
+                            "prev_close": b.get("prev_close"),
+                            "volume": b.get("volume", 0),
+                            "turnover": b.get("turnover"),
+                            "delivery_qty": b.get("delivery_qty"),
+                            "trades_count": b.get("trades_count"),
+                            "source": b.get("source") or "INTERNAL_SYNC",
+                            "retrieval_timestamp": now_iso,
+                            "auto_adjust": False,
+                        }
+                        for b in payload.ohlcv_bars
+                    ]
+                    written = upsert_ohlcv_records(conn, bar_dicts, default_source="INTERNAL_SYNC", auto_adjust=False)
+                    counts["ohlcv_bars"] = written
+                    logger.info(f"[INTERNAL-SYNC] Upserted {written} daily OHLCV bars.")
+
+                if payload.factor_updates:
+                    fact_tuples = []
+                    for f in payload.factor_updates:
+                        fact_tuples.append((
+                            f["symbol"],
+                            f["trading_date"],
+                            f.get("close_cache"),
+                            f.get("ret_1d"),
+                            f.get("ret_5d"),
+                            f.get("ret_20d"),
+                            f.get("sma_20"),
+                            f.get("sma_50"),
+                            f.get("sma_200"),
+                            f.get("volatility_annualized"),
+                            f.get("vol_20d_annualized"),
+                            f.get("rsi_14"),
+                            f.get("beta_60d_nifty"),
+                            f.get("volume_ratio_20d"),
+                            f.get("volume_zscore_50d"),
+                            f.get("distance_52w_high"),
+                            f.get("distance_52w_low"),
+                            int(f.get("is_orphaned", 0) or 0),
+                            now_iso,
+                        ))
+                    conn.executemany("""
+                        INSERT INTO quant_factors_daily (
+                            symbol, trading_date, close_cache, ret_1d, ret_5d, ret_20d,
+                            sma_20, sma_50, sma_200, volatility_annualized, vol_20d_annualized,
+                            rsi_14, beta_60d_nifty, volume_ratio_20d, volume_zscore_50d,
+                            distance_52w_high, distance_52w_low, is_orphaned, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(symbol, trading_date) DO UPDATE SET
+                            close_cache=COALESCE(excluded.close_cache, quant_factors_daily.close_cache),
+                            ret_1d=COALESCE(excluded.ret_1d, quant_factors_daily.ret_1d),
+                            ret_5d=COALESCE(excluded.ret_5d, quant_factors_daily.ret_5d),
+                            ret_20d=COALESCE(excluded.ret_20d, quant_factors_daily.ret_20d),
+                            sma_20=COALESCE(excluded.sma_20, quant_factors_daily.sma_20),
+                            sma_50=COALESCE(excluded.sma_50, quant_factors_daily.sma_50),
+                            sma_200=COALESCE(excluded.sma_200, quant_factors_daily.sma_200),
+                            volatility_annualized=COALESCE(excluded.volatility_annualized, quant_factors_daily.volatility_annualized),
+                            vol_20d_annualized=COALESCE(excluded.vol_20d_annualized, quant_factors_daily.vol_20d_annualized),
+                            rsi_14=COALESCE(excluded.rsi_14, quant_factors_daily.rsi_14),
+                            beta_60d_nifty=COALESCE(excluded.beta_60d_nifty, quant_factors_daily.beta_60d_nifty),
+                            volume_ratio_20d=COALESCE(excluded.volume_ratio_20d, quant_factors_daily.volume_ratio_20d),
+                            volume_zscore_50d=COALESCE(excluded.volume_zscore_50d, quant_factors_daily.volume_zscore_50d),
+                            distance_52w_high=COALESCE(excluded.distance_52w_high, quant_factors_daily.distance_52w_high),
+                            distance_52w_low=COALESCE(excluded.distance_52w_low, quant_factors_daily.distance_52w_low),
+                            is_orphaned=excluded.is_orphaned,
+                            updated_at=excluded.updated_at
+                    """, fact_tuples)
+                    counts["factor_updates"] = len(fact_tuples)
+                    logger.info(f"[INTERNAL-SYNC] Upserted {len(fact_tuples)} quant factor rows.")
+
                 conn.execute("DELETE FROM screener_latest_mv")
-            counts["screener_mv_cleared"] = 1
-        except Exception as mv_err:
-            logger.debug(f"[INTERNAL-SYNC] screener_latest_mv clear skipped: {mv_err}")
+                counts["screener_mv_cleared"] = 1
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"[INTERNAL-SYNC] Atomic sync transaction failed (rolled back): {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"Internal sync failed atomically: {e}")
 
     # 7. Autonomous Closed-Loop Post-Sync Orchestration
     # A. Recompute Portfolio Rebalance Targets (target_allocation_pct)

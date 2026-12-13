@@ -55,25 +55,29 @@ def estimate_corwin_schultz_spread(
     """
     Corwin & Schultz (2012) High-Low Bid-Ask Spread Estimator.
     Derives effective half-spreads from 2-day high/low price dynamics without intraday tick data.
+    Invalid/non-finite/non-positive/inverted bars (high < low) are masked to NaN.
     """
-    h = high.astype(float)
-    l = low.astype(float)
+    h = pd.to_numeric(high, errors="coerce").astype(float)
+    l = pd.to_numeric(low, errors="coerce").astype(float)
+    valid = np.isfinite(h) & np.isfinite(l) & (h > 0.0) & (l > 0.0) & (h >= l)
+    h = h.where(valid, np.nan)
+    l = l.where(valid, np.nan)
 
     # Corwin & Schultz (2012):
     # beta = sum of squared 1-day log ranges over 2 consecutive days
     # gamma = squared 2-day cumulative high/low log range
-    r1_sq = (np.log(np.maximum(h, 1e-4) / np.maximum(l, 1e-4))) ** 2
+    r1_sq = (np.log(h / l)) ** 2
     beta = r1_sq + r1_sq.shift(1)
 
-    h_2d = pd.concat([h, h.shift(1)], axis=1).max(axis=1)
-    l_2d = pd.concat([l, l.shift(1)], axis=1).min(axis=1)
-    gamma = (np.log(np.maximum(h_2d, 1e-4) / np.maximum(l_2d, 1e-4))) ** 2
+    h_2d = pd.concat([h, h.shift(1)], axis=1).max(axis=1, skipna=False)
+    l_2d = pd.concat([l, l.shift(1)], axis=1).min(axis=1, skipna=False)
+    gamma = (np.log(h_2d / l_2d)) ** 2
 
     # Alpha estimation: ((sqrt(2) - 1) * sqrt(beta)) / (3 - 2*sqrt(2)) - sqrt(gamma / (3 - 2*sqrt(2)))
     denom = 3.0 - 2.0 * math.sqrt(2.0)
     alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / denom - np.sqrt(gamma / denom)
 
-    # Spread: S = 2 * (exp(alpha) - 1) / (1 + exp(alpha))
+    # Spread: S = max(0, 2 * (exp(alpha) - 1) / (1 + exp(alpha)))
     exp_alpha = np.exp(alpha.clip(lower=-2.0, upper=2.0))
     spread = 2.0 * (exp_alpha - 1.0) / (1.0 + exp_alpha)
     return spread.clip(lower=0.0, upper=0.10).rolling(window=10, min_periods=5).mean().round(4)

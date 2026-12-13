@@ -362,6 +362,33 @@ class PortfolioBacktester:
                 if o > 0:
                     open_price_map[(sym, d_val)] = o
 
+            # 2a. Pre-cache deduplicated SPLIT/BONUS corporate action multipliers for share adjustments on ex_date
+            ca_split_map: Dict[Tuple[str, str], float] = {}
+            try:
+                ca_rows = conn.execute(
+                    """
+                    SELECT symbol, ex_date, UPPER(action_type) AS act_type, split_multiplier
+                    FROM corporate_action_adjustments
+                    WHERE ex_date >= ? AND ex_date <= ?
+                      AND COALESCE(is_applied, 1) = 1
+                      AND UPPER(action_type) IN ('SPLIT', 'BONUS')
+                      AND split_multiplier IS NOT NULL AND split_multiplier > 0
+                    ORDER BY created_at DESC
+                    """,
+                    (trading_dates[0], trading_dates[-1]),
+                ).fetchall()
+                seen_ca: set = set()
+                for ca_r in ca_rows:
+                    ca_key = (str(ca_r[0]), str(ca_r[1]), str(ca_r[2]))
+                    if ca_key in seen_ca:
+                        continue
+                    seen_ca.add(ca_key)
+                    mult = float(ca_r[3])
+                    prev_m = ca_split_map.get((str(ca_r[0]), str(ca_r[1])), 1.0)
+                    ca_split_map[(str(ca_r[0]), str(ca_r[1]))] = prev_m * mult
+            except Exception as ca_err:
+                raise RuntimeError(f"Corporate action adjustment lookup failed: {ca_err}") from ca_err
+
         # 2b. Pre-cache universe market breadth: trading_date -> breadth float [0.0, 1.0]
         breadth_map: Dict[str, float] = {}
         if enable_dynamic_cash:
@@ -413,7 +440,27 @@ class PortfolioBacktester:
         pending_rebalance: Optional[Dict[str, Any]] = None
 
         for step_idx, date_str in enumerate(trading_dates):
-            # 5a. Execute any pending rebalance queued at EOD t-1 using Session t Open prices
+            # 5.0 Apply ex-date SPLIT/BONUS share adjustments + cash-in-lieu for fractional entitlements
+            for sym in list(holdings.keys()):
+                ca_mult = ca_split_map.get((sym, date_str))
+                if ca_mult and ca_mult > 0 and abs(ca_mult - 1.0) > 1e-9:
+                    exact_qty = holdings[sym] / ca_mult
+                    new_qty = math.floor(exact_qty + 1e-9)
+                    frac_shares = max(0.0, exact_qty - new_qty)
+                    if frac_shares > 1e-9:
+                        ref_p = open_price_map.get((sym, date_str)) or price_map.get((sym, date_str)) or (
+                            last_known_close.get(sym, 0.0) * ca_mult if sym in last_known_close else 0.0
+                        )
+                        if ref_p > 0:
+                            cash += frac_shares * ref_p
+                    if new_qty <= 0:
+                        del holdings[sym]
+                    else:
+                        holdings[sym] = new_qty
+                    if sym in last_known_close and last_known_close[sym] > 0:
+                        last_known_close[sym] = last_known_close[sym] * ca_mult
+
+            # 5a. Execute any pending rebalance queued at EOD t-1 strictly at Session t Open prices (no close/stale fallback)
             if pending_rebalance is not None:
                 signal_date = pending_rebalance["signal_date"]
                 target_weights = pending_rebalance["target_weights"]
@@ -428,11 +475,12 @@ class PortfolioBacktester:
                 current_stock_value = 0.0
                 all_symbols = sorted(set(list(holdings.keys()) + target_symbols))
                 for sym in all_symbols:
-                    p = open_price_map.get((sym, date_str)) or price_map.get((sym, date_str)) or last_known_close.get(sym, 0.0)
-                    if p > 0:
-                        exec_prices[sym] = p
+                    open_p = open_price_map.get((sym, date_str))
+                    if open_p is not None and open_p > 0:
+                        exec_prices[sym] = open_p
                     if sym in holdings:
-                        current_stock_value += holdings[sym] * exec_prices.get(sym, last_known_close.get(sym, 0.0))
+                        val_p = exec_prices.get(sym) or price_map.get((sym, date_str)) or last_known_close.get(sym, 0.0)
+                        current_stock_value += holdings[sym] * val_p
 
                 nav_before = cash + current_stock_value
                 if nav_before <= 0:

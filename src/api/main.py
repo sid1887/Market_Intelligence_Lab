@@ -232,6 +232,24 @@ async def lifespan(app: FastAPI):
 
     daemon_task = None
     embedded_task = None
+    job_worker = None
+    job_worker_thread = None
+
+    # Start DurableJobWorker unless disabled or running inside pytest without explicit opt-in
+    _in_pytest = ("pytest" in sys.modules) or bool(os.getenv("PYTEST_CURRENT_TEST"))
+    if os.getenv("MIL_DISABLE_JOB_WORKER") != "1" and (not _in_pytest or os.getenv("MIL_ENABLE_JOB_WORKER_IN_TESTS") == "1"):
+        try:
+            from src.workers.runner import DurableJobWorker
+            from src.storage.database import DatabaseManager
+            job_worker = DurableJobWorker(DatabaseManager(DATABASE_PATH), poll_interval=2.0)
+            job_worker_thread = threading.Thread(
+                target=job_worker.start,
+                daemon=True,
+                name="MIL-DurableJobWorker",
+            )
+            job_worker_thread.start()
+        except Exception as jw_err:
+            logger.warning(f"Failed to start DurableJobWorker: {jw_err}")
 
     # Check if running in lightweight cloud container (e.g. Render 512MB RAM)
     is_cloud = is_cloud_lightweight_mode() or (os.getenv("RENDER", "").lower() in ("true", "1"))
@@ -256,6 +274,10 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if job_worker is not None:
+            job_worker.stop()
+            if job_worker_thread is not None and job_worker_thread.is_alive():
+                job_worker_thread.join(timeout=5.0)
         if embedded_task:
             embedded_task.cancel()
             try:

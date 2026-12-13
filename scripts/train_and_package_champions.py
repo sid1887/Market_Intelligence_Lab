@@ -158,6 +158,7 @@ def run_and_verify(
                 "generated_at": datetime.now(timezone.utc).isoformat(),
                 "feature_schema_version": FEATURE_SCHEMA_VERSION,
                 "status": "INSUFFICIENT_DATA",
+                "is_runtime_fault": True,
                 "reason": f"SNAPSHOT_NOT_FOUND:{snapshot_path}",
                 "data_provenance": {"source": "SNAPSHOT", "snapshot_path": snapshot_path},
                 "horizons": {f"{h}D": {"promoted": False, "status": "NOT_PROMOTED", "artifact": None, "sha256": None} for h in horizons},
@@ -182,6 +183,7 @@ def run_and_verify(
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "feature_schema_version": FEATURE_SCHEMA_VERSION,
             "status": "INSUFFICIENT_DATA",
+            "is_runtime_fault": True,
             "reason": reason,
             "data_provenance": provenance,
             "horizons": {f"{h}D": {"promoted": False, "status": "NOT_PROMOTED", "artifact": None, "sha256": None} for h in horizons},
@@ -196,19 +198,100 @@ def run_and_verify(
     if archive_path is not None:
         trainer_kwargs["archive_path"] = archive_path
     trainer = WalkForwardMLTrainer(db, **trainer_kwargs)
-    summary = trainer.run_training_tournament(horizons=horizons)
+
+    # Per-horizon trainability preflight: avoid crashing on empty/insufficient labeled panels,
+    # while propagating extraction exceptions as runtime faults (never masked as INSUFFICIENT_DATA).
     manifest_horizons: Dict[str, Any] = {}
+    trainable_horizons: List[int] = []
+    for h in horizons:
+        try:
+            df_h = trainer.extract_training_dataset(horizon_days=int(h))
+            n_rows = 0 if df_h is None else int(len(df_h))
+        except Exception as prep_err:
+            manifest_horizons[f"{h}D"] = {
+                "promoted": False,
+                "status": "RUNTIME_FAULT",
+                "reason": f"PREFLIGHT_ERROR:{prep_err}",
+                "artifact": None,
+                "sha256": None,
+            }
+            manifest = {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "status": "RUNTIME_FAULT",
+                "is_runtime_fault": True,
+                "reason": f"PREFLIGHT_ERROR:{prep_err}",
+                "data_provenance": provenance,
+                "horizons": manifest_horizons,
+                "tournament_status": "FAILED_PREFLIGHT",
+            }
+            (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            return manifest
+        if n_rows < 100:
+            manifest_horizons[f"{h}D"] = {
+                "promoted": False,
+                "status": "NOT_PROMOTED",
+                "reason": f"INSUFFICIENT_DATA:TRAINABLE_ROWS_{n_rows}",
+                "trainable_rows": n_rows,
+                "artifact": None,
+                "sha256": None,
+            }
+        else:
+            trainable_horizons.append(int(h))
+
+    if not trainable_horizons:
+        manifest = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "status": "NOT_PROMOTED",
+            "is_runtime_fault": False,
+            "reason": "INSUFFICIENT_DATA:NO_TRAINABLE_ROWS_AFTER_PREFLIGHT",
+            "data_provenance": provenance,
+            "horizons": manifest_horizons,
+            "tournament_status": "SKIPPED_INSUFFICIENT_DATA",
+        }
+        (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return manifest
+
+    results = trainer.run_training_tournament(horizons=trainable_horizons)
+    if not isinstance(results, list):
+        raise RuntimeError(f"Unexpected run_training_tournament return type: {type(results).__name__}")
 
     with db.connection_scope(read_only=True) as conn:
-        for h in horizons:
+        for h in trainable_horizons:
+            promoted_runs = [
+                r for r in results
+                if isinstance(r, dict)
+                and int(r.get("horizon_days") or -1) == int(h)
+                and (r.get("hyperparameters") or {}).get("promotion_verdict") == "PROMOTED"
+                and r.get("run_id")
+            ]
+            if not promoted_runs:
+                manifest_horizons[f"{h}D"] = {
+                    "promoted": False,
+                    "status": "NOT_PROMOTED",
+                    "artifact": None,
+                    "sha256": None,
+                }
+                continue
+
+            best_current = max(
+                promoted_runs,
+                key=lambda x: (
+                    float((x.get("hyperparameters") or {}).get("oos_net_sharpe") or 0.0),
+                    float(x.get("oos_rank_ic_mean") or 0.0),
+                ),
+            )
+            current_run_id = str(best_current["run_id"])
+
             row = conn.execute(
                 """
                 SELECT run_id, model_family, train_end_date, hyperparameters_json
                 FROM ml_training_runs
-                WHERE horizon_days = ? AND is_champion = 1
+                WHERE horizon_days = ? AND run_id = ? AND is_champion = 1
                 ORDER BY trained_at DESC LIMIT 1
                 """,
-                (int(h),),
+                (int(h), current_run_id),
             ).fetchone()
 
             if not row:
@@ -278,7 +361,7 @@ def run_and_verify(
         "status": "PROMOTED" if any_promoted else "NOT_PROMOTED",
         "data_provenance": provenance,
         "horizons": manifest_horizons,
-        "tournament_status": summary.get("status") if isinstance(summary, dict) else "COMPLETED",
+        "tournament_status": "COMPLETED",
     }
     (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
@@ -299,9 +382,12 @@ def main() -> None:
     )
     print(json.dumps(manifest, indent=2))
 
-    if manifest.get("status") == "INSUFFICIENT_DATA":
-        print(f"[TRAIN-GATE] Failing closed: INSUFFICIENT_DATA ({manifest.get('reason')})", file=sys.stderr)
+    if manifest.get("is_runtime_fault") or (manifest.get("status") == "INSUFFICIENT_DATA" and manifest.get("is_runtime_fault", True)):
+        print(f"[TRAIN-GATE] Failing closed: {manifest.get('status')} ({manifest.get('reason')})", file=sys.stderr)
         sys.exit(2)
+    if manifest.get("status") == "INSUFFICIENT_DATA":
+        print(f"[TRAIN-GATE] Preflight completed with INSUFFICIENT_DATA ({manifest.get('reason')}); no artifacts promoted.")
+        return
 
     if args.push_to_render:
         db = DatabaseManager(args.db_path)

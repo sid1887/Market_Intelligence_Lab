@@ -859,10 +859,14 @@ def run_eod_sync_pipeline(
     factor_updates = delta["factor_updates"]
 
     synced = False
+    chunks_total = 0
+    chunks_succeeded = 0
+    chunk_errors: List[str] = []
     if not dry_run and backend_url and token:
         sync_url = f"{backend_url}/api/v1/internal/sync"
         chunk_size = 5000
         bar_chunks = [ohlcv_bars[i:i + chunk_size] for i in range(0, max(1, len(ohlcv_bars)), chunk_size)] if ohlcv_bars else [[]]
+        chunks_total = len(bar_chunks)
         for idx, bar_chunk in enumerate(bar_chunks):
             payload = {
                 "ohlcv_bars": bar_chunk if bar_chunk else None,
@@ -881,19 +885,26 @@ def run_eod_sync_pipeline(
                     },
                     timeout=95,
                 )
-                if resp.status_code == 200:
-                    synced = True
-                    logger.info(f"[EOD-SYNC] Chunk {idx + 1}/{len(bar_chunks)} synced: {resp.json().get('counts', {})}")
+                if resp.status_code in (200, 202):
+                    chunks_succeeded += 1
+                    logger.info(f"[EOD-SYNC] Chunk {idx + 1}/{chunks_total} synced: {resp.json().get('counts', {})}")
                 else:
-                    logger.error(f"[EOD-SYNC] Chunk {idx + 1} failed HTTP {resp.status_code}: {resp.text[:300]}")
+                    err_msg = f"chunk {idx + 1}/{chunks_total} HTTP {resp.status_code}: {resp.text[:200]}"
+                    chunk_errors.append(err_msg)
+                    logger.error(f"[EOD-SYNC] {err_msg}")
             except Exception as exc:
-                logger.error(f"[EOD-SYNC] Chunk {idx + 1} error: {exc}")
+                err_msg = f"chunk {idx + 1}/{chunks_total} error: {exc}"
+                chunk_errors.append(err_msg)
+                logger.error(f"[EOD-SYNC] {err_msg}")
+        synced = (chunks_total > 0 and chunks_succeeded == chunks_total and not chunk_errors)
 
     snapshot_path = None
     snapshot_meta_path = None
     if not dry_run:
-        if len(ohlcv_bars) > 0 and backend_url and not synced:
-            raise RuntimeError("EOD backend sync failed (synced=False); aborting before snapshot upload.")
+        if backend_url and token and not synced:
+            raise RuntimeError(
+                f"EOD backend sync failed ({chunks_succeeded}/{chunks_total} chunks succeeded): {chunk_errors[:3]}"
+            )
 
         import gzip
         import hashlib
@@ -946,6 +957,9 @@ def run_eod_sync_pipeline(
         "factor_updates_count": len(factor_updates),
         "ingest_result": ingest_res,
         "synced": synced,
+        "chunks_total": chunks_total,
+        "chunks_succeeded": chunks_succeeded,
+        "partial_sync": (chunks_total > 0 and 0 < chunks_succeeded < chunks_total),
         "snapshot_path": str(snapshot_path) if snapshot_path else None,
         "snapshot_meta_path": str(snapshot_meta_path) if snapshot_meta_path else None,
         "elapsed_sec": round(time.time() - t0, 2),

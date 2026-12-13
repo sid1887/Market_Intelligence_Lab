@@ -55,6 +55,7 @@ jobs:
           assert meta.get("snapshot_age_days") is not None and meta["snapshot_age_days"] <= meta.get("max_allowed_age_days", 5), f"Exported snapshot too stale: age={meta.get(\"snapshot_age_days\")}d"
           assert meta.get("synced") is True, "Backend EOD sync did not succeed (synced != True)!"
           print(f"[EOD-GATE] Fresh snapshot verified: max_ohlcv={meta[\"max_ohlcv_date\"]} ohlcv={meta[\"ohlcv_rows\"]} factors={meta[\"factor_rows\"]} synced={meta[\"synced\"]} sha256={actual_sha[:12]}...")
+          print("[EOD-GATE] NOTICE: Uploaded Actions artifact is an audit artifact only; Render cold-start runtime durability requires an authorized external store or Git persistence.")
           '
 
       - name: Upload Downloadable EOD Snapshot Audit Artifact (Non-Runtime)

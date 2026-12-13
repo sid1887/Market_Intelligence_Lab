@@ -29,7 +29,8 @@ def get_db() -> DatabaseManager:
     global _DEFAULT_DB
     if _DEFAULT_DB is not None:
         return _DEFAULT_DB
-    db_path = os.getenv("MIL_DATABASE_PATH", "data/market_lab.db")
+    from src.api import utils as api_utils
+    db_path = os.getenv("MIL_DATABASE_PATH") or api_utils.DATABASE_PATH
     return DatabaseManager(db_path)
 
 

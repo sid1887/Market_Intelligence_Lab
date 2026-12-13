@@ -69,7 +69,7 @@ class DurableJobWorker:
     def _reap_expired_leases(self):
         """Transitions zombie jobs with expired leases to FAILED or queues for retry."""
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.cursor()
             cur.execute("""
                 SELECT job_id, attempt_count, max_retries 
@@ -100,7 +100,6 @@ class DurableJobWorker:
                             completed_at = ?
                         WHERE job_id = ?
                     """, (now_iso, job_id))
-            conn.commit()
 
     def _claim_next_job(self) -> Optional[Dict[str, Any]]:
         """Atomically locks the highest priority QUEUED job using SQLite conditional update."""
@@ -108,7 +107,7 @@ class DurableJobWorker:
         now_iso = now.isoformat()
         lease_expiry = (now + timedelta(seconds=self.lease_ttl)).isoformat()
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.cursor()
             # Select candidate
             cur.execute("""
@@ -139,8 +138,6 @@ class DurableJobWorker:
                 # Contention: Another worker claimed it first
                 return None
 
-            conn.commit()
-
             cur.execute("SELECT * FROM job_runs WHERE job_id = ?", (job_id,))
             return dict(cur.fetchone())
 
@@ -148,13 +145,12 @@ class DurableJobWorker:
         """Extends worker lease to prevent timeout during long-running sub-tasks."""
         now = datetime.now(timezone.utc)
         lease_expiry = (now + timedelta(seconds=self.lease_ttl)).isoformat()
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 UPDATE job_runs
                 SET lease_expires_at = ?, last_heartbeat_at = ?
                 WHERE job_id = ? AND lease_owner = ?
             """, (lease_expiry, now.isoformat(), job_id, self.worker_id))
-            conn.commit()
 
     def emit_progress(
         self,
@@ -174,7 +170,7 @@ class DurableJobWorker:
             "progress_pct": progress_pct
         })
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.cursor()
             # Get next sequence ID for job
             cur.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM job_events WHERE job_id = ?", (job_id,))
@@ -190,7 +186,6 @@ class DurableJobWorker:
                 SET records_processed = ?, records_total = ?, progress_pct = ?
                 WHERE job_id = ?
             """, (records_processed, records_total, progress_pct, job_id))
-            conn.commit()
 
         # Extend lease on progress
         self.heartbeat(job_id)
@@ -206,7 +201,7 @@ class DurableJobWorker:
         try:
             result = self.dispatcher.dispatch(job_id, job_type, payload)
 
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.execute("""
                     UPDATE job_runs
                     SET status = 'SUCCEEDED',
@@ -224,7 +219,6 @@ class DurableJobWorker:
                     SELECT ?, COALESCE(MAX(sequence), 0) + 1, 'TERMINAL', 'COMPLETED', ?, ?
                     FROM job_events WHERE job_id = ?
                 """, (job_id, json.dumps(result), now_iso, job_id))
-                conn.commit()
 
             logger.info(f"Job {job_id} SUCCEEDED.")
         except Exception as e:
@@ -232,7 +226,7 @@ class DurableJobWorker:
             stack_trace = traceback.format_exc()
             logger.error(f"Job {job_id} execution failure: {error_msg}\n{stack_trace}")
 
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.execute("""
                     UPDATE job_runs
                     SET status = 'FAILED',
@@ -250,4 +244,3 @@ class DurableJobWorker:
                     SELECT ?, COALESCE(MAX(sequence), 0) + 1, 'TERMINAL', 'FAILED', ?, ?
                     FROM job_events WHERE job_id = ?
                 """, (job_id, json.dumps({"error": error_msg}), now_iso, job_id))
-                conn.commit()

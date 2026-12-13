@@ -255,7 +255,7 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
         drawdownChartRef.current = null;
       }
     };
-  }, [data]);
+  }, [data, benchmarkLabel]);
 
   const latestPoint = data && data.length > 0 ? data[data.length - 1] : null;
   const currentNav = hoveredPoint ? hoveredPoint.portfolio : (latestPoint?.strategy_nav ?? latestPoint?.portfolio_value ?? latestPoint?.nav ?? initialCapital);

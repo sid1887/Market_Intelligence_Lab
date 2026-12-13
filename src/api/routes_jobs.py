@@ -66,7 +66,7 @@ def enqueue_job(
 
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    with db.get_connection() as conn:
+    with db.write_transaction() as conn:
         cur = conn.cursor()
 
         # Check if identical active job is already queued or running; allow re-submission if terminal
@@ -104,8 +104,6 @@ def enqueue_job(
             INSERT INTO job_events (job_id, sequence, event_type, stage, payload_json, created_at)
             VALUES (?, 1, 'STATE_CHANGE', 'QUEUED', ?, ?)
         """, (new_job_id, json.dumps({"message": "Job queued for execution"}), now_iso))
-
-        conn.commit()
 
     return JobSubmissionResponse(
         job_id=new_job_id,

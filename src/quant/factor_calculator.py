@@ -426,79 +426,121 @@ class VectorizedFactorCalculator:
             if not has_ff and not has_fa:
                 return 0
 
-            # Build per-symbol latest PIT fundamental lookup (strictly <= trading_date)
-            pit_map: Dict[str, Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]] = {}
-            ph = ",".join("?" for _ in symbols)
+            # Dynamic column checks for is_sector_imputed & filing_date (fully qualified with table aliases)
+            fa_cols = {r[1] for r in conn.execute("PRAGMA table_info(financial_statements_annual)").fetchall()} if has_fa else set()
+            ff_cols = {r[1] for r in conn.execute("PRAGMA table_info(fundamental_factors_daily)").fetchall()} if has_ff else set()
+            fa_imp = "AND COALESCE(fa.is_sector_imputed, 0) = 0" if "is_sector_imputed" in fa_cols else ""
+            ff_imp = "AND COALESCE(ff.is_sector_imputed, 0) = 0" if "is_sector_imputed" in ff_cols else ""
+            fa_avail = "COALESCE(fa.filing_date, fa.period_end_date)" if "filing_date" in fa_cols else "fa.period_end_date"
 
+            ph = ",".join("?" for _ in symbols)
+            total_updated = 0
+
+            # Overwrite (do NOT preserve stale/future-leaked/sector-imputed values via COALESCE(existing, ...))
             if has_fa:
-                for r in conn.execute(
+                cur_fa = conn.execute(
                     f"""
-                    SELECT symbol,
-                           ROUND((net_profit / NULLIF(total_equity, 0)) * 100.0, 2) AS roe,
-                           ROUND(total_debt / NULLIF(total_equity, 0), 3) AS de,
-                           ROUND((ebitda / NULLIF(revenue, 0)) * 100.0, 2) AS opm,
-                           eps
-                    FROM (
-                        SELECT symbol, net_profit, total_equity, total_debt, ebitda, revenue, eps,
-                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY period_end_date DESC) AS rn
-                        FROM financial_statements_annual
-                        WHERE symbol IN ({ph}) AND net_profit IS NOT NULL
-                    )
-                    WHERE rn = 1
+                    UPDATE quant_factors_daily
+                    SET
+                        roe_pct = (
+                            SELECT ROUND((fa.net_profit / NULLIF(fa.total_equity, 0)) * 100.0, 2)
+                            FROM financial_statements_annual fa
+                            WHERE fa.symbol = quant_factors_daily.symbol
+                              AND fa.net_profit IS NOT NULL
+                              AND {fa_avail} IS NOT NULL
+                              AND {fa_avail} <= quant_factors_daily.trading_date
+                              {fa_imp}
+                            ORDER BY {fa_avail} DESC, fa.period_end_date DESC
+                            LIMIT 1
+                        ),
+                        debt_to_equity = (
+                            SELECT ROUND(fa.total_debt / NULLIF(fa.total_equity, 0), 3)
+                            FROM financial_statements_annual fa
+                            WHERE fa.symbol = quant_factors_daily.symbol
+                              AND fa.net_profit IS NOT NULL
+                              AND {fa_avail} IS NOT NULL
+                              AND {fa_avail} <= quant_factors_daily.trading_date
+                              {fa_imp}
+                            ORDER BY {fa_avail} DESC, fa.period_end_date DESC
+                            LIMIT 1
+                        ),
+                        opm_pct = (
+                            SELECT ROUND((fa.ebitda / NULLIF(fa.revenue, 0)) * 100.0, 2)
+                            FROM financial_statements_annual fa
+                            WHERE fa.symbol = quant_factors_daily.symbol
+                              AND fa.net_profit IS NOT NULL
+                              AND {fa_avail} IS NOT NULL
+                              AND {fa_avail} <= quant_factors_daily.trading_date
+                              {fa_imp}
+                            ORDER BY {fa_avail} DESC, fa.period_end_date DESC
+                            LIMIT 1
+                        ),
+                        ttm_pe = (
+                            SELECT CASE
+                                WHEN fa.eps IS NOT NULL AND fa.eps > 0 AND quant_factors_daily.close_cache > 0
+                                THEN ROUND(quant_factors_daily.close_cache / fa.eps, 2)
+                                ELSE NULL
+                            END
+                            FROM financial_statements_annual fa
+                            WHERE fa.symbol = quant_factors_daily.symbol
+                              AND fa.net_profit IS NOT NULL
+                              AND {fa_avail} IS NOT NULL
+                              AND {fa_avail} <= quant_factors_daily.trading_date
+                              {fa_imp}
+                            ORDER BY {fa_avail} DESC, fa.period_end_date DESC
+                            LIMIT 1
+                        )
+                    WHERE symbol IN ({ph})
                     """,
                     symbols,
-                ).fetchall():
-                    pit_map[str(r[0])] = (
-                        float(r[1]) if r[1] is not None else None,
-                        float(r[2]) if r[2] is not None else None,
-                        float(r[3]) if r[3] is not None else None,
-                        float(r[4]) if r[4] is not None and float(r[4]) > 0 else None,
-                    )
+                )
+                total_updated += cur_fa.rowcount or 0
+            elif has_ff:
+                # Clear pre-existing values before applying verified non-imputed ff PIT lookup
+                conn.execute(
+                    f"UPDATE quant_factors_daily SET roe_pct = NULL, debt_to_equity = NULL, opm_pct = NULL, ttm_pe = NULL WHERE symbol IN ({ph})",
+                    symbols,
+                )
 
             if has_ff:
-                for r in conn.execute(
+                cur_ff = conn.execute(
                     f"""
-                    SELECT symbol, roe_pct, debt_to_equity, operating_margin_ttm, pe_ratio
-                    FROM (
-                        SELECT symbol, roe_pct, debt_to_equity, operating_margin_ttm, pe_ratio,
-                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trading_date DESC) AS rn
-                        FROM fundamental_factors_daily
-                        WHERE symbol IN ({ph})
-                    )
-                    WHERE rn = 1
+                    UPDATE quant_factors_daily
+                    SET
+                        roe_pct = COALESCE((
+                            SELECT ff.roe_pct
+                            FROM fundamental_factors_daily ff
+                            WHERE ff.symbol = quant_factors_daily.symbol
+                              AND ff.trading_date <= quant_factors_daily.trading_date
+                              {ff_imp}
+                            ORDER BY ff.trading_date DESC
+                            LIMIT 1
+                        ), roe_pct),
+                        debt_to_equity = COALESCE((
+                            SELECT ff.debt_to_equity
+                            FROM fundamental_factors_daily ff
+                            WHERE ff.symbol = quant_factors_daily.symbol
+                              AND ff.trading_date <= quant_factors_daily.trading_date
+                              {ff_imp}
+                            ORDER BY ff.trading_date DESC
+                            LIMIT 1
+                        ), debt_to_equity),
+                        opm_pct = COALESCE((
+                            SELECT ff.operating_margin_ttm
+                            FROM fundamental_factors_daily ff
+                            WHERE ff.symbol = quant_factors_daily.symbol
+                              AND ff.trading_date <= quant_factors_daily.trading_date
+                              {ff_imp}
+                            ORDER BY ff.trading_date DESC
+                            LIMIT 1
+                        ), opm_pct)
+                    WHERE symbol IN ({ph})
                     """,
                     symbols,
-                ).fetchall():
-                    sym = str(r[0])
-                    prev = pit_map.get(sym, (None, None, None, None))
-                    pit_map[sym] = (
-                        float(r[1]) if r[1] is not None else prev[0],
-                        float(r[2]) if r[2] is not None else prev[1],
-                        float(r[3]) if r[3] is not None else prev[2],
-                        prev[3],
-                    )
-
-            if not pit_map:
-                return 0
-
-            updates = []
-            for sym, (roe, de, opm, eps) in pit_map.items():
-                if roe is None and de is None and opm is None:
-                    continue
-                updates.append((roe, de, opm, sym))
-
-            if updates and now_iso:
-                conn.executemany(
-                    """
-                    UPDATE quant_factors_daily
-                    SET roe_pct = COALESCE(roe_pct, ?),
-                        debt_to_equity = COALESCE(debt_to_equity, ?),
-                        opm_pct = COALESCE(opm_pct, ?)
-                    WHERE symbol = ? AND updated_at = ?
-                    """,
-                    [(r, d, o, s, now_iso) for (r, d, o, s) in updates],
                 )
-            return len(updates)
+                total_updated += cur_ff.rowcount or 0
+
+            return total_updated
         except Exception as exc:
             logger.debug(f"Non-fatal PIT fundamental propagation notice: {exc}")
             return 0

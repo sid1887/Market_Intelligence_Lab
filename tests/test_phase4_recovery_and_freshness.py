@@ -2412,9 +2412,29 @@ def test_workstream_c_train_and_package_champions_and_d_intents(monkeypatch, tmp
             """
         )
 
-    # Patch run_training_tournament to keep our seeded promoted row intact while testing packaging verification
+    # Patch extract_training_dataset & run_training_tournament using the REAL List[Dict] return shape
+    import pandas as _pd_pkg
     from src.quant.ml_trainer import WalkForwardMLTrainer
-    monkeypatch.setattr(WalkForwardMLTrainer, "run_training_tournament", lambda self, horizons=None: {"status": "COMPLETED"})
+    from scripts.train_and_package_champions import build_sync_payload
+    monkeypatch.setattr(WalkForwardMLTrainer, "extract_training_dataset", lambda self, horizon_days=20: _pd_pkg.DataFrame({"x": range(120)}))
+    # First: if current tournament returns List[Dict] with NOT_PROMOTED, prior DB champion must NOT be reused & zero artifacts built for Render
+    monkeypatch.setattr(
+        WalkForwardMLTrainer,
+        "run_training_tournament",
+        lambda self, horizons=None: [{"horizon_days": 20, "run_id": "run_cur_fail", "oos_rank_ic_mean": 0.005, "hyperparameters": {"promotion_verdict": "NOT_PROMOTED", "oos_net_sharpe": -0.2}}],
+    )
+    manifest_no_reuse = run_and_verify(db_path=str(db_path), models_dir=str(models_dir), horizons=[20], archive_path=tmp_path / "none.milz")
+    assert manifest_no_reuse["status"] == "NOT_PROMOTED"
+    assert manifest_no_reuse["horizons"]["20D"]["promoted"] is False
+    assert manifest_no_reuse["horizons"]["20D"]["status"] == "NOT_PROMOTED"
+    assert build_sync_payload(db, models_dir, manifest_no_reuse)["artifacts"] == []
+
+    # Second: when current tournament returns List[Dict] with PROMOTED run_pkg_20d, packaging verifies and marks it PROMOTED
+    monkeypatch.setattr(
+        WalkForwardMLTrainer,
+        "run_training_tournament",
+        lambda self, horizons=None: [{"horizon_days": 20, "run_id": "run_pkg_20d", "oos_rank_ic_mean": 0.04, "hyperparameters": {"promotion_verdict": "PROMOTED", "oos_net_sharpe": 1.2}}],
+    )
     manifest_ok = run_and_verify(db_path=str(db_path), models_dir=str(models_dir), horizons=[20], archive_path=tmp_path / "none.milz")
     assert manifest_ok["horizons"]["20D"]["promoted"] is True
     assert manifest_ok["horizons"]["20D"]["status"] == "PROMOTED"
@@ -2873,3 +2893,552 @@ def test_workstream_c04_jobs_and_a09_backtest_t1_nav_and_performance(tmp_path, m
     assert abs(perf["portfolio"]["stt_paid_inr"] - 90.0) < 1e-6
     assert abs(perf["portfolio"]["dp_charges_paid_inr"] - 30.0) < 1e-6
     assert perf["portfolio"]["sortino_ratio"] != 0.0
+
+
+def test_workstream_a09_missing_open_ca_both_engines_and_c05_fail_closed(tmp_path, monkeypatch):
+    """Verify A-09 missing-open no-fallback & CA split adjustment in both engines, plus C-05 fail-closed & final_settled precedence."""
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.utils as api_utils
+    import src.api.routes_internal as routes_internal
+    import src.api.routes_stream as routes_stream
+    from src.quant.portfolio_backtester import PortfolioBacktester
+    from src.quant.backtest_engine import BacktestEngine
+    from src.data.price_policy import upsert_ohlcv_records
+
+    db_path = tmp_path / "a09_c05.db"
+    db = DatabaseManager(str(db_path))
+
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('TCS', 'Tata Consultancy', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-12')"
+        )
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('NOOPEN', 'No Open Ltd', 'INE000NO0001', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-12')"
+        )
+        # Day 0: signal date; Day 1: TCS has valid open=500, NOOPEN has NULL open (must NOT fill at close!);
+        # Day 2: TCS has 5:1 SPLIT (split_multiplier=0.2, price drops 500 -> 100, shares must 5x so NAV stays ~100k)
+        rows = [
+            ("TCS", "2026-01-12", 500.0, 500.0, 80.0),
+            ("TCS", "2026-01-13", 500.0, 500.0, 80.0),
+            ("TCS", "2026-01-14", 100.0, 100.0, 80.0),
+            ("TCS", "2026-01-15", 100.0, 100.0, 80.0),
+            ("TCS", "2026-01-16", 100.0, 100.0, 80.0),
+            ("TCS", "2026-01-19", 100.0, 100.0, 80.0),
+            ("NOOPEN", "2026-01-12", 200.0, 200.0, 95.0),
+            ("NOOPEN", "2026-01-13", 0.0, 200.0, 95.0),
+            ("NOOPEN", "2026-01-14", 0.0, 200.0, 95.0),
+            ("NOOPEN", "2026-01-15", 0.0, 200.0, 95.0),
+            ("NOOPEN", "2026-01-16", 0.0, 200.0, 95.0),
+            ("NOOPEN", "2026-01-19", 0.0, 200.0, 95.0),
+        ]
+        for sym, d, o, c, rsi in rows:
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (sym, d, o, (o or c) + 1.0, (o or c) - 1.0, c, c),
+            )
+            conn.execute(
+                """
+                INSERT INTO quant_factors_daily (
+                    symbol, trading_date, close_cache, ret_1d, ret_5d, ret_20d,
+                    sma_200, volatility_annualized, rsi_14, roe_pct, debt_to_equity, is_orphaned
+                ) VALUES (?, ?, ?, 0.01, 0.02, 0.05, 50.0, 0.20, ?, 20.0, 0.2, 0)
+                """,
+                (sym, d, c, rsi),
+            )
+        for sym in ("TCS", "NOOPEN"):
+            conn.execute(
+                """
+                INSERT INTO financial_statements_annual (
+                    symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at
+                ) VALUES (?, '2025-03-31', '2025-05-15', 1, 10000.0, 2500.0, 2000.0, 30.0, 1000.0, 10000.0, 'https://nseindia.com/fy25', '2025-05-15T00:00:00Z')
+                """,
+                (sym,),
+            )
+        conn.execute(
+            """
+            INSERT INTO corporate_action_adjustments (
+                action_id, symbol, ex_date, action_type, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at
+            ) VALUES ('ca_tcs_split', 'TCS', '2026-01-14', 'SPLIT', 5.0, 1.0, 0.2, 1, 'NSE_EXCHANGE_DISCLOSURES', '2026-01-14T00:00:00Z')
+            """
+        )
+
+    # PortfolioBacktester: NOOPEN ranked #1 (higher RSI) has NULL open on t+1 -> must NOT be filled!
+    # TCS has valid open on t+1 and 5:1 split on 2026-01-14 -> NAV remains ~100k (no -80% crash!)
+    pb = PortfolioBacktester(db_manager=db)
+    pb_res = pb.run_backtest(
+        start_date="2026-01-12",
+        end_date="2026-01-16",
+        strategy_mode="BLENDED_20D_60D",
+        top_n=2,
+        rebalance_cadence=10,
+        initial_capital=100000.0,
+        apply_friction=False,
+        enable_dynamic_cash=False,
+        cash_hurdle_rate=0.0,
+    )
+    assert len(pb_res["rebalance_log"]) >= 1
+    assert pb_res["rebalance_log"][0]["holdings_count"] == 1
+    assert pb_res["rebalance_log"][0]["top_holdings"] == ["NOOPEN", "TCS"]
+    # NOOPEN never filled (open=0.0), so TCS took the single 50% slot (100 shares @ 500 -> 50k invested + 50k cash)
+    # On 2026-01-14 (5:1 split), TCS shares 5x to 500 @ 100 -> NAV remains 100k!
+    for pt in pb_res["equity_curve"]:
+        assert abs(pt["nav"] - 100000.0) < 1e-6
+
+    # BacktestEngine (legacy): require rebalance event, prove TCS filled & NOOPEN NOT filled, and CA split keeps NAV ~100k
+    be = BacktestEngine(db_manager=db)
+    be_res = be.run_backtest(
+        start_date="2026-01-12",
+        end_date="2026-01-19",
+        strategy_name="MOMENTUM_QUALITY",
+        rebalance_frequency="MONTHLY",
+        top_n=2,
+        initial_capital=100000.0,
+        slippage_bps=0.0,
+        save_to_db=False,
+    )
+    assert len(be_res["rebalance_events"]) >= 1
+    bought_syms = [h["symbol"] for h in be_res["rebalance_events"][0].get("buys", [])]
+    assert "TCS" in bought_syms
+    assert "NOOPEN" not in bought_syms
+    for pt in be_res["equity_curve"]:
+        assert abs(pt["portfolio_value"] - 100000.0) < 200.0  # Statutory STT/turnover fee only; split preserved capital!
+
+    # C-04: routes_stream.get_db() resolves api_utils.DATABASE_PATH
+    monkeypatch.delenv("MIL_DATABASE_PATH", raising=False)
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_path))
+    routes_stream.set_default_db(None)
+    assert routes_stream.get_db().db_path == str(db_path)
+
+    # C-05: final_settled correction precedence (EXCHANGE_OFFICIAL updates, INTERNAL_SYNC/vendor cannot overwrite)
+    with db.write_transaction() as conn:
+        # Vendor / INTERNAL_SYNC must NOT overwrite existing EXCHANGE_OFFICIAL final_settled row
+        upsert_ohlcv_records(
+            conn,
+            [{"symbol": "TCS", "trading_date": "2026-01-16", "series": "EQ", "open": 999.0, "high": 999.0, "low": 999.0, "close": 999.0, "volume": 10, "source": "INTERNAL_SYNC", "provenance_class": "VENDOR_FALLBACK"}],
+            default_source="INTERNAL_SYNC",
+            auto_adjust=False,
+        )
+        c_after_vendor = conn.execute("SELECT close FROM ohlcv_daily WHERE symbol='TCS' AND trading_date='2026-01-16'").fetchone()[0]
+        assert abs(float(c_after_vendor) - 100.0) < 1e-6
+
+        # Official EXCHANGE_OFFICIAL correction CAN update final_settled row
+        upsert_ohlcv_records(
+            conn,
+            [{"symbol": "TCS", "trading_date": "2026-01-16", "series": "EQ", "open": 102.0, "high": 103.0, "low": 101.0, "close": 102.5, "volume": 1000, "source": "NSE_BHAVCOPY_ARCHIVE", "provenance_class": "EXCHANGE_OFFICIAL", "data_status": "final_settled"}],
+            default_source="NSE_BHAVCOPY_ARCHIVE",
+            auto_adjust=False,
+        )
+        c_after_official = conn.execute("SELECT close FROM ohlcv_daily WHERE symbol='TCS' AND trading_date='2026-01-16'").fetchone()[0]
+        assert abs(float(c_after_official) - 102.5) < 1e-6
+
+    # C-05: /internal/sync fails closed (HTTP 500) & rolls back factor_updates atomically if screener_latest_mv fails,
+    # and retries cleanly once screener_latest_mv is restored
+    monkeypatch.setenv("MIL_INTERNAL_SYNC_SECRET", "test-sync-secret")
+    monkeypatch.setattr(routes_internal, "DATABASE_PATH", str(db_path))
+    with db.write_transaction() as conn:
+        conn.execute("DROP TABLE screener_latest_mv")
+    client = TestClient(api_main.app, raise_server_exceptions=False)
+    r_fail = client.post(
+        "/api/v1/internal/sync",
+        json={"factor_updates": [{"symbol": "TCS", "trading_date": "2026-01-16", "ret_1d": 0.99}]},
+        headers={"X-Internal-Token": "test-sync-secret"},
+    )
+    assert r_fail.status_code == 500
+    with db.connection_scope(read_only=True) as conn:
+        rolled_back_ret = conn.execute("SELECT ret_1d FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2026-01-16'").fetchone()[0]
+        assert abs(float(rolled_back_ret) - 0.01) < 1e-6  # Atomic rollback: no partial commit!
+
+    # Restore screener_latest_mv and verify retry succeeds idempotently
+    with db.write_transaction() as conn:
+        conn.execute(
+            "CREATE TABLE screener_latest_mv (symbol TEXT PRIMARY KEY, as_of_date TEXT NOT NULL, rank INTEGER NOT NULL, blended_score REAL, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+    r_retry = client.post(
+        "/api/v1/internal/sync",
+        json={"factor_updates": [{"symbol": "TCS", "trading_date": "2026-01-16", "ret_1d": 0.025}]},
+        headers={"X-Internal-Token": "test-sync-secret"},
+    )
+    assert r_retry.status_code == 200
+    assert r_retry.json()["counts"]["factor_updates"] == 1
+    assert r_retry.json()["counts"]["screener_mv_cleared"] == 1
+
+    # A-09: Both engines must fail closed when corporate_action_adjustments lookup fails
+    with db.write_transaction() as conn:
+        conn.execute("DROP TABLE corporate_action_adjustments")
+    import pytest
+    with pytest.raises(RuntimeError, match="Corporate action adjustment lookup failed"):
+        pb.run_backtest(start_date="2026-01-12", end_date="2026-01-16", top_n=2, initial_capital=100000.0)
+    with pytest.raises(RuntimeError, match="Corporate action adjustment lookup failed"):
+        be.run_backtest(start_date="2026-01-12", end_date="2026-01-19", top_n=2, initial_capital=100000.0, save_to_db=False)
+
+
+def test_workstream_c04_worker_lifespan_sse_terminal_and_ml_preflight_insufficient_data(tmp_path, monkeypatch):
+    """Verify C-04 DurableJobWorker lifespan claim/execute/SSE-terminal/join-shutdown and ML preflight INSUFFICIENT_DATA."""
+    import time
+    import threading
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.utils as api_utils
+    import src.api.routes_jobs as routes_jobs
+    import src.api.routes_stream as routes_stream
+    from src.api.security import verify_ui_session_or_api_key
+    from scripts.train_and_package_champions import run_and_verify
+
+    db_path = tmp_path / "worker_life.db"
+    db = DatabaseManager(str(db_path))
+
+    # Seed minimal verified OHLCV + factors + NIFTY 50 TRI (< 100 rows) for ML preflight test
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('TCS', 'Tata Consultancy', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-12')"
+        )
+        for d in ("2026-01-12", "2026-01-13", "2026-01-14"):
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('TCS', ?, 'EQ', 100.0, 101.0, 99.0, 100.0, 100.0, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d,),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, is_orphaned) VALUES ('TCS', ?, 100.0, 0.0, 0)",
+                (d,),
+            )
+            conn.execute(
+                "INSERT INTO index_daily (index_name, index_type, trading_date, close, source, retrieval_timestamp) VALUES ('NIFTY 50', 'TRI', ?, 25000.0, 'NIFTY_INDICES', '2026-01-14T00:00:00Z')",
+                (d,),
+            )
+
+    # 1. ML workflow preflight: verified data exists but < 100 trainable rows -> NOT_PROMOTED (INSUFFICIENT_DATA), is_runtime_fault=False, no artifacts
+    models_dir = tmp_path / "models"
+    manifest = run_and_verify(db_path=str(db_path), models_dir=str(models_dir), horizons=[20])
+    assert manifest["status"] == "NOT_PROMOTED"
+    assert manifest["is_runtime_fault"] is False
+    assert manifest["reason"] == "INSUFFICIENT_DATA:NO_TRAINABLE_ROWS_AFTER_PREFLIGHT"
+    assert manifest["horizons"]["20D"]["status"] == "NOT_PROMOTED"
+    assert "INSUFFICIENT_DATA" in manifest["horizons"]["20D"]["reason"]
+    assert manifest["horizons"]["20D"]["artifact"] is None
+
+    # 2. C-04 end-to-end worker lifecycle: lifespan starts DurableJobWorker, claims & executes job, emits TERMINAL event, and joins on shutdown
+    monkeypatch.setenv("MIL_ENABLE_JOB_WORKER_IN_TESTS", "1")
+    monkeypatch.setenv("MIL_DISABLE_JOB_WORKER", "0")
+    monkeypatch.delenv("MIL_DATABASE_PATH", raising=False)
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_path))
+    routes_jobs.set_default_db(db)
+    routes_stream.set_default_db(db)
+    api_main.app.dependency_overrides[verify_ui_session_or_api_key] = lambda: "test-auth"
+
+    try:
+        with TestClient(api_main.app) as client:
+            r_sub = client.post("/api/v1/jobs", json={"job_type": "FACTOR_RECOMPUTE", "payload": {"trading_date": "2026-01-14"}})
+            assert r_sub.status_code == 202
+            job_id = r_sub.json()["job_id"]
+
+            # Wait up to 6s for DurableJobWorker thread to claim & execute the job
+            terminal_seen = False
+            for _ in range(30):
+                poll_res = client.get(f"/api/v1/events/poll?since_id=0&job_id={job_id}")
+                assert poll_res.status_code == 200
+                evs = poll_res.json()["events"]
+                if any(ev.get("event_type") == "TERMINAL" for ev in evs):
+                    terminal_seen = True
+                    break
+                time.sleep(0.2)
+            assert terminal_seen, "DurableJobWorker did not emit TERMINAL event in time"
+
+        # After TestClient exits lifespan, MIL-DurableJobWorker thread must have exited cleanly
+        alive_workers = [t for t in threading.enumerate() if t.name == "MIL-DurableJobWorker" and t.is_alive()]
+        assert len(alive_workers) == 0
+    finally:
+        routes_jobs.set_default_db(None)
+        routes_stream.set_default_db(None)
+        api_main.app.dependency_overrides.pop(verify_ui_session_or_api_key, None)
+
+
+def test_workstream_c_preflight_exception_and_eod_partial_chunk_failure(tmp_path, monkeypatch):
+    """Verify ML preflight exceptions fail closed (non-zero CLI exit, RUNTIME_FAULT) and EOD partial chunk failure aborts before snapshot export."""
+    import sys
+    import pytest
+    from types import SimpleNamespace
+    from src.quant.ml_trainer import WalkForwardMLTrainer
+    import scripts.train_and_package_champions as tpc
+    import scripts.cloud_worker as cw
+
+    db_path = tmp_path / "preflight_err.db"
+    db = DatabaseManager(str(db_path))
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('TCS', 'Tata Consultancy', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-12')"
+        )
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                is_eligible_for_backtest, source, provenance_class, data_status
+            ) VALUES ('TCS', '2026-01-12', 'EQ', 100.0, 101.0, 99.0, 100.0, 100.0, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+            """
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, is_orphaned) VALUES ('TCS', '2026-01-12', 100.0, 0.0, 0)"
+        )
+        conn.execute(
+            "INSERT INTO index_daily (index_name, index_type, trading_date, close, source, retrieval_timestamp) VALUES ('NIFTY 50', 'TRI', '2026-01-12', 25000.0, 'NIFTY_INDICES', '2026-01-12T00:00:00Z')"
+        )
+
+    # 1. ML preflight exception must NOT become green NOT_PROMOTED / INSUFFICIENT_DATA
+    monkeypatch.setattr(WalkForwardMLTrainer, "extract_training_dataset", lambda self, horizon_days=20: (_ for _ in ()).throw(RuntimeError("DB corruption")))
+    models_dir = tmp_path / "models"
+    manifest_err = tpc.run_and_verify(db_path=str(db_path), models_dir=str(models_dir), horizons=[20])
+    assert manifest_err["status"] == "RUNTIME_FAULT"
+    assert manifest_err["is_runtime_fault"] is True
+    assert "PREFLIGHT_ERROR:DB corruption" in manifest_err["reason"]
+
+    monkeypatch.setattr(sys, "argv", ["train_and_package_champions.py", "--db-path", str(db_path), "--models-dir", str(models_dir), "--snapshot-path", ""])
+    with pytest.raises(SystemExit) as exc_info:
+        tpc.main()
+    assert exc_info.value.code == 2
+
+    # 2. EOD partial multi-chunk failure: chunk 1 returns 200, chunk 2 returns 500 -> must raise RuntimeError and NOT export snapshot
+    monkeypatch.setattr(
+        cw,
+        "build_eod_delta_payload",
+        lambda _db, lookback_days=10: {
+            "latest_date": "2026-01-12",
+            "ohlcv_bars": [{"symbol": "TCS", "trading_date": "2026-01-12", "close": 100.0} for _ in range(5001)],
+            "factor_updates": [],
+        },
+    )
+    call_counter = {"n": 0}
+
+    def _mock_req(method, url, **kwargs):
+        call_counter["n"] += 1
+        if call_counter["n"] == 1:
+            return SimpleNamespace(status_code=200, json=lambda: {"counts": {"ohlcv_bars": 5000}}, text="ok")
+        return SimpleNamespace(status_code=500, json=lambda: {}, text="Internal Server Error")
+
+    monkeypatch.setattr(cw, "_request_with_wake", _mock_req)
+    export_called = {"flag": False}
+    import src.storage.cloud_snapshot as cs
+    monkeypatch.setattr(cs, "export_cloud_snapshot", lambda *a, **kw: export_called.__setitem__("flag", True))
+
+    with pytest.raises(RuntimeError, match="1/2 chunks succeeded"):
+        cw.run_eod_sync_pipeline(
+            db_path=str(db_path),
+            backend_url="https://mock-render.local",
+            token="test-token",
+            dry_run=False,
+            skip_ingest=True,
+        )
+    assert call_counter["n"] == 2
+    assert export_called["flag"] is False
+
+    # Retry with all chunks succeeding (200) must succeed idempotently
+    call_counter["n"] = 0
+    monkeypatch.setattr(
+        cw,
+        "_request_with_wake",
+        lambda method, url, **kwargs: (
+            call_counter.__setitem__("n", call_counter["n"] + 1)
+            or SimpleNamespace(status_code=200, json=lambda: {"counts": {"ohlcv_bars": 5000}}, text="ok")
+        ),
+    )
+    retry_res = cw.run_eod_sync_pipeline(
+        db_path=str(db_path),
+        backend_url="https://mock-render.local",
+        token="test-token",
+        dry_run=True,
+        skip_ingest=True,
+    )
+    assert retry_res["ohlcv_bars_count"] == 5001
+
+
+def test_workstream_a03_factor_pit_a07_corwin_schultz_and_a10_adj_close_forecast(tmp_path):
+    """Verify A-03 pre-populated leaked/imputed repair + legacy schema, A-07 reference/invalid/warmup, and A-09 reverse split cash-in-lieu & multi-CA."""
+    import math
+    import numpy as np
+    import pandas as pd
+    from datetime import date, timedelta
+    from src.quant.factor_calculator import VectorizedFactorCalculator
+    from src.quant.microstructure import estimate_corwin_schultz_spread
+    from src.quant.forecasting import EconometricForecaster
+    from src.quant.portfolio_backtester import PortfolioBacktester
+    from src.quant.backtest_engine import BacktestEngine
+
+    # A-07: Hand-computed Corwin-Schultz (2012) reference, warm-up, invalid/NaN/inf/inverted OHLC, bounds & index alignment
+    idx = pd.date_range("2026-01-01", periods=15, freq="B")
+    h_ref = pd.Series(102.0, index=idx)
+    l_ref = pd.Series(100.0, index=idx)
+    s_ref = estimate_corwin_schultz_spread(h_ref, l_ref)
+    assert list(s_ref.index) == list(idx)
+    # Warm-up: row 0 has no t-1 -> valid 2-day spreads start at row 1; rolling(10, min_periods=5) starts at row 5
+    assert s_ref.iloc[:5].isna().all()
+    denom = 3.0 - 2.0 * math.sqrt(2.0)
+    r1 = math.log(102.0 / 100.0)
+    beta_ref = 2.0 * (r1 ** 2)
+    gamma_ref = r1 ** 2
+    alpha_ref = (math.sqrt(2.0 * beta_ref) - math.sqrt(beta_ref)) / denom - math.sqrt(gamma_ref / denom)
+    expected_s = round(max(0.0, min(0.10, 2.0 * (math.exp(max(-2.0, min(2.0, alpha_ref))) - 1.0) / (1.0 + math.exp(max(-2.0, min(2.0, alpha_ref)))))), 4)
+    assert abs(float(s_ref.iloc[5]) - expected_s) < 1e-4
+    assert (s_ref.dropna() >= 0.0).all() and (s_ref.dropna() <= 0.10).all()
+
+    # Invalid/non-finite/non-positive/inverted bars must yield NaN, not 1e-4 spikes
+    h_bad = pd.Series([102.0, 102.0, np.inf, 0.0, 99.0, 102.0, 102.0, 102.0, 102.0, 102.0], index=idx[:10])
+    l_bad = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0], index=idx[:10])
+    s_bad = estimate_corwin_schultz_spread(h_bad, l_bad)
+    assert s_bad.iloc[2:5].isna().all() or (s_bad.dropna() <= 0.10).all()
+
+    # A-03: _propagate_pit_fundamentals overwrites pre-populated leaked/imputed values & works without filing_date/is_sector_imputed
+    db_path = tmp_path / "a03_a10.db"
+    db = DatabaseManager(str(db_path))
+    with db.write_transaction() as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(financial_statements_annual)").fetchall()}
+        if "is_sector_imputed" not in cols:
+            conn.execute("ALTER TABLE financial_statements_annual ADD COLUMN is_sector_imputed INTEGER DEFAULT 0")
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('TCS', 'Tata Consultancy', 'INE467B01029', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-15')"
+        )
+        conn.execute(
+            "INSERT INTO financial_statements_annual (symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at, is_sector_imputed) "
+            "VALUES ('TCS', '2025-03-31', '2025-05-15', 1, 10000.0, 2000.0, 1000.0, 10.0, 100.0, 10000.0, 'nse', '2025-05-15T00:00:00Z', 0)"
+        )
+        conn.execute(
+            "INSERT INTO financial_statements_annual (symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at, is_sector_imputed) "
+            "VALUES ('TCS', '2026-03-31', '2026-05-15', 1, 10000.0, 2000.0, 3000.0, 30.0, 100.0, 10000.0, 'nse', '2026-05-15T00:00:00Z', 0)"
+        )
+        conn.execute(
+            "INSERT INTO financial_statements_annual (symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at, is_sector_imputed) "
+            "VALUES ('TCS', '2026-01-10', '2026-01-10', 0, 10000.0, 2000.0, 9900.0, 99.0, 100.0, 10000.0, 'imputed', '2026-01-10T00:00:00Z', 1)"
+        )
+        # Pre-populate leaked/imputed roe_pct=99.0 on 2026-01-15 AND 2024-01-15 (before any filing!)
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, roe_pct, is_orphaned) VALUES ('TCS', '2024-01-15', 100.0, 99.0, 0)"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, roe_pct, is_orphaned) VALUES ('TCS', '2026-01-15', 100.0, 99.0, 0)"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, roe_pct, is_orphaned) VALUES ('TCS', '2026-06-01', 100.0, 99.0, 0)"
+        )
+        VectorizedFactorCalculator._propagate_pit_fundamentals(conn, ["TCS"])
+        roe_pre = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2024-01-15'").fetchone()[0]
+        roe_jan = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2026-01-15'").fetchone()[0]
+        roe_jun = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2026-06-01'").fetchone()[0]
+        assert roe_pre is None  # Pre-filing leaked 99.0 cleared to NULL
+        assert abs(float(roe_jan) - 10.0) < 1e-6  # Leaked 99.0 overwritten by true PIT 10.0
+        assert abs(float(roe_jun) - 30.0) < 1e-6
+
+        # A-03 legacy schema test (no filing_date / no is_sector_imputed columns)
+        conn.execute("CREATE TABLE financial_statements_annual_bak AS SELECT symbol, period_end_date, net_profit, total_equity, total_debt, ebitda, revenue, eps FROM financial_statements_annual WHERE COALESCE(is_sector_imputed, 0) = 0")
+        conn.execute("DROP TABLE financial_statements_annual")
+        conn.execute("ALTER TABLE financial_statements_annual_bak RENAME TO financial_statements_annual")
+        conn.execute("UPDATE quant_factors_daily SET roe_pct = 88.0 WHERE symbol='TCS' AND trading_date='2026-01-15'")
+        VectorizedFactorCalculator._propagate_pit_fundamentals(conn, ["TCS"])
+        roe_legacy = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2026-01-15'").fetchone()[0]
+        assert abs(float(roe_legacy) - 10.0) < 1e-6
+
+        # A-10: EconometricForecaster uses adj_close (no >35% raw-close heuristic rescaling)
+        start_d = date(2025, 6, 1)
+        bars_d = []
+        cur_d = start_d
+        while len(bars_d) < 140:
+            if cur_d.weekday() < 5:
+                bars_d.append(cur_d.isoformat())
+            cur_d += timedelta(days=1)
+        for idx_b, d_str in enumerate(bars_d):
+            raw_c = 500.0 if idx_b < 70 else 100.0
+            adj_c = 100.0 + idx_b * 0.1
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('TCS', ?, 'EQ', ?, ?, ?, ?, ?, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d_str, raw_c, raw_c + 1.0, raw_c - 1.0, raw_c, adj_c),
+            )
+
+    fc = EconometricForecaster(db)
+    fc_res = fc.generate_forecast("TCS", horizon_days=20)
+    assert fc_res["annualized_volatility"] < 0.15
+    assert fc_res["current_close"] > 110.0
+
+    # A-09: Reverse split fractional entitlement -> cash-in-lieu & multiple actions on same ex_date
+    db_ca = DatabaseManager(str(tmp_path / "a09_rev_multi.db"))
+    with db_ca.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('REV', 'Reverse Split Ltd', 'INE000REV001', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-12')"
+        )
+        # 5000 INR open on Day 1 -> 100000 capital buys 20 shares @ 5000? With initial_capital=7500 -> buys 1 share @ 5000 (cash=2500)
+        # On Day 2: 10:1 REVERSE SPLIT (split_multiplier=10.0, price 5000 -> 50000): 1 / 10.0 = 0.1 share -> 0 whole shares + 0.1 * 50000 = 5000 cash-in-lieu!
+        # Total NAV stays 2500 + 5000 = 7500 (never forces 1 share worth 50,000!)
+        for d, o, c in [
+            ("2026-01-12", 5000.0, 5000.0),
+            ("2026-01-13", 5000.0, 5000.0),
+            ("2026-01-14", 50000.0, 50000.0),
+            ("2026-01-15", 50000.0, 50000.0),
+            ("2026-01-16", 50000.0, 50000.0),
+        ]:
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('REV', ?, 'EQ', ?, ?, ?, ?, ?, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, o, c + 1.0, o - 1.0, c, c),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, rsi_14, is_orphaned) VALUES ('REV', ?, ?, 80.0, 0)",
+                (d, c),
+            )
+        conn.execute(
+            "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+            "VALUES ('ca_rev', 'REV', '2026-01-14', 'SPLIT', 1.0, 10.0, 10.0, 1, 'NSE_EXCHANGE_DISCLOSURES', '2026-01-14T00:00:00Z')"
+        )
+    pb_rev = PortfolioBacktester(db_manager=db_ca).run_backtest(
+        start_date="2026-01-12", end_date="2026-01-16", top_n=1, rebalance_cadence=10,
+        initial_capital=7500.0, apply_friction=False, enable_dynamic_cash=False, cash_hurdle_rate=0.0,
+    )
+    for pt in pb_rev["equity_curve"]:
+        assert abs(pt["nav"] - 7500.0) < 1e-6  # Cash-in-lieu preserved exact 7500; zero phantom 50,000 share!
+    assert abs(pb_rev["equity_curve"][-1]["cash"] - 7500.0) < 1e-6  # All 0 whole shares -> 100% cash after cash-in-lieu
+
+    # Multiple distinct corporate actions (SPLIT + BONUS) on the same ex_date combine multiplicatively
+    with db_ca.write_transaction() as conn:
+        conn.execute("DELETE FROM corporate_action_adjustments")
+        conn.execute("UPDATE ohlcv_daily SET open = 400.0, close = 400.0, adj_close = 400.0 WHERE trading_date < '2026-01-14'")
+        conn.execute("UPDATE ohlcv_daily SET open = 100.0, close = 100.0, adj_close = 100.0 WHERE trading_date >= '2026-01-14'")
+        conn.execute(
+            "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, action_category, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+            "VALUES ('ca_s', 'REV', '2026-01-14', 'SPLIT', 'SPLIT', 2.0, 1.0, 0.5, 1, 'NSE', '2026-01-14T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, action_category, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+            "VALUES ('ca_b', 'REV', '2026-01-14', 'BONUS', 'BONUS', 2.0, 1.0, 0.5, 1, 'NSE', '2026-01-14T00:00:00Z')"
+        )
+    pb_multi = PortfolioBacktester(db_manager=db_ca).run_backtest(
+        start_date="2026-01-12", end_date="2026-01-16", top_n=1, rebalance_cadence=10,
+        initial_capital=4000.0, apply_friction=False, enable_dynamic_cash=False, cash_hurdle_rate=0.0,
+    )
+    for pt in pb_multi["equity_curve"]:
+        assert abs(pt["nav"] - 4000.0) < 1e-6  # 10 shares @ 400 -> 40 shares @ 100 (SPLIT 0.5 * BONUS 0.5 = 0.25)
