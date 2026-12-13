@@ -532,29 +532,29 @@ class SymbolResolver:
         """
         updated = 0
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self.db.get_connection() as conn:
+        with self.db.get_readonly_connection() as conn:
             cur = conn.execute("SELECT symbol, sector, industry, macro_sector FROM securities_master")
             rows = cur.fetchall()
-            updates = []
-            for r in rows:
-                sym = r["symbol"]
-                sec = r["sector"] or ""
-                ind = r["industry"] or ""
-                curr_macro = r["macro_sector"] or ""
+        updates = []
+        for r in rows:
+            sym = r["symbol"]
+            sec = r["sector"] or ""
+            ind = r["industry"] or ""
+            curr_macro = r["macro_sector"] or ""
 
-                # Target unclassified, generic, or refine existing
-                if curr_macro in ("Equities", "General", "None", "", "Consumer & Retail", "Industrials"):
-                    target_macro = self._infer_macro_sector(sec, ind)
-                    if target_macro != curr_macro:
-                        updates.append((target_macro, now_ts, sym))
+            # Target unclassified, generic, or refine existing
+            if curr_macro in ("Equities", "General", "None", "", "Consumer & Retail", "Industrials"):
+                target_macro = self._infer_macro_sector(sec, ind)
+                if target_macro != curr_macro:
+                    updates.append((target_macro, now_ts, sym))
 
-            if updates:
+        if updates:
+            with self.db.write_transaction() as conn:
                 conn.executemany(
                     "UPDATE securities_master SET macro_sector = ?, updated_at = ? WHERE symbol = ?",
                     updates
                 )
-                conn.commit()
-                updated = len(updates)
+            updated = len(updates)
 
         logger.info(f"Normalized macro sector taxonomy for {updated} securities.")
         return updated

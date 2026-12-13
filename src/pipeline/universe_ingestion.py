@@ -64,9 +64,8 @@ class UniverseIngestionManager:
             if not candles:
                 return []
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             upsert_ohlcv_records(conn, candles, default_source="yfinance", auto_adjust=False)
-            conn.commit()
         return candles
 
     def _fetch_symbol_candles(self, symbol: str) -> Tuple[str, List[Dict[str, Any]]]:
@@ -201,7 +200,7 @@ class UniverseIngestionManager:
         # 2. Ingest benchmark candles
         bench_candles = self._fetch_benchmark_candles()
         if bench_candles:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 for b in bench_candles:
                     conn.execute("""
                         INSERT INTO index_daily (index_name, trading_date, index_type, open, high, low, close, source, retrieval_timestamp)
@@ -212,7 +211,6 @@ class UniverseIngestionManager:
                             low = excluded.low,
                             open = excluded.open;
                     """, b)
-                conn.commit()
 
         # 3. Candle fetching: detect if _fetch_symbol_candles has been customized/mocked
         is_fetch_customized = (
@@ -238,9 +236,8 @@ class UniverseIngestionManager:
                         failed_symbols.append(sym)
 
             if all_candles:
-                with self.db.get_connection() as conn:
+                with self.db.write_transaction() as conn:
                     upsert_ohlcv_records(conn, all_candles, default_source="yfinance", auto_adjust=False)
-                    conn.commit()
 
             total_upserted = len(all_candles)
             updated_count = len(updated_symbols)

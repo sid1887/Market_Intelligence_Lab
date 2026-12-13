@@ -43,9 +43,17 @@ def _get_db():
     return DatabaseManager(target_db).get_connection()
 
 
+def _write_tx():
+    target_db = DB_PATH
+    if target_db == os.path.join(DATA_DIR, "market_lab.db"):
+        target_db = os.getenv("MIL_DATABASE_PATH") or os.getenv("DATABASE_PATH") or target_db
+    os.makedirs(os.path.dirname(os.path.abspath(target_db)), exist_ok=True)
+    return DatabaseManager(target_db).write_transaction()
+
+
 def init_push_tables():
     """Initializes the push_subscriptions and push_dispatch_ledger tables in SQLite."""
-    with _get_db() as conn:
+    with _write_tx() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS push_subscriptions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,7 +70,6 @@ def init_push_tables():
                 dispatched_at TEXT NOT NULL
             );
         """)
-        conn.commit()
 
 
 def is_alert_dispatched(alert_key: str) -> bool:
@@ -83,7 +90,7 @@ def record_dispatched_alert(alert_key: str):
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     try:
-        with _get_db() as conn:
+        with _write_tx() as conn:
             conn.execute("""
                 INSERT OR IGNORE INTO push_dispatch_ledger (alert_key, dispatched_at)
                 VALUES (?, ?)
@@ -92,7 +99,6 @@ def record_dispatched_alert(alert_key: str):
             from datetime import timedelta
             cutoff = (now - timedelta(days=7)).isoformat()
             conn.execute("DELETE FROM push_dispatch_ledger WHERE dispatched_at < ?", (cutoff,))
-            conn.commit()
     except Exception as e:
         logger.error(f"Error recording alert in push_dispatch_ledger: {e}")
 
@@ -287,7 +293,7 @@ def save_subscription(endpoint: str, p256dh: str, auth: str, user_agent: Optiona
     init_push_tables()
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
-        with _get_db() as conn:
+        with _write_tx() as conn:
             conn.execute("""
                 INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, created_at)
                 VALUES (?, ?, ?, ?, ?)
@@ -297,7 +303,6 @@ def save_subscription(endpoint: str, p256dh: str, auth: str, user_agent: Optiona
                     user_agent=excluded.user_agent,
                     created_at=excluded.created_at;
             """, (endpoint, p256dh, auth, user_agent, now_iso))
-            conn.commit()
         logger.info(f"Successfully registered push subscription for endpoint: {endpoint[:32]}...")
         return True
     except Exception as e:
@@ -320,9 +325,8 @@ def get_all_subscriptions() -> List[Dict[str, Any]]:
 def remove_subscription(endpoint: str):
     """Deletes an invalid or expired push subscription."""
     try:
-        with _get_db() as conn:
+        with _write_tx() as conn:
             conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
-            conn.commit()
         logger.info(f"Removed dead subscription endpoint: {endpoint[:32]}...")
     except Exception as e:
         logger.error(f"Failed to remove subscription: {e}")
