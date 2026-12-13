@@ -102,7 +102,7 @@ export const CapitalSeedModal: React.FC<CapitalSeedModalProps> = ({
                 }`}
               >
                 <div>RETAIL_MICRO</div>
-                <div className="text-[10px] text-slate-500">12 bps + ₹15 DP fee</div>
+                <div className="text-[10px] text-slate-500">15 bps + ₹23.60 DP fee</div>
               </button>
               <button
                 type="button"

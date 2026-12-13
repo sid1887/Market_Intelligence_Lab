@@ -3326,32 +3326,30 @@ def test_workstream_a03_factor_pit_a07_corwin_schultz_and_a10_adj_close_forecast
             "INSERT INTO financial_statements_annual (symbol, period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, source_url, created_at, is_sector_imputed) "
             "VALUES ('TCS', '2026-01-10', '2026-01-10', 0, 10000.0, 2000.0, 9900.0, 99.0, 100.0, 10000.0, 'imputed', '2026-01-10T00:00:00Z', 1)"
         )
-        # Pre-populate leaked/imputed roe_pct=99.0 on 2026-01-15 AND 2024-01-15 (before any filing!)
-        conn.execute(
-            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, roe_pct, is_orphaned) VALUES ('TCS', '2024-01-15', 100.0, 99.0, 0)"
-        )
-        conn.execute(
-            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, roe_pct, is_orphaned) VALUES ('TCS', '2026-01-15', 100.0, 99.0, 0)"
-        )
-        conn.execute(
-            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, roe_pct, is_orphaned) VALUES ('TCS', '2026-06-01', 100.0, 99.0, 0)"
-        )
+        # Pre-populate leaked/imputed roe_pct=99.0 on 2024-01-15, 2025-04-15 (post-period-end, pre-filing!), 2026-01-15, and 2026-06-01
+        for dt_seed in ("2024-01-15", "2025-04-15", "2026-01-15", "2026-06-01"):
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, roe_pct, is_orphaned) VALUES ('TCS', ?, 100.0, 99.0, 0)",
+                (dt_seed,),
+            )
         VectorizedFactorCalculator._propagate_pit_fundamentals(conn, ["TCS"])
         roe_pre = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2024-01-15'").fetchone()[0]
+        roe_post_pe_pre_fil = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2025-04-15'").fetchone()[0]
         roe_jan = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2026-01-15'").fetchone()[0]
         roe_jun = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2026-06-01'").fetchone()[0]
         assert roe_pre is None  # Pre-filing leaked 99.0 cleared to NULL
+        assert roe_post_pe_pre_fil is None  # Post-period-end (2025-03-31) but pre-filing (2025-05-15) MUST NOT leak!
         assert abs(float(roe_jan) - 10.0) < 1e-6  # Leaked 99.0 overwritten by true PIT 10.0
         assert abs(float(roe_jun) - 30.0) < 1e-6
 
-        # A-03 legacy schema test (no filing_date / no is_sector_imputed columns)
+        # A-03 legacy schema test (no filing_date / no publication_date -> MUST fail closed, never fall back to period_end_date)
         conn.execute("CREATE TABLE financial_statements_annual_bak AS SELECT symbol, period_end_date, net_profit, total_equity, total_debt, ebitda, revenue, eps FROM financial_statements_annual WHERE COALESCE(is_sector_imputed, 0) = 0")
         conn.execute("DROP TABLE financial_statements_annual")
         conn.execute("ALTER TABLE financial_statements_annual_bak RENAME TO financial_statements_annual")
         conn.execute("UPDATE quant_factors_daily SET roe_pct = 88.0 WHERE symbol='TCS' AND trading_date='2026-01-15'")
         VectorizedFactorCalculator._propagate_pit_fundamentals(conn, ["TCS"])
         roe_legacy = conn.execute("SELECT roe_pct FROM quant_factors_daily WHERE symbol='TCS' AND trading_date='2026-01-15'").fetchone()[0]
-        assert abs(float(roe_legacy) - 10.0) < 1e-6
+        assert roe_legacy is None  # Fail closed when no filing_date/publication_date column exists!
 
         # A-10: EconometricForecaster uses adj_close (no >35% raw-close heuristic rescaling)
         start_d = date(2025, 6, 1)
@@ -3396,6 +3394,7 @@ def test_workstream_a03_factor_pit_a07_corwin_schultz_and_a10_adj_close_forecast
             ("2026-01-14", 50000.0, 50000.0),
             ("2026-01-15", 50000.0, 50000.0),
             ("2026-01-16", 50000.0, 50000.0),
+            ("2026-01-19", 50000.0, 50000.0),
         ]:
             conn.execute(
                 """
@@ -3442,3 +3441,18 @@ def test_workstream_a03_factor_pit_a07_corwin_schultz_and_a10_adj_close_forecast
     )
     for pt in pb_multi["equity_curve"]:
         assert abs(pt["nav"] - 4000.0) < 1e-6  # 10 shares @ 400 -> 40 shares @ 100 (SPLIT 0.5 * BONUS 0.5 = 0.25)
+
+    # A-09: Unresolved fractional entitlement when NO valid reference price exists -> fail closed in shared CA handler & both engines
+    import pytest
+    from src.quant.portfolio_backtester import apply_ex_date_corporate_action
+    with pytest.raises(RuntimeError, match="Unresolved fractional corporate-action entitlement"):
+        apply_ex_date_corporate_action("REV", "2026-01-14", {"REV": 1}, 2500.0, 10.0, 0.0, {})
+    with pytest.raises(RuntimeError, match="Unresolved fractional corporate-action entitlement"):
+        apply_ex_date_corporate_action("REV", "2026-01-14", {"REV": 1}, 2500.0, 10.0, None, {})
+
+    # BacktestEngine also runs cleanly with combined SPLIT + BONUS corporate actions
+    be_rev = BacktestEngine(db_manager=db_ca).run_backtest(
+        strategy_name="MOMENTUM_QUALITY", start_date="2026-01-12", end_date="2026-01-19",
+        rebalance_frequency="MONTHLY", top_n=5, initial_capital=4000.0, slippage_bps=0.0, save_to_db=False,
+    )
+    assert len(be_rev["equity_curve"]) >= 4

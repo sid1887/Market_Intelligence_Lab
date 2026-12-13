@@ -38,6 +38,40 @@ FLAT_SELL_DP_CHARGE = ANGEL_ONE_DP_CHARGE  # Exact Angel One DP charge (₹23.60
 RISK_FREE_RATE_ANNUAL = 0.065         # 6.50% Indian 91-Day T-Bill baseline
 
 
+def apply_ex_date_corporate_action(
+    sym: str,
+    date_str: str,
+    holdings: Dict[str, int],
+    cash: float,
+    ca_mult: float,
+    ref_price: Optional[float],
+    last_known_close: Dict[str, float],
+) -> float:
+    """
+    Applies a combined SPLIT/BONUS multiplier on ex_date, crediting cash-in-lieu for
+    fractional entitlements and failing closed if fractional shares lack a valid reference price.
+    """
+    if sym not in holdings or not ca_mult or ca_mult <= 0 or abs(ca_mult - 1.0) <= 1e-9:
+        return cash
+    exact_qty = holdings[sym] / ca_mult
+    new_qty = math.floor(exact_qty + 1e-9)
+    frac_shares = max(0.0, exact_qty - new_qty)
+    if frac_shares > 1e-9:
+        if not ref_price or ref_price <= 0:
+            raise RuntimeError(
+                f"Unresolved fractional corporate-action entitlement for {sym} on {date_str}: "
+                f"missing valid reference price for {frac_shares:.6f} shares"
+            )
+        cash += frac_shares * float(ref_price)
+    if new_qty <= 0:
+        del holdings[sym]
+    else:
+        holdings[sym] = new_qty
+    if sym in last_known_close and last_known_close[sym] > 0:
+        last_known_close[sym] = last_known_close[sym] * ca_mult
+    return cash
+
+
 class PortfolioBacktester:
     """
     Executes walk-forward systematic portfolio simulations with institutional friction modeling.
@@ -444,21 +478,10 @@ class PortfolioBacktester:
             for sym in list(holdings.keys()):
                 ca_mult = ca_split_map.get((sym, date_str))
                 if ca_mult and ca_mult > 0 and abs(ca_mult - 1.0) > 1e-9:
-                    exact_qty = holdings[sym] / ca_mult
-                    new_qty = math.floor(exact_qty + 1e-9)
-                    frac_shares = max(0.0, exact_qty - new_qty)
-                    if frac_shares > 1e-9:
-                        ref_p = open_price_map.get((sym, date_str)) or price_map.get((sym, date_str)) or (
-                            last_known_close.get(sym, 0.0) * ca_mult if sym in last_known_close else 0.0
-                        )
-                        if ref_p > 0:
-                            cash += frac_shares * ref_p
-                    if new_qty <= 0:
-                        del holdings[sym]
-                    else:
-                        holdings[sym] = new_qty
-                    if sym in last_known_close and last_known_close[sym] > 0:
-                        last_known_close[sym] = last_known_close[sym] * ca_mult
+                    ref_p = open_price_map.get((sym, date_str)) or price_map.get((sym, date_str)) or (
+                        last_known_close.get(sym, 0.0) * ca_mult if sym in last_known_close else 0.0
+                    )
+                    cash = apply_ex_date_corporate_action(sym, date_str, holdings, cash, ca_mult, ref_p, last_known_close)
 
             # 5a. Execute any pending rebalance queued at EOD t-1 strictly at Session t Open prices (no close/stale fallback)
             if pending_rebalance is not None:

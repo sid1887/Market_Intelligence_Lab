@@ -426,12 +426,16 @@ class VectorizedFactorCalculator:
             if not has_ff and not has_fa:
                 return 0
 
-            # Dynamic column checks for is_sector_imputed & filing_date (fully qualified with table aliases)
+            # Dynamic column checks for is_sector_imputed & verified publication/filing date (fail closed without period_end_date fallback)
             fa_cols = {r[1] for r in conn.execute("PRAGMA table_info(financial_statements_annual)").fetchall()} if has_fa else set()
             ff_cols = {r[1] for r in conn.execute("PRAGMA table_info(fundamental_factors_daily)").fetchall()} if has_ff else set()
             fa_imp = "AND COALESCE(fa.is_sector_imputed, 0) = 0" if "is_sector_imputed" in fa_cols else ""
             ff_imp = "AND COALESCE(ff.is_sector_imputed, 0) = 0" if "is_sector_imputed" in ff_cols else ""
-            fa_avail = "COALESCE(fa.filing_date, fa.period_end_date)" if "filing_date" in fa_cols else "fa.period_end_date"
+            pub_col = next((c for c in ("filing_date", "publication_date", "published_at") if c in fa_cols), None)
+            if has_fa and pub_col is None:
+                # Fail closed: period_end_date does not establish public availability
+                has_fa = False
+            fa_avail = f"fa.{pub_col}" if pub_col else "NULL"
 
             ph = ",".join("?" for _ in symbols)
             total_updated = 0

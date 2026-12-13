@@ -792,19 +792,22 @@ def get_stock_tearsheet(
             as_of_dt = ohlcv_row["trading_date"]
             fa_cols = {r[1] for r in cur.execute("PRAGMA table_info(financial_statements_annual)").fetchall()}
             fa_imp_sql = "AND COALESCE(is_sector_imputed, 0) = 0" if "is_sector_imputed" in fa_cols else ""
-            cur.execute(
-                f"""
-                SELECT total_debt, total_equity, ebitda, revenue, net_profit, period_end_date, filing_date
-                FROM financial_statements_annual
-                WHERE symbol = ?
-                  AND total_equity IS NOT NULL AND total_equity > 0
-                  {fa_imp_sql}
-                  AND COALESCE(filing_date, period_end_date) IS NOT NULL
-                  AND COALESCE(filing_date, period_end_date) <= ?
-                ORDER BY period_end_date DESC LIMIT 1
-                """,
-                (sym, as_of_dt)
-            )
+            if "filing_date" in fa_cols:
+                cur.execute(
+                    f"""
+                    SELECT total_debt, total_equity, ebitda, revenue, net_profit, period_end_date, filing_date
+                    FROM financial_statements_annual
+                    WHERE symbol = ?
+                      AND total_equity IS NOT NULL AND total_equity > 0
+                      {fa_imp_sql}
+                      AND filing_date IS NOT NULL
+                      AND filing_date <= ?
+                    ORDER BY filing_date DESC, period_end_date DESC LIMIT 1
+                    """,
+                    (sym, as_of_dt)
+                )
+            else:
+                cur.execute("SELECT 1 WHERE 0")
             fa_row = cur.fetchone()
             if fa_row:
                 used_annual = False

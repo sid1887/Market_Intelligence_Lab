@@ -317,17 +317,21 @@ class FactorScreener:
             fa_imp_pred = "AND COALESCE(is_sector_imputed, 0) = 0" if "is_sector_imputed" in fa_cols else ""
             ff_imp_pred = "AND COALESCE(is_sector_imputed, 0) = 0" if "is_sector_imputed" in ff_cols else ""
 
+            fa_cols = {r[1] for r in conn.execute("PRAGMA table_info(financial_statements_annual)").fetchall()} if has_fa else set()
+            if has_fa and "filing_date" not in fa_cols:
+                has_fa = False
             fa_join = f"""
             LEFT JOIN (
                 SELECT symbol, 
                        ROUND((net_profit / NULLIF(total_equity, 0)) * 100.0, 2) AS calc_roe,
                        ROUND((ebitda / NULLIF(revenue, 0)) * 100.0, 2) AS calc_opm,
                        ROUND(total_debt / NULLIF(total_equity, 0), 3) AS calc_de,
-                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY period_end_date DESC) as r_num
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY filing_date DESC, period_end_date DESC) as r_num
                 FROM financial_statements_annual
                 WHERE net_profit IS NOT NULL
                   {fa_imp_pred}
-                  AND (? IS NULL OR COALESCE(filing_date, period_end_date) <= ?)
+                  AND filing_date IS NOT NULL
+                  AND (? IS NULL OR filing_date <= ?)
             ) fa ON q.symbol = fa.symbol AND fa.r_num = 1
             """ if has_fa else ""
 

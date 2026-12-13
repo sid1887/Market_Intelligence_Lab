@@ -253,25 +253,15 @@ class BacktestEngine:
         # 4. Simulation Day-by-Day Loop
         for idx, date in enumerate(trading_dates):
             # Apply ex-date SPLIT/BONUS share adjustments + cash-in-lieu for fractional entitlements
+            from src.quant.portfolio_backtester import apply_ex_date_corporate_action
             for sym in list(holdings.keys()):
                 ca_mult = ca_split_map.get((sym, date))
                 if ca_mult and ca_mult > 0 and abs(ca_mult - 1.0) > 1e-9:
-                    exact_qty = holdings[sym] / ca_mult
-                    new_qty = math.floor(exact_qty + 1e-9)
-                    frac_shares = max(0.0, exact_qty - new_qty)
-                    if frac_shares > 1e-9:
-                        p_info = price_map.get((sym, date)) or {}
-                        ref_p = p_info.get("open") or p_info.get("close") or (
-                            last_known_close.get(sym, 0.0) * ca_mult if sym in last_known_close else 0.0
-                        )
-                        if ref_p and ref_p > 0:
-                            cash += frac_shares * float(ref_p)
-                    if new_qty <= 0:
-                        del holdings[sym]
-                    else:
-                        holdings[sym] = new_qty
-                    if sym in last_known_close and last_known_close[sym] > 0:
-                        last_known_close[sym] = last_known_close[sym] * ca_mult
+                    p_info = price_map.get((sym, date)) or {}
+                    ref_p = p_info.get("open") or p_info.get("close") or (
+                        last_known_close.get(sym, 0.0) * ca_mult if sym in last_known_close else 0.0
+                    )
+                    cash = apply_ex_date_corporate_action(sym, date, holdings, cash, ca_mult, ref_p, last_known_close)
 
             # Execute previously queued rebalance strictly at TODAY'S (T+1) open prices (no close/stale fallback)
             if pending_rebalance is not None:
