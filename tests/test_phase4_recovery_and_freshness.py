@@ -4289,3 +4289,155 @@ def test_workstream_a09_cash_dividends_and_long_horizon_nav_reconciliation_both_
             strategy_name="MOMENTUM_QUALITY", start_date=dates[0], end_date=dates[-1],
             rebalance_frequency="QUARTERLY", top_n=1, initial_capital=10000.0, slippage_bps=0.0, save_to_db=False,
         )
+
+
+def test_workstream_a10_pre_nov2024_special_sessions_and_garch_ito_drift(tmp_path):
+    """
+    Verify A-10 pre-Nov 2024 special NSE weekend sessions in calendar.py and
+    GARCH Ito variance-drag adjustment + log-normal cone ordering in forecasting.py.
+    """
+    import numpy as np
+    import pandas as pd
+    from src.quant.calendar import is_trading_session
+    from src.quant.forecasting import EconometricForecaster
+
+    for sp_date in ("2015-02-28", "2019-10-27", "2020-11-14", "2023-11-12", "2024-03-02", "2024-05-18", "2026-11-08"):
+        ok, _ = is_trading_session(sp_date)
+        assert ok is True, f"Expected special NSE session {sp_date} to be recognized"
+
+    ok_sun, _ = is_trading_session("2024-03-03")
+    assert ok_sun is False
+
+    db = DatabaseManager(str(tmp_path / "a10_garch_ito.db"))
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=140)]
+    rng = np.random.default_rng(77)
+    rets = rng.normal(0.0005, 0.01, size=len(dates))
+    # Inject a sharp volatility shock on the final session so GARCH sigma_T1_2 > var_20d
+    rets[-1] = -0.09
+    px = 100.0 * np.exp(np.cumsum(rets))
+
+    with db.write_transaction() as conn:
+        for d, p in zip(dates, px):
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('GARCHCO', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, float(p), float(p), float(p), float(p), float(p)),
+            )
+
+    fc = EconometricForecaster(db)
+    res = fc.generate_forecast("GARCHCO", horizon_days=10, cutoff_date=dates[-1])
+    assert len(res["projections"]) == 10
+    for proj in res["projections"]:
+        assert proj["upper_95"] >= proj["upper_80"] >= proj["expected"] >= proj["lower_80"] >= proj["lower_95"] > 0.0
+
+
+def test_workstream_a12_attribution_no_beta_double_count_and_clm_variance(tmp_path):
+    """
+    Verify A-12:
+    1. MovementAttributionEngine orthogonalizes sector return using OLS sector-vs-Nifty beta
+       so a high-beta sector moving strictly with Nifty does not double-count market beta.
+    2. EventStudyEngine includes Campbell-Lo-MacKinlay (1997) benchmark-variance inflation in CAR SE.
+    """
+    import numpy as np
+    import pandas as pd
+    from src.explanation.attribution_engine import MovementAttributionEngine
+    from src.quant.event_study import EventStudyEngine
+
+    db = DatabaseManager(str(tmp_path / "a12_attr_clm.db"))
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=35)]
+
+    # Build NIFTY 50 & NIFTY BANK where NIFTY BANK has exact beta = 1.5 vs NIFTY 50
+    rng = np.random.default_rng(12)
+    mkt_rets = rng.normal(0.001, 0.01, size=len(dates) - 1)
+    mkt_rets[-1] = 0.02  # Final day: +2.0% market move, +3.0% bank sector move (1.5x market)
+    sec_rets = 1.5 * mkt_rets
+
+    mkt_px = [20000.0]
+    sec_px = [40000.0]
+    stk_px = [1000.0]
+    for mr, sr in zip(mkt_rets, sec_rets):
+        mkt_px.append(mkt_px[-1] * (1.0 + mr))
+        sec_px.append(sec_px[-1] * (1.0 + sr))
+        stk_px.append(stk_px[-1] * (1.0 + 1.2 * mr))
+
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('HDFCBANK', 'HDFC Bank', 'INE040A01034', 'Private Sector Bank', 'Financial Services', 'Financials', 1, 'EQ', '2025-01-01')"
+        )
+        for d, mp, sp, kp in zip(dates, mkt_px, sec_px, stk_px):
+            conn.execute(
+                "INSERT INTO index_daily (index_name, trading_date, index_type, open, high, low, close, source, retrieval_timestamp) VALUES ('NIFTY 50', ?, 'PRI', ?, ?, ?, ?, 'NSE', '2025-01-01T00:00:00Z')",
+                (d, mp, mp, mp, mp),
+            )
+            conn.execute(
+                "INSERT INTO index_daily (index_name, trading_date, index_type, open, high, low, close, source, retrieval_timestamp) VALUES ('NIFTY BANK', ?, 'PRI', ?, ?, ?, ?, 'NSE', '2025-01-01T00:00:00Z')",
+                (d, sp, sp, sp, sp),
+            )
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('HDFCBANK', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, kp, kp, kp, kp, kp),
+            )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, ret_1d, beta_60d_nifty, is_orphaned) "
+            "VALUES ('HDFCBANK', ?, ?, ?, 1.2, 0)",
+            (dates[-1], stk_px[-1], 1.2 * 0.02),
+        )
+
+    attr = MovementAttributionEngine(db).decompose_movement("HDFCBANK", dates[-1])
+    # Because NIFTY BANK beta vs NIFTY 50 is 1.5 and sector_return = 1.5 * market_return,
+    # orthogonalized sector_component must be ~0.0 (no market beta double-counting!).
+    assert abs(attr["sector_component"]) <= 1e-4
+    assert abs(attr["market_component"] - 1.2 * 0.02) <= 1e-4
+    assert abs(attr["total_return"] - (attr["market_component"] + attr["sector_component"] + attr["residual"])) <= 1e-6
+
+    # Verify EventStudyEngine CLM benchmark-variance inflation term
+    db_es = DatabaseManager(str(tmp_path / "a12_clm.db"))
+    es_dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=270)]
+    t0_idx = 260
+
+    def _run_es_case(event_bench_shock: float) -> float:
+        with db_es.write_transaction() as conn:
+            conn.execute("DELETE FROM ohlcv_daily")
+            conn.execute("DELETE FROM index_daily")
+            b_p = 20000.0
+            s_p = 100.0
+            for idx_d, d in enumerate(es_dates):
+                if idx_d > 0:
+                    # Mild oscillation in estimation window; shock only in event window [t0-1..t0+1]
+                    b_ret = event_bench_shock if (t0_idx - 1 <= idx_d <= t0_idx + 1) else (0.005 if idx_d % 2 == 0 else -0.005)
+                    eps_s = 0.02 if idx_d == t0_idx else (0.004 if idx_d % 3 == 0 else -0.002)
+                    b_p *= (1.0 + b_ret)
+                    s_p *= (1.0 + 1.0 * b_ret + eps_s)
+                conn.execute(
+                    "INSERT INTO index_daily (index_name, trading_date, index_type, open, high, low, close, source, retrieval_timestamp) VALUES ('NIFTY 50', ?, 'PRI', ?, ?, ?, ?, 'NSE', '2025-01-01T00:00:00Z')",
+                    (d, b_p, b_p, b_p, b_p),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        is_eligible_for_backtest, source, provenance_class, data_status
+                    ) VALUES ('ES_CO', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                    """,
+                    (d, s_p, s_p, s_p, s_p, s_p),
+                )
+        res_es = EventStudyEngine(db_es).run_event_study("ES_CO", es_dates[t0_idx])
+        assert res_es["status"] == "SUCCESS"
+        return abs(float(res_es["event_window"]["car_short"]["t_statistic"]))
+
+    t_calm = _run_es_case(0.0)
+    t_shock = _run_es_case(0.08)
+    assert t_shock < t_calm, f"CLM benchmark-variance inflation should reduce |t_stat| during market shock ({t_shock} vs {t_calm})"

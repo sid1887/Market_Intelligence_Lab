@@ -219,23 +219,50 @@ class EventStudyEngine:
         event_dates, event_s_rets, event_b_rets = AlignedSeries.compute_aligned_returns(event_slice, mode, mode)
 
         ar_by_offset: Dict[int, float] = {}
+        b_ret_by_offset: Dict[int, float] = {}
         for idx_offset, (d, r_s, r_b) in enumerate(zip(event_dates, event_s_rets, event_b_rets)):
             offset = min_offset + idx_offset
             expected_ret = alpha + beta * r_b
             ar = r_s - expected_ret
             ar_by_offset[offset] = ar
+            b_ret_by_offset[offset] = r_b
 
-        # Cumulative Abnormal Returns with Campbell-Lo-MacKinlay estimation-window variance
+        missing_short = [k for k in range(event_window_short[0], event_window_short[1] + 1) if k not in ar_by_offset]
+        if missing_short:
+            return {
+                "symbol": symbol,
+                "event_date": effective_event_date,
+                "status": "INCOMPLETE_EVENT_WINDOW",
+                "reason": f"Missing aligned abnormal-return observations at offsets {missing_short} in short event window.",
+            }
+
+        # Cumulative Abnormal Returns with full Campbell-Lo-MacKinlay (1997) finite-sample variance
+        # Var(CAR) = L2 * s_e^2 * [1 + L2/L1 + L2 * (mean_b_event - mean_b_est)^2 / var_b_est]
         l1_est = max(len(est_s_rets), 30)
-        car_short = sum(ar_by_offset.get(k, 0.0) for k in range(event_window_short[0], event_window_short[1] + 1))
-        len_short = event_window_short[1] - event_window_short[0] + 1
-        var_car_short = (len_short * (s_e ** 2)) * (1.0 + (len_short / float(l1_est)))
+        mean_b_est = sum(est_b_rets) / float(len(est_b_rets)) if est_b_rets else 0.0
+        var_b_est = sum((b - mean_b_est) ** 2 for b in est_b_rets)
+
+        short_offsets = list(range(event_window_short[0], event_window_short[1] + 1))
+        car_short = sum(ar_by_offset[k] for k in short_offsets)
+        len_short = len(short_offsets)
+        mean_b_short = sum(b_ret_by_offset[k] for k in short_offsets) / float(len_short)
+        bench_adj_short = (
+            (len_short * ((mean_b_short - mean_b_est) ** 2)) / var_b_est
+            if var_b_est > 1e-12 else 0.0
+        )
+        var_car_short = (len_short * (s_e ** 2)) * (1.0 + (len_short / float(l1_est)) + bench_adj_short)
         se_car_short = math.sqrt(var_car_short) if var_car_short > 0 else 1e-6
         t_stat_short = car_short / se_car_short
 
-        car_drift = sum(ar_by_offset.get(k, 0.0) for k in range(event_window_drift[0], event_window_drift[1] + 1))
-        len_drift = event_window_drift[1] - event_window_drift[0] + 1
-        var_car_drift = (len_drift * (s_e ** 2)) * (1.0 + (len_drift / float(l1_est)))
+        drift_offsets = [k for k in range(event_window_drift[0], event_window_drift[1] + 1) if k in ar_by_offset]
+        car_drift = sum(ar_by_offset[k] for k in drift_offsets)
+        len_drift = max(len(drift_offsets), 1)
+        mean_b_drift = sum(b_ret_by_offset[k] for k in drift_offsets) / float(len_drift) if drift_offsets else mean_b_est
+        bench_adj_drift = (
+            (len_drift * ((mean_b_drift - mean_b_est) ** 2)) / var_b_est
+            if var_b_est > 1e-12 else 0.0
+        )
+        var_car_drift = (len_drift * (s_e ** 2)) * (1.0 + (len_drift / float(l1_est)) + bench_adj_drift)
         se_car_drift = math.sqrt(var_car_drift) if var_car_drift > 0 else 1e-6
         t_stat_drift = car_drift / se_car_drift
 

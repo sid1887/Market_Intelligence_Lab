@@ -201,9 +201,11 @@ class EconometricForecaster:
             vol_regime = "ELEVATED"
 
         # 5. Drift & Ornstein-Uhlenbeck Mean Reversion Setup
-        # Short-term 20-day momentum drift
+        # Short-term 20-day momentum drift & baseline 20-day log-return variance
         recent_window = min(20, n_returns)
-        mu_20d = float(np.mean(log_returns[-recent_window:]))
+        recent_rets = log_returns[-recent_window:]
+        mu_20d = float(np.mean(recent_rets))
+        var_20d = float(np.var(recent_rets, ddof=1)) if recent_window > 1 else var_sample
 
         # Anchor price target: blend of 50-day and 200-day SMAs
         sma_50 = float(np.mean(closes[-min(50, len(closes)):]))
@@ -218,6 +220,7 @@ class EconometricForecaster:
         projections: List[Dict[str, Any]] = []
 
         cum_variance = 0.0
+        cum_ito_adj = 0.0
         for step in range(1, h_days + 1):
             t_date = target_dates[step - 1]
 
@@ -230,10 +233,12 @@ class EconometricForecaster:
             sig2_h = max(1e-10, sig2_h)
             cum_variance += sig2_h
             cum_std = math.sqrt(cum_variance)
+            # Ito variance-drag adjustment when conditional GARCH variance diverges from 20d sample variance
+            cum_ito_adj += 0.5 * (var_20d - sig2_h)
 
-            # Expected path via OU process in log-space
+            # Expected path via OU process in log-space (with GARCH Ito variance-drag adjustment)
             weight_curr = math.exp(-kappa * step)
-            drift_term = mu_20d * ((1.0 - weight_curr) / kappa) if kappa > 0 else mu_20d * step
+            drift_term = (mu_20d * ((1.0 - weight_curr) / kappa) if kappa > 0 else mu_20d * step) + cum_ito_adj
             expected_log_p = (
                 weight_curr * math.log(current_close) +
                 (1.0 - weight_curr) * math.log(anchor_price) +

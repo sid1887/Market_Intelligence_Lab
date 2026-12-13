@@ -246,20 +246,47 @@ class MovementAttributionEngine:
 
         sector_return = 0.0
         beta_sector = 1.0
+        beta_sector_vs_nifty = 1.0
 
         if b_type == SectorBenchmarkType.OFFICIAL_SECTOR_PRI:
             with self.db.get_connection() as conn:
                 cur = conn.execute(
                     """
-                    SELECT close FROM index_daily 
-                    WHERE index_name = ? AND index_type = 'PRI' AND trading_date <= ? 
-                    ORDER BY trading_date DESC LIMIT 2
+                    SELECT s.trading_date, s.close AS sec_close, m.close AS mkt_close
+                    FROM index_daily s
+                    JOIN index_daily m
+                      ON m.trading_date = s.trading_date
+                     AND m.index_name = 'NIFTY 50'
+                     AND m.index_type = 'PRI'
+                    WHERE s.index_name = ? AND s.index_type = 'PRI' AND s.trading_date <= ?
+                    ORDER BY s.trading_date DESC LIMIT 61
                     """,
                     (b_name, trading_date)
                 )
                 s_rows = cur.fetchall()
-                if len(s_rows) >= 2 and float(s_rows[1][0]) > 0:
-                    sector_return = (float(s_rows[0][0]) - float(s_rows[1][0])) / float(s_rows[1][0])
+                if len(s_rows) >= 2 and float(s_rows[1][1]) > 0:
+                    sector_return = (float(s_rows[0][1]) - float(s_rows[1][1])) / float(s_rows[1][1])
+                    if len(s_rows) >= 21:
+                        # Compute OLS beta of sector index against NIFTY 50 over trailing sessions
+                        # so sector orthogonalization removes actual market beta (preventing double-counting).
+                        ordered = list(reversed(s_rows))
+                        sec_r = [
+                            (float(ordered[i][1]) - float(ordered[i - 1][1])) / float(ordered[i - 1][1])
+                            for i in range(1, len(ordered))
+                            if float(ordered[i - 1][1]) > 0 and float(ordered[i - 1][2]) > 0
+                        ]
+                        mkt_r = [
+                            (float(ordered[i][2]) - float(ordered[i - 1][2])) / float(ordered[i - 1][2])
+                            for i in range(1, len(ordered))
+                            if float(ordered[i - 1][1]) > 0 and float(ordered[i - 1][2]) > 0
+                        ]
+                        if len(sec_r) >= 20:
+                            m_s = sum(sec_r) / len(sec_r)
+                            m_m = sum(mkt_r) / len(mkt_r)
+                            var_m = sum((x - m_m) ** 2 for x in mkt_r)
+                            if var_m > 1e-12:
+                                cov_sm = sum((x - m_s) * (y - m_m) for x, y in zip(sec_r, mkt_r))
+                                beta_sector_vs_nifty = max(0.0, min(3.0, cov_sm / var_m))
                 else:
                     sector_return = market_return
         elif b_type == SectorBenchmarkType.SYNTHETIC_PEER_BASKET and cand_peers:
@@ -284,8 +311,9 @@ class MovementAttributionEngine:
         else:
             sector_return = market_return
 
-        # Orthogonalize Sector Return against Market Return so Market Beta is not double-counted
-        sector_perp_return = sector_return - market_return
+        # Orthogonalize Sector Return against Market Return using OLS sector-vs-Nifty beta
+        # so Market Beta is never double-counted (or under-subtracted) when sector beta != 1.0
+        sector_perp_return = sector_return - (beta_sector_vs_nifty * market_return)
         sector_component = round(beta_sector * sector_perp_return, 6)
 
         # 4. Expected Return & Idiosyncratic Residual

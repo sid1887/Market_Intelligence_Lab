@@ -248,8 +248,15 @@ NSE_HOLIDAYS: Dict[str, str] = {
     "2026-12-25": "Christmas"
 }
 
-# Special exchange trading sessions (Diwali Muhurat Trading & Union Budget weekend sessions)
+# Special exchange trading sessions (Diwali Muhurat Trading, Union Budget & NSE live-DR weekend sessions)
 SPECIAL_TRADING_SESSIONS: Dict[str, str] = {
+    "2015-02-28": "Special Weekend Session (Union Budget)",
+    "2016-10-30": "Special Session (Diwali Muhurat Trading)",
+    "2019-10-27": "Special Session (Diwali Muhurat Trading)",
+    "2020-11-14": "Special Session (Diwali Muhurat Trading)",
+    "2023-11-12": "Special Session (Diwali Muhurat Trading)",
+    "2024-03-02": "Special Weekend Session (NSE Live DR)",
+    "2024-05-18": "Special Weekend Session (NSE Live DR)",
     "2024-11-01": "Special Session (Diwali Muhurat Trading)",
     "2025-02-01": "Special Weekend Session (Union Budget)",
     "2025-10-21": "Special Session (Diwali Muhurat Trading)",
