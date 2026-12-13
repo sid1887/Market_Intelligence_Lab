@@ -38,6 +38,51 @@ FLAT_SELL_DP_CHARGE = ANGEL_ONE_DP_CHARGE  # Exact Angel One DP charge (₹23.60
 RISK_FREE_RATE_ANNUAL = 0.065         # 6.50% Indian 91-Day T-Bill baseline
 
 
+def load_ca_split_map(conn: Any, start_date: str, end_date: str) -> Dict[Tuple[str, str], float]:
+    """
+    Loads deduplicated SPLIT/BONUS multipliers for [start_date, end_date].
+    Fails closed if the query fails or any applied record has a malformed/nonpositive multiplier.
+    """
+    ca_split_map: Dict[Tuple[str, str], float] = {}
+    try:
+        ca_rows = conn.execute(
+            """
+            SELECT symbol, ex_date, UPPER(action_type) AS act_type, split_multiplier
+            FROM corporate_action_adjustments
+            WHERE ex_date >= ? AND ex_date <= ?
+              AND COALESCE(is_applied, 1) = 1
+              AND UPPER(action_type) IN ('SPLIT', 'BONUS')
+            ORDER BY created_at DESC
+            """,
+            (start_date, end_date),
+        ).fetchall()
+    except Exception as ca_err:
+        raise RuntimeError(f"Corporate action adjustment lookup failed: {ca_err}") from ca_err
+
+    seen_ca: set = set()
+    for ca_r in ca_rows:
+        sym_ca = str(ca_r[0])
+        ex_d = str(ca_r[1])
+        act_t = str(ca_r[2])
+        raw_mult = ca_r[3]
+        try:
+            mult = float(raw_mult) if raw_mult is not None else float("nan")
+        except (TypeError, ValueError) as conv_err:
+            raise RuntimeError(
+                f"Malformed applied corporate action multiplier for {sym_ca} on {ex_d}: {raw_mult!r}"
+            ) from conv_err
+        if not math.isfinite(mult) or mult <= 0.0:
+            raise RuntimeError(
+                f"Malformed applied corporate action multiplier for {sym_ca} on {ex_d}: {raw_mult!r}"
+            )
+        ca_key = (sym_ca, ex_d, act_t)
+        if ca_key in seen_ca:
+            continue
+        seen_ca.add(ca_key)
+        ca_split_map[(sym_ca, ex_d)] = ca_split_map.get((sym_ca, ex_d), 1.0) * mult
+    return ca_split_map
+
+
 def apply_ex_date_corporate_action(
     sym: str,
     date_str: str,
@@ -49,9 +94,14 @@ def apply_ex_date_corporate_action(
 ) -> float:
     """
     Applies a combined SPLIT/BONUS multiplier on ex_date, crediting cash-in-lieu for
-    fractional entitlements and failing closed if fractional shares lack a valid reference price.
+    fractional entitlements and failing closed if fractional shares lack a valid reference price
+    or if ca_mult is malformed/nonpositive.
     """
-    if sym not in holdings or not ca_mult or ca_mult <= 0 or abs(ca_mult - 1.0) <= 1e-9:
+    if sym not in holdings:
+        return cash
+    if ca_mult is None or not math.isfinite(ca_mult) or ca_mult <= 0.0:
+        raise RuntimeError(f"Malformed corporate action multiplier for {sym} on {date_str}: {ca_mult!r}")
+    if abs(ca_mult - 1.0) <= 1e-9:
         return cash
     exact_qty = holdings[sym] / ca_mult
     new_qty = math.floor(exact_qty + 1e-9)
@@ -397,31 +447,7 @@ class PortfolioBacktester:
                     open_price_map[(sym, d_val)] = o
 
             # 2a. Pre-cache deduplicated SPLIT/BONUS corporate action multipliers for share adjustments on ex_date
-            ca_split_map: Dict[Tuple[str, str], float] = {}
-            try:
-                ca_rows = conn.execute(
-                    """
-                    SELECT symbol, ex_date, UPPER(action_type) AS act_type, split_multiplier
-                    FROM corporate_action_adjustments
-                    WHERE ex_date >= ? AND ex_date <= ?
-                      AND COALESCE(is_applied, 1) = 1
-                      AND UPPER(action_type) IN ('SPLIT', 'BONUS')
-                      AND split_multiplier IS NOT NULL AND split_multiplier > 0
-                    ORDER BY created_at DESC
-                    """,
-                    (trading_dates[0], trading_dates[-1]),
-                ).fetchall()
-                seen_ca: set = set()
-                for ca_r in ca_rows:
-                    ca_key = (str(ca_r[0]), str(ca_r[1]), str(ca_r[2]))
-                    if ca_key in seen_ca:
-                        continue
-                    seen_ca.add(ca_key)
-                    mult = float(ca_r[3])
-                    prev_m = ca_split_map.get((str(ca_r[0]), str(ca_r[1])), 1.0)
-                    ca_split_map[(str(ca_r[0]), str(ca_r[1]))] = prev_m * mult
-            except Exception as ca_err:
-                raise RuntimeError(f"Corporate action adjustment lookup failed: {ca_err}") from ca_err
+            ca_split_map = load_ca_split_map(conn, trading_dates[0], trading_dates[-1])
 
         # 2b. Pre-cache universe market breadth: trading_date -> breadth float [0.0, 1.0]
         breadth_map: Dict[str, float] = {}
@@ -478,9 +504,7 @@ class PortfolioBacktester:
             for sym in list(holdings.keys()):
                 ca_mult = ca_split_map.get((sym, date_str))
                 if ca_mult and ca_mult > 0 and abs(ca_mult - 1.0) > 1e-9:
-                    ref_p = open_price_map.get((sym, date_str)) or price_map.get((sym, date_str)) or (
-                        last_known_close.get(sym, 0.0) * ca_mult if sym in last_known_close else 0.0
-                    )
+                    ref_p = open_price_map.get((sym, date_str)) or price_map.get((sym, date_str)) or 0.0
                     cash = apply_ex_date_corporate_action(sym, date_str, holdings, cash, ca_mult, ref_p, last_known_close)
 
             # 5a. Execute any pending rebalance queued at EOD t-1 strictly at Session t Open prices (no close/stale fallback)

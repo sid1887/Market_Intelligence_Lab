@@ -260,9 +260,7 @@ class NewsSentimentDaemon:
 
         # Bulk write records to stock_news_articles in WAL mode
         if all_articles:
-            with self.db.get_connection() as conn:
-                conn.execute("PRAGMA journal_mode = WAL;")
-                conn.execute("PRAGMA synchronous = NORMAL;")
+            with self.db.write_transaction() as conn:
                 records_to_insert = [
                     (
                         a["article_id"], a["symbol"], a["published_at"], a["title"],
@@ -277,7 +275,6 @@ class NewsSentimentDaemon:
                         sentiment_score, sentiment_label, matched_keywords_json, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, records_to_insert)
-                conn.commit()
 
         elapsed = round(asyncio.get_event_loop().time() - t0, 3)
         logger.info(f"Async news ingestion completed: {len(all_articles)} articles ingested in {elapsed}s.")

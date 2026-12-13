@@ -209,31 +209,8 @@ class BacktestEngine:
                     "close": float(r[3]) if r[3] is not None else 0.0,
                 }
 
-            ca_split_map: Dict[Tuple[str, str], float] = {}
-            try:
-                ca_rows = conn.execute(
-                    """
-                    SELECT symbol, ex_date, UPPER(action_type) AS act_type, split_multiplier
-                    FROM corporate_action_adjustments
-                    WHERE ex_date >= ? AND ex_date <= ?
-                      AND COALESCE(is_applied, 1) = 1
-                      AND UPPER(action_type) IN ('SPLIT', 'BONUS')
-                      AND split_multiplier IS NOT NULL AND split_multiplier > 0
-                    ORDER BY created_at DESC
-                    """,
-                    (trading_dates[0], trading_dates[-1]),
-                ).fetchall()
-                seen_ca: set = set()
-                for ca_r in ca_rows:
-                    ca_key = (str(ca_r[0]), str(ca_r[1]), str(ca_r[2]))
-                    if ca_key in seen_ca:
-                        continue
-                    seen_ca.add(ca_key)
-                    mult = float(ca_r[3])
-                    prev_m = ca_split_map.get((str(ca_r[0]), str(ca_r[1])), 1.0)
-                    ca_split_map[(str(ca_r[0]), str(ca_r[1]))] = prev_m * mult
-            except Exception as ca_err:
-                raise RuntimeError(f"Corporate action adjustment lookup failed: {ca_err}") from ca_err
+            from src.quant.portfolio_backtester import load_ca_split_map
+            ca_split_map = load_ca_split_map(conn, trading_dates[0], trading_dates[-1])
 
         # 3. Portfolio State
         cash = float(initial_capital)
@@ -258,9 +235,7 @@ class BacktestEngine:
                 ca_mult = ca_split_map.get((sym, date))
                 if ca_mult and ca_mult > 0 and abs(ca_mult - 1.0) > 1e-9:
                     p_info = price_map.get((sym, date)) or {}
-                    ref_p = p_info.get("open") or p_info.get("close") or (
-                        last_known_close.get(sym, 0.0) * ca_mult if sym in last_known_close else 0.0
-                    )
+                    ref_p = p_info.get("open") or p_info.get("close") or 0.0
                     cash = apply_ex_date_corporate_action(sym, date, holdings, cash, ca_mult, ref_p, last_known_close)
 
             # Execute previously queued rebalance strictly at TODAY'S (T+1) open prices (no close/stale fallback)

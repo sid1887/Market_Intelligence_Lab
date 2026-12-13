@@ -59,9 +59,14 @@ def _get_db():
     return DatabaseManager(DB_PATH).get_connection()
 
 
+def _write_tx():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    return DatabaseManager(DB_PATH).write_transaction()
+
+
 def init_catalyst_tables():
     """Initializes the market_catalysts table in SQLite."""
-    with _get_db() as conn:
+    with _write_tx() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS market_catalysts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -483,7 +488,7 @@ class CausalCatalystEngine:
 
         # Persist event to SQLite
         now_iso = now.isoformat()
-        with _get_db() as conn:
+        with _write_tx() as conn:
             cur = conn.execute("""
                 INSERT INTO market_catalysts (
                     symbol, company_name, sector, move_pct, rvol, classification,

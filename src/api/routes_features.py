@@ -62,7 +62,7 @@ async def create_alert_rule(payload: Dict[str, Any] = Body(...)) -> Dict[str, An
     symbol = str(payload["symbol"]).strip().upper() if payload.get("symbol") else None
     cond_json = json.dumps(payload.get("condition") or {})
     cooldown = int(payload.get("cooldown_minutes") or 60)
-    with db.get_connection() as conn:
+    with db.write_transaction() as conn:
         conn.execute(
             """
             INSERT OR REPLACE INTO alert_rules (rule_id, symbol, rule_name, condition_json, cooldown_minutes, is_active)
@@ -70,14 +70,13 @@ async def create_alert_rule(payload: Dict[str, Any] = Body(...)) -> Dict[str, An
             """,
             (rule_id, symbol, rule_name, cond_json, cooldown),
         )
-        conn.commit()
     return {"status": "CREATED", "rule_id": rule_id}
 
 
 @router.post("/alerts/evaluate", dependencies=[Depends(verify_ui_session_or_api_key)])
 async def trigger_alert_evaluation() -> Dict[str, Any]:
     db = _get_db()
-    with db.get_connection() as conn:
+    with db.write_transaction() as conn:
         return evaluate_alert_rules(conn)
 
 
@@ -111,7 +110,7 @@ async def save_screener_preset(payload: Dict[str, Any] = Body(...)) -> Dict[str,
     desc = str(payload.get("description") or "").strip()
     ast_json = json.dumps(payload.get("predicate_ast") or {})
     sorts_json = json.dumps(payload.get("sorts") or [])
-    with db.get_connection() as conn:
+    with db.write_transaction() as conn:
         conn.execute(
             """
             INSERT OR REPLACE INTO saved_screener_presets (
@@ -120,7 +119,6 @@ async def save_screener_preset(payload: Dict[str, Any] = Body(...)) -> Dict[str,
             """,
             (preset_id, name, desc, ast_json, sorts_json),
         )
-        conn.commit()
     return {"status": "SAVED", "preset_id": preset_id}
 
 

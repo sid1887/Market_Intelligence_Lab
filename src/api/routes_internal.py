@@ -329,7 +329,7 @@ def sync_internal_state_endpoint(
     new_catalyst_records = []
     if payload.catalysts:
         try:
-            with db.get_connection() as conn:
+            with db.write_transaction() as conn:
                 existing_catalysts = {
                     (str(r[0]), str(r[1]), str(r[2]))
                     for r in conn.execute("""
@@ -739,14 +739,13 @@ def sync_internal_state_endpoint(
                 or payload.tournament_summary.get("champion_id")
             )
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with db.get_connection() as conn:
+        with db.write_transaction() as conn:
             conn.execute("""
                 UPDATE supervisor_state
                 SET active_model_id = COALESCE(?, active_model_id),
                     updated_at = ?
                 WHERE singleton_id = 1
             """, (champion_id, now_iso))
-            conn.commit()
     except Exception as se:
         logger.warning(f"[INTERNAL-SYNC] Supervisor state synchronization warning: {se}")
 

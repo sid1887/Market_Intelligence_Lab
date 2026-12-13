@@ -3456,3 +3456,94 @@ def test_workstream_a03_factor_pit_a07_corwin_schultz_and_a10_adj_close_forecast
         rebalance_frequency="MONTHLY", top_n=5, initial_capital=4000.0, slippage_bps=0.0, save_to_db=False,
     )
     assert len(be_rev["equity_curve"]) >= 4
+
+
+def test_workstream_a09_engines_fail_closed_on_missing_ca_ref_price_and_malformed_multiplier(tmp_path):
+    """Both PortfolioBacktester and BacktestEngine fail closed on missing ex_date ref price and malformed CA multipliers."""
+    import pytest
+    from src.quant.portfolio_backtester import PortfolioBacktester
+    from src.quant.backtest_engine import BacktestEngine
+
+    db = DatabaseManager(str(tmp_path / "a09_fail_closed.db"))
+    with db.write_transaction() as conn:
+        for sym, name, isin in [("REVX", "RevX Ltd", "INE000REVX01"), ("ANCHOR", "Anchor Ltd", "INE000ANCH01")]:
+            conn.execute(
+                "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+                "VALUES (?, ?, ?, 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-12')",
+                (sym, name, isin),
+            )
+        # ANCHOR provides valid trading dates across all 6 sessions with lower score than REVX
+        for d in ["2026-01-12", "2026-01-13", "2026-01-14", "2026-01-15", "2026-01-16", "2026-01-19"]:
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('ANCHOR', ?, 'EQ', 100.0, 101.0, 99.0, 100.0, 100.0, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d,),
+            )
+            if d >= "2026-01-14":
+                conn.execute(
+                    "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, rsi_14, is_orphaned) "
+                    "VALUES ('ANCHOR', ?, 100.0, 30.0, 0)",
+                    (d,),
+                )
+        # REVX trades on 2026-01-12 (signal) and 2026-01-13 (T+1 buy at 5000.0), then has NO valid ex_date price on 2026-01-14!
+        for d, o, c in [("2026-01-12", 5000.0, 5000.0), ("2026-01-13", 5000.0, 5000.0)]:
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('REVX', ?, 'EQ', ?, ?, ?, ?, ?, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, o, c + 1.0, o - 1.0, c, c),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, rsi_14, sma_200, roe_pct, debt_to_equity, is_orphaned) "
+                "VALUES ('REVX', ?, ?, 90.0, 4000.0, 20.0, 0.1, 0)",
+                (d, c),
+            )
+        conn.execute(
+            "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+            "VALUES ('ca_missing_px', 'REVX', '2026-01-14', 'SPLIT', 1.0, 10.0, 10.0, 1, 'NSE', '2026-01-14T00:00:00Z')"
+        )
+
+    with pytest.raises(RuntimeError, match="Unresolved fractional corporate-action entitlement"):
+        PortfolioBacktester(db_manager=db).run_backtest(
+            start_date="2026-01-12", end_date="2026-01-19", top_n=1, rebalance_cadence=10,
+            initial_capital=7500.0, apply_friction=False, enable_dynamic_cash=False, cash_hurdle_rate=0.0,
+        )
+
+    with pytest.raises(RuntimeError, match="Unresolved fractional corporate-action entitlement"):
+        BacktestEngine(db_manager=db).run_backtest(
+            strategy_name="MOMENTUM_QUALITY", start_date="2026-01-12", end_date="2026-01-19",
+            rebalance_frequency="MONTHLY", top_n=1, initial_capital=7500.0, slippage_bps=0.0, save_to_db=False,
+        )
+
+    # Malformed applied CA multiplier (<= 0 or None) must fail closed in both engines, never silently skipped
+    from src.quant.portfolio_backtester import apply_ex_date_corporate_action
+    with pytest.raises(RuntimeError, match="Malformed corporate action multiplier"):
+        apply_ex_date_corporate_action("REVX", "2026-01-14", {"REVX": 1}, 2500.0, None, 100.0, {})
+
+    for bad_mult in (0.0, -2.0):
+        with db.write_transaction() as conn:
+            conn.execute("DELETE FROM corporate_action_adjustments")
+            conn.execute(
+                "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+                "VALUES ('ca_bad', 'REVX', '2026-01-14', 'SPLIT', 1.0, 1.0, ?, 1, 'NSE', '2026-01-14T00:00:00Z')",
+                (bad_mult,),
+            )
+        with pytest.raises(RuntimeError, match="Malformed applied corporate action multiplier"):
+            PortfolioBacktester(db_manager=db).run_backtest(
+                start_date="2026-01-12", end_date="2026-01-19", top_n=1, rebalance_cadence=10,
+                initial_capital=7500.0, apply_friction=False, enable_dynamic_cash=False, cash_hurdle_rate=0.0,
+            )
+        with pytest.raises(RuntimeError, match="Malformed applied corporate action multiplier"):
+            BacktestEngine(db_manager=db).run_backtest(
+                strategy_name="MOMENTUM_QUALITY", start_date="2026-01-12", end_date="2026-01-19",
+                rebalance_frequency="MONTHLY", top_n=1, initial_capital=7500.0, slippage_bps=0.0, save_to_db=False,
+            )

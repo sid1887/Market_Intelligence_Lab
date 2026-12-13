@@ -114,7 +114,7 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
         latest_date = df.index[-1].strftime("%Y-%m-%d")
 
         try:
-            with DatabaseManager(DATABASE_PATH).get_connection() as write_conn:
+            with DatabaseManager(DATABASE_PATH).write_transaction() as write_conn:
                 upsert_ohlcv_records(write_conn, insert_rows, default_source="YFINANCE_DYNAMIC_BACKFILL", auto_adjust=False)
 
                 write_conn.execute("""
@@ -130,7 +130,6 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
                         sma_200=excluded.sma_200,
                         updated_at=excluded.updated_at
                 """, (sym, latest_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, now_iso))
-                write_conn.commit()
                 logger.info(f"Persisted on-demand 1y backfill for {sym} ({len(insert_rows)} candles).")
         except Exception as write_err:
             logger.warning(f"Failed to persist on-demand backfill to SQLite for {sym}: {write_err}")
@@ -1735,7 +1734,7 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                 factor_updates.append((sym, str(dates[-1]), ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, now_iso))
 
             if factor_updates:
-                with manager.db.get_connection() as conn:
+                with manager.db.write_transaction() as conn:
                     conn.executemany("""
                         INSERT INTO quant_factors_daily (
                             symbol, trading_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, updated_at
@@ -1749,7 +1748,6 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                             sma_200=excluded.sma_200,
                             updated_at=excluded.updated_at
                     """, factor_updates)
-                    conn.commit()
                 logger.info(f"[CLOUD-INGEST] Fast vectorized factors refreshed for {len(factor_updates)} symbols.")
                 sys.stdout.flush()
         except Exception as fe:

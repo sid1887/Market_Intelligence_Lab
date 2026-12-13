@@ -47,14 +47,11 @@ def get_db_connection():
 
 def get_write_db_connection():
     """
-    Dependency that provides a safe writable SQLite connection configured for WAL mode.
+    Dependency that provides a serialized, write-locked SQLite transaction connection.
     """
     db_mgr = get_database_manager()
-    conn = db_mgr.get_connection()
-    try:
+    with db_mgr.write_transaction() as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 def safe_float(val: Any, precision: Optional[int] = None) -> Optional[float]:
