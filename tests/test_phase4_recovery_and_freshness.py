@@ -4085,3 +4085,33 @@ def test_workstream_c01_tradebook_and_data_multi_step_rollback(tmp_path):
     with db.get_readonly_connection() as conn:
         rel_cnt = conn.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'RELIANCE' AND trading_date = '2026-11-21'").fetchone()[0]
     assert rel_cnt == 1
+
+
+def test_workstream_a08_conformal_session_level_grouping():
+    """Verify A-08 calibrate_regime_conformal_cell groups decay weights and OOS tail evaluation by unique trading session."""
+    import numpy as np
+    import pandas as pd
+    from src.quant.conformal_cones import calibrate_regime_conformal_cell
+
+    sessions = [d.strftime("%Y-%m-%d") for d in pd.date_range("2026-01-01", periods=40, freq="B")]
+    # 10 stocks per session = 400 rows; sessions 0..29 have score=0.5, sessions 30..39 (10 sessions = eval_sessions) have score=2.0
+    dates_list = []
+    res_list = []
+    for s_i, d_str in enumerate(sessions):
+        for _ in range(10):
+            dates_list.append(d_str)
+            res_list.append(0.5 if s_i < 30 else 2.0)
+
+    cell = calibrate_regime_conformal_cell(
+        residuals=np.array(res_list),
+        sigmas=np.ones(len(res_list)),
+        decay_lambda=0.996,
+        rolling_window=60,
+        trading_dates=np.array(dates_list),
+    )
+    assert cell["sample_count"] == 400
+    assert cell["session_count"] == 40
+    # Prefix is strictly sessions 0..29 (all 0.5); tail is strictly sessions 30..39 (all 2.0) -> 0.0 coverage -> drift triggered!
+    assert cell["rolling_60_coverage_80"] == 0.0
+    assert cell["drift_flag"] == "CONFORMAL_COVERAGE_DRIFT"
+    assert cell["q_95"] >= cell["q_80"] * 1.15

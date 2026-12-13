@@ -83,10 +83,14 @@ def calibrate_regime_conformal_cell(
     sigmas: np.ndarray,
     decay_lambda: float = 0.996,
     rolling_window: int = 60,
+    trading_dates: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
     Calibrates (q_80, q_95) and rolling 60-session empirical coverage for a single
     (regime, horizon) calibration sample sequence ordered chronologically.
+    When trading_dates is provided, groups weights and rolling OOS evaluation strictly
+    by unique trading session so cross-sectional panels do not decay within-day or leak
+    same-session outcomes between prefix and tail.
     """
     res = np.asarray(residuals, dtype=np.float64)
     sig = np.maximum(np.asarray(sigmas, dtype=np.float64), EPSILON_SIGMA)
@@ -96,6 +100,7 @@ def calibrate_regime_conformal_cell(
     if n < 20:
         return {
             "sample_count": int(n),
+            "session_count": int(len(np.unique(trading_dates))) if trading_dates is not None and n > 0 else int(n),
             "q_80": 1.35,
             "q_95": 2.15,
             "raw_q_80": 1.35,
@@ -106,29 +111,66 @@ def calibrate_regime_conformal_cell(
             "drift_widening_factor": 1.0,
         }
 
-    # Exponentially decayed weights favoring recent observations
-    exponents = np.arange(n - 1, -1, -1, dtype=np.float64)
-    weights = np.power(decay_lambda, exponents)
-    weights /= np.sum(weights)
+    if trading_dates is not None and len(trading_dates) == n:
+        dates_arr = np.asarray(trading_dates, dtype=str)
+        _, s_idx = np.unique(dates_arr, return_inverse=True)
+        n_sessions = int(s_idx.max()) + 1
+        session_counts = np.maximum(np.bincount(s_idx), 1).astype(np.float64)
+        session_exponents = (n_sessions - 1 - s_idx).astype(np.float64)
+        weights = np.power(decay_lambda, session_exponents) / session_counts[s_idx]
+        weights /= np.sum(weights)
 
-    raw_q80 = weighted_conformal_quantile(scores, weights, alpha=0.20)
-    raw_q95 = max(weighted_conformal_quantile(scores, weights, alpha=0.05), raw_q80 * 1.15)
+        raw_q80 = weighted_conformal_quantile(scores, weights, alpha=0.20)
+        raw_q95 = max(weighted_conformal_quantile(scores, weights, alpha=0.05), raw_q80 * 1.15)
 
-    # Evaluate rolling 60-session out-of-sample empirical coverage on tail using causal prefix quantile
-    eval_n = min(rolling_window, max(10, n // 4))
-    prefix_end = n - eval_n
-    if prefix_end >= 20:
-        pref_scores = scores[:prefix_end]
-        pref_exp = np.arange(prefix_end - 1, -1, -1, dtype=np.float64)
-        pref_w = np.power(decay_lambda, pref_exp)
-        pref_w /= np.sum(pref_w)
-        eval_q80 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.20)
-        eval_q95 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.05)
+        if n_sessions >= 25:
+            eval_sessions = min(rolling_window, max(10, n_sessions // 4))
+            cutoff_session = n_sessions - eval_sessions
+            prefix_mask = s_idx < cutoff_session
+            tail_mask = s_idx >= cutoff_session
+            if int(np.sum(prefix_mask)) >= 20 and int(np.sum(tail_mask)) >= 1:
+                pref_scores = scores[prefix_mask]
+                pref_s = s_idx[prefix_mask]
+                pref_counts = np.maximum(np.bincount(pref_s), 1).astype(np.float64)
+                pref_exp = ((cutoff_session - 1) - pref_s).astype(np.float64)
+                pref_w = np.power(decay_lambda, pref_exp) / pref_counts[pref_s]
+                pref_w /= np.sum(pref_w)
+                eval_q80 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.20)
+                eval_q95 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.05)
+            else:
+                eval_q80 = raw_q80
+                eval_q95 = raw_q95
+            tail_scores = scores[tail_mask]
+        else:
+            eval_q80 = raw_q80
+            eval_q95 = raw_q95
+            tail_scores = scores
     else:
-        eval_q80 = raw_q80
-        eval_q95 = raw_q95
+        n_sessions = int(n)
+        # Exponentially decayed weights favoring recent observations
+        exponents = np.arange(n - 1, -1, -1, dtype=np.float64)
+        weights = np.power(decay_lambda, exponents)
+        weights /= np.sum(weights)
 
-    tail_scores = scores[-eval_n:]
+        raw_q80 = weighted_conformal_quantile(scores, weights, alpha=0.20)
+        raw_q95 = max(weighted_conformal_quantile(scores, weights, alpha=0.05), raw_q80 * 1.15)
+
+        # Evaluate rolling 60-session out-of-sample empirical coverage on tail using causal prefix quantile
+        eval_n = min(rolling_window, max(10, n // 4))
+        prefix_end = n - eval_n
+        if prefix_end >= 20:
+            pref_scores = scores[:prefix_end]
+            pref_exp = np.arange(prefix_end - 1, -1, -1, dtype=np.float64)
+            pref_w = np.power(decay_lambda, pref_exp)
+            pref_w /= np.sum(pref_w)
+            eval_q80 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.20)
+            eval_q95 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.05)
+        else:
+            eval_q80 = raw_q80
+            eval_q95 = raw_q95
+
+        tail_scores = scores[-eval_n:]
+
     cov_80 = float(np.mean(tail_scores <= eval_q80))
     cov_95 = float(np.mean(tail_scores <= eval_q95))
 
@@ -143,6 +185,7 @@ def calibrate_regime_conformal_cell(
 
     return {
         "sample_count": int(n),
+        "session_count": int(n_sessions),
         "q_80": adj_q80,
         "q_95": adj_q95,
         "raw_q_80": round(raw_q80, 4),
@@ -193,10 +236,10 @@ def calibrate_and_export_conformal_cones(
             logger.warning(f"MILZ load fallback to SQLite for conformal calibration: {e}")
 
     if panel.empty:
-        import sqlite3
         from src.data.price_policy import sql_verified_research_filter
+        from src.storage.database import DatabaseManager
         tr_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
-        with sqlite3.connect(db_path) as conn:
+        with DatabaseManager(db_path).get_readonly_connection() as conn:
             panel = pd.read_sql_query(
                 f"""
                 SELECT symbol, trading_date, close
@@ -248,6 +291,7 @@ def calibrate_and_export_conformal_cones(
                 residuals=r_sub["residual"].to_numpy(),
                 sigmas=r_sub["sigma_hat"].to_numpy(),
                 decay_lambda=decay_lambda,
+                trading_dates=r_sub["trading_date"].to_numpy(),
             )
             quantiles_matrix[r][f"{h}D"] = cell
             if cell["drift_flag"] == "CONFORMAL_COVERAGE_DRIFT":
