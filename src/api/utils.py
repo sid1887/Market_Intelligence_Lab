@@ -40,29 +40,12 @@ def get_db_connection():
     Dependency that provides a safe read-only SQLite connection configured for concurrent WAL reads.
     Uses check_same_thread=False because FastAPI may enter, execute, and exit generator dependencies
     across different anyio worker threads sequentially within one request lifecycle.
+    All API write paths must use DatabaseManager.write_transaction() inside synchronous handlers.
     """
     db_mgr = get_database_manager()
     conn = db_mgr.get_readonly_connection(check_same_thread=False)
     try:
         yield conn
-    finally:
-        conn.close()
-
-
-def get_write_db_connection():
-    """
-    Dependency that provides a writable SQLite connection safe across FastAPI worker-thread transitions.
-    """
-    db_mgr = get_database_manager()
-    conn = db_mgr.get_connection(check_same_thread=False)
-    try:
-        yield conn
-        if conn.in_transaction:
-            conn.commit()
-    except Exception:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
     finally:
         conn.close()
 

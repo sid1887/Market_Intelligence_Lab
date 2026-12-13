@@ -3882,3 +3882,122 @@ def test_render_log_bugs_sqlite_cross_thread_bundle_prefix_sync_and_yfinance(tmp
     with db.get_readonly_connection() as conn:
         drona_cnt = conn.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'DRONACHRYA'").fetchone()[0]
     assert drona_cnt == 0
+
+
+def test_screener_cache_generation_race_and_cloud_ingest_final_statuses(tmp_path, monkeypatch):
+    """Verify screener rebuild cannot publish stale cache after invalidate_screener_cache(), and cloud_ingest preserves final status/errors/RSS halt."""
+    import threading
+    import pandas as pd
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
+
+    db_path = tmp_path / "race_and_ingest.db"
+    db = DatabaseManager(str(db_path))
+    with db.write_transaction() as conn:
+        for sym in ("ITC", "TCS"):
+            conn.execute(
+                "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+                "VALUES (?, ?, ?, 'IT', 'IT', 'Tech', 1, 'EQ', '2026-12-11')",
+                (sym, sym, f"INE000{sym}01"),
+            )
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES (?, '2026-12-11', 'EQ', 100.0, 102.0, 99.0, 101.0, 101.0, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (sym,),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, rsi_14, is_orphaned) "
+                "VALUES (?, '2026-12-11', 101.0, 50.0, 0)",
+                (sym,),
+            )
+
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(api_utils, "_DB_MANAGER_SINGLETON", db)
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(routes_market, "DATABASE_PATH", str(db_path))
+
+    # 1. Screener generation race: pause rebuild mid-flight, invalidate cache, resume, prove stale snapshot is NOT published
+    api_main.invalidate_screener_cache()
+    entered_build = threading.Event()
+    allow_finish = threading.Event()
+
+    def _paused_screen(self, *args, **kwargs):
+        entered_build.set()
+        assert allow_finish.wait(timeout=5.0)
+        return pd.DataFrame([{"symbol": "ITC", "close": 101.0, "composite_score": 50.0, "trading_date": "2026-12-11"}])
+
+    monkeypatch.setattr(api_main.FactorScreener, "screen", _paused_screen)
+    client = TestClient(api_main.app)
+    resp_holder: dict = {}
+
+    def _run_screener():
+        resp_holder["resp"] = client.get("/api/v1/screener?mode=common_session&limit=100")
+
+    t_build = threading.Thread(target=_run_screener)
+    t_build.start()
+    assert entered_build.wait(timeout=5.0)
+    # Invalidate while rebuild is in-flight
+    api_main.invalidate_screener_cache()
+    gen_after_inv = api_main._screener_cache_generation
+    allow_finish.set()
+    t_build.join(timeout=5.0)
+    assert resp_holder["resp"].status_code == 200
+    assert api_main._screener_cache_generation == gen_after_inv
+    assert api_main._screener_snapshot_cache is None  # Stale rebuild did NOT publish into shared cache
+
+    # 2. Cloud ingest final status: full success, partial provider error, factor-refresh error, RSS early-stop
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_PAT", raising=False)
+    monkeypatch.setattr("src.tasks.catalyst_engine.catalyst_engine.run_intraday_scan", lambda **kwargs: None)
+
+    # 2a. Full success
+    monkeypatch.setattr(
+        "src.data.universe_expander.ingest_symbols_parallel",
+        lambda db_m, chunk, **kw: {"status": "SUCCESS", "bars_inserted": len(chunk), "symbols_processed": len(chunk), "unavailable_symbols": [], "provider_errors": []},
+    )
+    routes_market.run_cloud_safe_ingestion(target_symbols=["ITC", "TCS"])
+    assert routes_market._CLOUD_INGEST_STATUS["status"] == "completed"
+    assert routes_market._CLOUD_INGEST_STATUS["requested_count"] == 2
+    assert routes_market._CLOUD_INGEST_STATUS["fetched_count"] == 2
+    assert routes_market._CLOUD_INGEST_STATUS["unavailable_count"] == 0
+    assert routes_market._CLOUD_INGEST_STATUS["failed_count"] == 0
+
+    # 2b. Partial provider failure (429 + unavailable symbol) preserved in final status
+    monkeypatch.setattr(
+        "src.data.universe_expander.ingest_symbols_parallel",
+        lambda db_m, chunk, **kw: {
+            "status": "PARTIAL_VENDOR_FAILURE",
+            "bars_inserted": 1,
+            "symbols_processed": 1,
+            "unavailable_symbols": ["DRONACHRYA"],
+            "provider_errors": ["YFINANCE_429_RATE_LIMIT: 429 Too Many Requests"],
+        },
+    )
+    routes_market.run_cloud_safe_ingestion(target_symbols=["ITC", "DRONACHRYA"])
+    assert routes_market._CLOUD_INGEST_STATUS["status"] == "partial"
+    assert routes_market._CLOUD_INGEST_STATUS["stage"] == "COMPLETED_WITH_ERRORS"
+    assert routes_market._CLOUD_INGEST_STATUS["unavailable_symbols"] == ["DRONACHRYA"]
+    assert any("YFINANCE_429_RATE_LIMIT" in e for e in routes_market._CLOUD_INGEST_STATUS["provider_errors"])
+
+    # 2c. Factor-refresh error preserved in final status
+    monkeypatch.setattr(
+        "src.data.universe_expander.ingest_symbols_parallel",
+        lambda db_m, chunk, **kw: {"status": "SUCCESS", "bars_inserted": 1, "symbols_processed": 1, "unavailable_symbols": [], "provider_errors": []},
+    )
+    monkeypatch.setattr(pd, "read_sql_query", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("factor SQL failure")))
+    routes_market.run_cloud_safe_ingestion(target_symbols=["ITC"])
+    assert routes_market._CLOUD_INGEST_STATUS["status"] == "partial"
+    assert "factor SQL failure" in (routes_market._CLOUD_INGEST_STATUS["factor_refresh_error"] or "")
+    assert routes_market._CLOUD_INGEST_STATUS["failed_count"] == 1
+
+    # 2d. RSS early-stop marks incomplete / RSS_HALTED
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(routes_market, "_get_rss_mb", lambda: 350.0)
+    routes_market.run_cloud_safe_ingestion(target_symbols=["ITC", "TCS"])
+    assert routes_market._CLOUD_INGEST_STATUS["status"] == "incomplete"
+    assert routes_market._CLOUD_INGEST_STATUS["stage"] == "RSS_HALTED"
+    assert routes_market._CLOUD_INGEST_STATUS["rss_halted"] is True

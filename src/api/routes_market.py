@@ -1675,11 +1675,20 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
         from src.data.universe_expander import ingest_symbols_parallel
         all_provider_errors: List[str] = []
         all_unavailable: List[str] = []
+        fetched_count_total = 0
+        bars_inserted_total = 0
+        batches_completed = 0
+        done_count_total = 0
+        last_processed_symbol: Optional[str] = None
+        rss_halted = False
+        factor_refresh_error: Optional[str] = None
+
         for b_idx in range(total_batches):
-            # Check RSS guard before each batch (skipped during unit testing)
+            # Check RSS guard before each batch (skipped during unit testing unless explicitly enabled)
             current_rss = _get_rss_mb()
             if current_rss > 320.0 and not os.environ.get("PYTEST_CURRENT_TEST"):
                 logger.warning(f"[CLOUD-INGEST] RSS memory limit reached ({current_rss:.1f} MB > 320 MB limit). Halting batch ingestion gracefully to protect container.")
+                rss_halted = True
                 break
 
             start_i = b_idx * batch_size
@@ -1694,19 +1703,29 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                 if isinstance(batch_res, dict):
                     all_provider_errors.extend(batch_res.get("provider_errors") or [])
                     all_unavailable.extend(batch_res.get("unavailable_symbols") or [])
+                    fetched_count_total += int(batch_res.get("symbols_processed") or 0)
+                    bars_inserted_total += int(batch_res.get("bars_inserted") or 0)
             except Exception as e:
                 logger.warning(f"[CLOUD-INGEST] Batch {b_idx + 1} partial failure: {e}")
                 all_provider_errors.append(str(e)[:160])
                 sys.stdout.flush()
 
+            batches_completed = b_idx + 1
+            done_count_total = done_count
+            last_processed_symbol = chunk[-1]
             _CLOUD_INGEST_STATUS.update({
                 "progress": done_count,
-                "current_batch": b_idx + 1,
-                "last_symbol": chunk[-1],
+                "current_batch": batches_completed,
+                "last_symbol": last_processed_symbol,
                 "elapsed_sec": round(time.time() - t0, 1),
+                "requested_count": total_symbols,
+                "fetched_count": fetched_count_total,
+                "unavailable_count": len(set(all_unavailable)),
+                "failed_count": len(all_provider_errors),
+                "bars_inserted": bars_inserted_total,
                 "provider_errors": all_provider_errors[:25],
                 "unavailable_symbols": sorted(set(all_unavailable))[:100],
-                "message": f"Batch {b_idx + 1}/{total_batches} • Synced {done_count}/{total_symbols} equities ({chunk[-1]})..."
+                "message": f"Batch {batches_completed}/{total_batches} • Synced {done_count}/{total_symbols} equities ({last_processed_symbol})..."
             })
             gc.collect()
 
@@ -1759,6 +1778,7 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                 logger.info(f"[CLOUD-INGEST] Fast vectorized factors refreshed for {len(factor_updates)} symbols.")
                 sys.stdout.flush()
         except Exception as fe:
+            factor_refresh_error = str(fe)[:200]
             logger.warning(f"[CLOUD-INGEST] Fast factor calculation error: {fe}")
             sys.stdout.flush()
 
@@ -1776,20 +1796,54 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             logger.warning(f"Catalyst scan post-ingest error: {e}")
             
         elapsed = round(time.time() - t0, 1)
+        unique_unavailable = sorted(set(all_unavailable))
+        failed_count = len(all_provider_errors) + (1 if factor_refresh_error else 0)
+        if rss_halted:
+            final_status = "incomplete"
+            final_stage = "RSS_HALTED"
+            final_msg = f"Market ingestion halted early by RSS guard ({batches_completed}/{total_batches} batches) in {elapsed}s."
+        elif bars_inserted_total == 0 and (all_provider_errors or unique_unavailable or factor_refresh_error):
+            final_status = "failed"
+            final_stage = "FAILED"
+            final_msg = f"Market ingestion failed: 0 bars inserted ({failed_count} error(s), {len(unique_unavailable)} unavailable) in {elapsed}s."
+        elif all_provider_errors or unique_unavailable or factor_refresh_error:
+            final_status = "partial"
+            final_stage = "COMPLETED_WITH_ERRORS"
+            final_msg = (
+                f"Market ingestion completed with partial/vendor issues in {elapsed}s "
+                f"(fetched={fetched_count_total}/{total_symbols}, unavailable={len(unique_unavailable)}, errors={failed_count})."
+            )
+        else:
+            final_status = "completed"
+            final_stage = "COMPLETED"
+            final_msg = f"Market ingestion completed successfully in {elapsed}s."
+
         _CLOUD_INGEST_STATUS.clear()
         _CLOUD_INGEST_STATUS.update({
-            "status": "completed",
-            "stage": "COMPLETED",
-            "progress": total_symbols,
+            "status": final_status,
+            "stage": final_stage,
+            "progress": done_count_total,
             "total": total_symbols,
-            "current_batch": total_batches,
+            "requested_count": total_symbols,
+            "fetched_count": fetched_count_total,
+            "unavailable_count": len(unique_unavailable),
+            "failed_count": failed_count,
+            "bars_inserted": bars_inserted_total,
+            "rss_halted": rss_halted,
+            "factor_refresh_error": factor_refresh_error,
+            "provider_errors": all_provider_errors[:25],
+            "unavailable_symbols": unique_unavailable[:100],
+            "current_batch": batches_completed,
             "total_batches": total_batches,
-            "last_symbol": priority_symbols[-1] if priority_symbols else None,
+            "last_symbol": last_processed_symbol,
             "started_at": started_iso,
             "elapsed_sec": elapsed,
-            "message": f"Market ingestion completed successfully in {elapsed}s."
+            "message": final_msg,
         })
-        logger.info(f"[CLOUD-INGEST] Completed in {elapsed}s across {total_symbols} symbols.")
+        logger.info(
+            f"[CLOUD-INGEST] Finished status={final_status} in {elapsed}s "
+            f"(fetched={fetched_count_total}/{total_symbols}, unavailable={len(unique_unavailable)}, errors={failed_count})."
+        )
         sys.stdout.flush()
     except Exception as e:
         logger.error(f"[CLOUD-INGEST] Fatal error in market ingestion: {e}", exc_info=True)

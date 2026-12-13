@@ -68,7 +68,6 @@ from src.quant.rebalance_engine import RebalanceEngine
 from src.api.utils import (
     DATABASE_PATH,
     get_db_connection,
-    get_write_db_connection,
     sanitize_for_json,
     safe_float,
     safe_int
@@ -111,6 +110,7 @@ logger = logging.getLogger(__name__)
 SCREENER_CACHE_MAX_ITEMS: int = 1500
 _screener_cache_lock = threading.RLock()
 _screener_build_lock = threading.Lock()
+_screener_cache_generation: int = 0
 _screener_snapshot_cache: Optional[Dict[str, Any]] = None
 _screener_cached_bytes: Optional[bytes] = None
 _screener_cached_gzip: Optional[bytes] = None
@@ -122,9 +122,10 @@ SCREENER_CACHE_TTL_SECONDS: float = 300.0
 
 
 def invalidate_screener_cache() -> None:
-    """Explicitly invalidates the in-memory screener snapshot cache."""
-    global _screener_snapshot_cache, _screener_cached_bytes, _screener_cached_gzip, _screener_cached_1000_bytes, _screener_cached_1000_gzip, _screener_cache_date, _screener_cache_time
+    """Explicitly invalidates the in-memory screener snapshot cache and bumps generation."""
+    global _screener_cache_generation, _screener_snapshot_cache, _screener_cached_bytes, _screener_cached_gzip, _screener_cached_1000_bytes, _screener_cached_1000_gzip, _screener_cache_date, _screener_cache_time
     with _screener_cache_lock:
+        _screener_cache_generation += 1
         _screener_snapshot_cache = None
         _screener_cached_bytes = None
         _screener_cached_gzip = None
@@ -922,6 +923,7 @@ def get_screener(
                         hit_resp = _serve_cached_screener_snapshot(stale=False)
                         if hit_resp is not None:
                             return hit_resp
+                    build_gen = _screener_cache_generation
 
                 # Cache miss or expired: Generate outside _screener_cache_lock so readers aren't blocked
                 db = DatabaseManager(DATABASE_PATH)
@@ -1013,25 +1015,30 @@ def get_screener(
                 raw_1000_gzip = gzip.compress(raw_1000_bytes, compresslevel=6)
 
                 with _screener_cache_lock:
-                    _screener_snapshot_cache = {
-                        "trading_date": latest_date,
-                        "as_of_date": latest_date,
-                        "total_candidates": total_candidates,
-                        "cov": cov,
-                        "active_universe_count": cov["active_universe_count"],
-                        "same_session_verified_count": cov["same_session_verified_count"],
-                        "latest_available_count": cov["latest_available_count"],
-                        "verified_coverage_count": cov["verified_coverage_count"],
-                        "is_stale": cov["is_stale"],
-                        "coverage_note": cov["coverage_note"],
-                        "items": results
-                    }
-                    _screener_cached_bytes = None
-                    _screener_cached_gzip = raw_gzip
-                    _screener_cached_1000_bytes = None
-                    _screener_cached_1000_gzip = raw_1000_gzip
-                    _screener_cache_date = latest_date
-                    _screener_cache_time = now_time
+                    if build_gen == _screener_cache_generation:
+                        _screener_snapshot_cache = {
+                            "trading_date": latest_date,
+                            "as_of_date": latest_date,
+                            "total_candidates": total_candidates,
+                            "cov": cov,
+                            "active_universe_count": cov["active_universe_count"],
+                            "same_session_verified_count": cov["same_session_verified_count"],
+                            "latest_available_count": cov["latest_available_count"],
+                            "verified_coverage_count": cov["verified_coverage_count"],
+                            "is_stale": cov["is_stale"],
+                            "coverage_note": cov["coverage_note"],
+                            "items": results
+                        }
+                        _screener_cached_bytes = None
+                        _screener_cached_gzip = raw_gzip
+                        _screener_cached_1000_bytes = None
+                        _screener_cached_1000_gzip = raw_1000_gzip
+                        _screener_cache_date = latest_date
+                        _screener_cache_time = now_time
+                    else:
+                        logger.info(
+                            f"Discarded stale screener cache publication (build_gen={build_gen} != current={_screener_cache_generation})."
+                        )
 
                 del df, df_clean, raw_bytes, raw_1000_bytes
                 gc.collect()
