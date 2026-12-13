@@ -517,7 +517,7 @@ class WalkForwardMLTrainer:
         tr_filter_raw = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
         verified_rows: Optional[Dict[Tuple[str, str], Tuple[Any, ...]]] = None
         try:
-            with self.db.write_transaction() as conn:
+            with self.db.get_connection() as conn:
                 ok_cur = conn.execute(
                     f"""
                     SELECT symbol, trading_date, open, high, low, close,
@@ -802,7 +802,7 @@ class WalkForwardMLTrainer:
 
         # 2. PEAD features
         try:
-            with self.db.write_transaction() as conn:
+            with self.db.get_connection() as conn:
                 fin_sql = """
                 SELECT symbol, period_end_date, filing_date, eps, revenue, ebitda, net_profit, 'OBSERVED_TIMESTAMP' as pit_provenance
                 FROM financial_statements_quarterly

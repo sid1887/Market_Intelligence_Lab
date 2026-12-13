@@ -65,7 +65,7 @@ class ModelRegistryManager:
 
     def load_model_by_id(self, model_id: str) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
         """Loads and cryptographically verifies a specific model artifact by model_id."""
-        with self.db.get_connection() as conn:
+        with self.db.get_readonly_connection() as conn:
             cur = conn.execute("SELECT * FROM model_registry WHERE model_id = ?", (model_id,))
             row = cur.fetchone()
             rec = dict(row) if row else None
@@ -126,7 +126,7 @@ class ModelRegistryManager:
             metrics_payload["validation_sharpe"] = val_sharpe
 
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO model_registry (
@@ -145,7 +145,6 @@ class ModelRegistryManager:
                     approved_by, now_iso, target_horizon_days
                 )
             )
-            conn.commit()
         logger.info(f"Registered model '{model_id}' (horizon={target_horizon_days}d, status={status}, IC={val_ic}).")
         return model_id
 
@@ -163,7 +162,7 @@ class ModelRegistryManager:
         4. Artifact exists on disk, is a regular file within artifact_dir, and passes SHA-256 integrity verification
         5. Validation metrics are finite numbers and exceed minimum hurdles (IC > min_ic_hurdle, Sharpe > 0.0)
         """
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.execute("SELECT * FROM model_registry WHERE model_id = ?", (model_id,))
             row = cur.fetchone()
             if not row:
@@ -285,13 +284,12 @@ class ModelRegistryManager:
                     """,
                     (model_id, now_iso, f"MODEL_PROMOTION: {model_id}", now_iso)
                 )
-            conn.commit()
             logger.info(f"Successfully promoted model '{model_id}' (horizon={horizon}d) to CHAMPION (IC={val_ic}, Sharpe={val_sharpe}).")
             return res.rowcount > 0
 
     def demote_model(self, model_id: str, reason: str = "PERFORMANCE_DEGRADATION") -> bool:
         """Demotes a model to DEMOTED status and clears active pointer if demoted was active."""
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             res = conn.execute(
                 """
                 UPDATE model_registry
@@ -317,7 +315,6 @@ class ModelRegistryManager:
                 """,
                 (model_id,)
             )
-            conn.commit()
             return res.rowcount > 0
 
     def get_horizon_deployments(self) -> Dict[int, Dict[str, Any]]:

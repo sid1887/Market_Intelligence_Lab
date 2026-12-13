@@ -44,7 +44,7 @@ class CopilotMemoryStore:
 
     def _init_db(self) -> None:
         """Initializes memory table and covering indexes."""
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS copilot_memory_episodes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -58,7 +58,6 @@ class CopilotMemoryStore:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_symbols ON copilot_memory_episodes(symbols_csv)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_created ON copilot_memory_episodes(created_at DESC)")
-            conn.commit()
 
     def _sanitize_pii(self, text: str) -> str:
         """Strips PAN, phone numbers, emails, and client codes from memory text."""
@@ -66,7 +65,7 @@ class CopilotMemoryStore:
 
     def _prune_episodes(self) -> None:
         """Keeps SQLite compact by pruning to the latest 500 episodes."""
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute(f"""
                 DELETE FROM copilot_memory_episodes
                 WHERE id NOT IN (
@@ -75,7 +74,6 @@ class CopilotMemoryStore:
                     LIMIT {MAX_EPISODES}
                 )
             """)
-            conn.commit()
 
     def record_episode(
         self,
@@ -89,13 +87,12 @@ class CopilotMemoryStore:
         symbols_clean = ",".join(sorted(set(s.strip().upper() for s in symbols if s.strip())))
         clean_text = self._sanitize_pii(summary_text)
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.execute("""
                 INSERT INTO copilot_memory_episodes (
                     symbols_csv, category, summary_text, outcome_status, importance_score
                 ) VALUES (?, ?, ?, ?, ?)
             """, (symbols_clean or "GLOBAL", category.upper(), clean_text, outcome_status.upper(), float(importance_score)))
-            conn.commit()
             episode_id = cur.lastrowid or 0
 
         # Phase 1: Mark durable state dirty so episodic memory is backed up

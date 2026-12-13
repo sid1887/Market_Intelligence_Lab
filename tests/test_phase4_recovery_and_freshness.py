@@ -3618,3 +3618,47 @@ def test_workstream_c01_write_transaction_rollback_and_concurrency(tmp_path):
     with db.get_readonly_connection() as conn:
         total = conn.execute("SELECT COUNT(*) FROM saved_screener_presets").fetchone()[0]
     assert total == 17
+
+
+def test_workstream_c01_ml_trainer_reads_do_not_acquire_write_transaction(tmp_path):
+    """Verify ML trainer verified-row & PEAD read queries and ModelRegistryManager.load_model_by_id never acquire write_transaction()."""
+    from contextlib import contextmanager
+    import pandas as pd
+    from src.quant.ml_trainer import WalkForwardMLTrainer
+    from src.ml.registry.manager import ModelRegistryManager
+
+    db = DatabaseManager(str(tmp_path / "c01_ro_ml.db"))
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('TCS', 'TCS', 'INE467B01029', 'IT', 'IT', 'Tech', 1, 'EQ', '2026-01-12')"
+        )
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                is_eligible_for_backtest, source, provenance_class, data_status
+            ) VALUES ('TCS', '2026-01-12', 'EQ', 100.0, 102.0, 99.0, 101.0, 101.0, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+            """
+        )
+
+    @contextmanager
+    def _forbid_write():
+        raise AssertionError("Read-only ML/registry path must not acquire write_transaction()")
+        yield  # pragma: no cover
+
+    trainer = WalkForwardMLTrainer(db=db, archive_path=tmp_path / "missing.milz")
+    orig_write_tx = db.write_transaction
+    db.write_transaction = _forbid_write  # type: ignore[method-assign]
+    try:
+        # Both verified-research lookup (inside extract_training_dataset) and PEAD lookup (inside enrich_flow_and_pead_features) must stay read-only
+        trainer.extract_training_dataset(horizon_days=20)
+        panel = pd.DataFrame({"symbol": ["TCS"], "trading_date": ["2026-01-12"]})
+        enriched = trainer.enrich_flow_and_pead_features(panel)
+        assert not enriched.empty
+
+        mgr = ModelRegistryManager(db=db, artifact_dir=str(tmp_path / "arts"))
+        assert mgr.load_model_by_id("nonexistent_model") == (None, None)
+    finally:
+        db.write_transaction = orig_write_tx  # type: ignore[method-assign]
