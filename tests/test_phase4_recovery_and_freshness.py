@@ -4165,3 +4165,127 @@ def test_workstream_a08_conformal_session_level_grouping():
     assert tiny_cell["drift_flag"] == "INSUFFICIENT_SAMPLES"
     assert tiny_cell["rolling_60_coverage_80"] is None
     assert tiny_cell["rolling_60_coverage_95"] is None
+
+
+def test_workstream_a09_cash_dividends_and_long_horizon_nav_reconciliation_both_engines(tmp_path):
+    """
+    Verify A-09 cash-dividend crediting, reinvestment/NAV continuity across ex_date,
+    fail-closed malformed dividend handling, and 60-session long-horizon NAV reconciliation
+    across both PortfolioBacktester and BacktestEngine.
+    """
+    import pandas as pd
+    import pytest
+    from src.quant.backtest_engine import BacktestEngine
+    from src.quant.portfolio_backtester import PortfolioBacktester
+
+    db = DatabaseManager(str(tmp_path / "a09_div_nav.db"))
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-01-01", periods=60)]
+    div_date = dates[15]   # ex-dividend: ₹10/sh (100 -> 90)
+    split_date = dates[30] # ex-split 2:1 (90 -> 45, 100 -> 200 sh)
+
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('DIVCO', 'Dividend Co', 'INE000DIVC01', 'IT Services', 'IT', 'Technology', 1, 'EQ', '2026-01-01')"
+        )
+        for i, d in enumerate(dates):
+            if i < 15:
+                px = 100.0
+            elif i < 30:
+                px = 90.0
+            elif i < 45:
+                px = 45.0
+            else:
+                px = 55.0
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('DIVCO', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, px, px, px, px, px),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, sma_200, rsi_14, debt_to_equity, roe_pct, is_orphaned) "
+                "VALUES ('DIVCO', ?, ?, 10.0, 60.0, 0.1, 20.0, 0)",
+                (d, px),
+            )
+        conn.execute(
+            "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+            "VALUES ('div_1', 'DIVCO', ?, 'DIVIDEND', 100.0, 90.0, 0.90, 1, 'NSE', '2026-01-01T00:00:00Z')",
+            (div_date,),
+        )
+        conn.execute(
+            "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+            "VALUES ('spl_1', 'DIVCO', ?, 'SPLIT', 2.0, 1.0, 0.5, 1, 'NSE', '2026-01-01T00:00:00Z')",
+            (split_date,),
+        )
+
+    # Buy 100 shares at T+1 open (dates[1]) for ₹10,000; cadence=100 avoids mid-run rebalances so
+    # we can reconcile exact buy-and-hold + dividend + split NAV across all 60 sessions.
+    res_pb = PortfolioBacktester(db_manager=db).run_backtest(
+        start_date=dates[0], end_date=dates[-1], top_n=1, rebalance_cadence=100,
+        initial_capital=10000.0, apply_friction=False, enable_dynamic_cash=False, cash_hurdle_rate=0.0,
+    )
+    assert res_pb["summary_metrics"]["total_dividends_received"] == 1000.0
+    pb_curve = {pt["date"]: pt for pt in res_pb["equity_curve"]}
+    # Ex-dividend continuity: 100 * 90 + 1000 cash = 10000.0
+    assert pb_curve[div_date]["nav"] == 10000.0
+    assert pb_curve[div_date]["cash"] == 1000.0
+    # Ex-split continuity: 200 * 45 + 1000 cash = 10000.0
+    assert pb_curve[split_date]["nav"] == 10000.0
+    # Final appreciation: 200 * 55 + 1000 cash = 12000.0
+    assert res_pb["summary_metrics"]["final_nav"] == 12000.0
+
+    # Legacy BacktestEngine with single initial rebalance (QUARTERLY on 60 sessions; charges STT on buy -> 99 shares)
+    res_be = BacktestEngine(db_manager=db).run_backtest(
+        strategy_name="MOMENTUM_QUALITY", start_date=dates[0], end_date=dates[-1],
+        rebalance_frequency="QUARTERLY", top_n=1, initial_capital=10000.0, slippage_bps=0.0, save_to_db=False,
+    )
+    be_shares = res_be["rebalance_events"][0]["buys"][0]["shares"]
+    assert be_shares == 99
+    assert res_be["total_dividends_received"] == be_shares * 10.0
+    be_curve = {pt["trading_date"]: pt for pt in res_be["equity_curve"]}
+    # Ex-dividend & ex-split NAV continuity (no artificial jump/drop on ex_date)
+    assert abs(be_curve[div_date]["portfolio_value"] - be_curve[dates[14]]["portfolio_value"]) <= 0.02
+    assert abs(be_curve[split_date]["portfolio_value"] - be_curve[div_date]["portfolio_value"]) <= 0.02
+    # Exact long-horizon accounting reconciliation:
+    # initial_capital - friction + ex_div_price_drop + dividends + split_adjusted_price_gain
+    be_friction = sum(float(r["friction_inr"]) for r in res_be["rebalance_events"])
+    expected_be_final = (
+        10000.0
+        - be_friction
+        + (be_shares * (90.0 - 100.0))
+        + (be_shares * 10.0)
+        + (be_shares * 2 * (55.0 - 45.0))
+    )
+    assert abs(be_curve[dates[-1]]["portfolio_value"] - expected_be_final) <= 0.05
+
+    # Cross-engine long-horizon NAV reconciliation with friction enabled on PortfolioBacktester too
+    res_pb_fric = PortfolioBacktester(db_manager=db).run_backtest(
+        start_date=dates[0], end_date=dates[-1], top_n=1, rebalance_cadence=100,
+        initial_capital=10000.0, apply_friction=True, enable_dynamic_cash=False, cash_hurdle_rate=0.0,
+    )
+    assert res_pb_fric["summary_metrics"]["total_dividends_received"] == 990.0
+    assert abs(res_pb_fric["summary_metrics"]["final_nav"] - be_curve[dates[-1]]["portfolio_value"]) <= 5.0
+
+    # Malformed DIVIDEND record (ratio_from < ratio_to) must fail closed in both engines
+    with db.write_transaction() as conn:
+        conn.execute("DELETE FROM corporate_action_adjustments")
+        conn.execute(
+            "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+            "VALUES ('div_bad', 'DIVCO', ?, 'DIVIDEND', 90.0, 100.0, 1.1111, 1, 'NSE', '2026-01-01T00:00:00Z')",
+            (div_date,),
+        )
+    with pytest.raises(RuntimeError, match="Malformed applied dividend record"):
+        PortfolioBacktester(db_manager=db).run_backtest(
+            start_date=dates[0], end_date=dates[-1], top_n=1, rebalance_cadence=100,
+            initial_capital=10000.0, apply_friction=False, enable_dynamic_cash=False, cash_hurdle_rate=0.0,
+        )
+    with pytest.raises(RuntimeError, match="Malformed applied dividend record"):
+        BacktestEngine(db_manager=db).run_backtest(
+            strategy_name="MOMENTUM_QUALITY", start_date=dates[0], end_date=dates[-1],
+            rebalance_frequency="QUARTERLY", top_n=1, initial_capital=10000.0, slippage_bps=0.0, save_to_db=False,
+        )

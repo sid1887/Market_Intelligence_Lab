@@ -126,6 +126,100 @@ def apply_ex_date_corporate_action(
     return cash
 
 
+def load_ca_dividend_map(conn: Any, start_date: str, end_date: str) -> Dict[Tuple[str, str], Dict[str, float]]:
+    """
+    Loads deduplicated applied cash DIVIDEND records for [start_date, end_date].
+    Each record stores `cash_per_share` (derived from `ratio_from - ratio_to` when `ratio_from > ratio_to > 0`)
+    and `fallback_mult` (when `ratio_from == ratio_to` and `0 < split_multiplier < 1`).
+    Fails closed if the query fails or any applied record has malformed/non-finite/non-positive values.
+    """
+    ca_div_map: Dict[Tuple[str, str], Dict[str, float]] = {}
+    try:
+        div_rows = conn.execute(
+            """
+            SELECT symbol, ex_date, ratio_from, ratio_to, split_multiplier
+            FROM corporate_action_adjustments
+            WHERE ex_date >= ? AND ex_date <= ?
+              AND COALESCE(is_applied, 1) = 1
+              AND UPPER(action_type) = 'DIVIDEND'
+            ORDER BY created_at DESC
+            """,
+            (start_date, end_date),
+        ).fetchall()
+    except Exception as div_err:
+        raise RuntimeError(f"Corporate action dividend lookup failed: {div_err}") from div_err
+
+    for row in div_rows:
+        sym_d = str(row[0])
+        ex_d = str(row[1])
+        key = (sym_d, ex_d)
+        if key in ca_div_map:
+            continue
+        raw_from, raw_to, raw_mult = row[2], row[3], row[4]
+        try:
+            r_from = float(raw_from) if raw_from is not None else float("nan")
+            r_to = float(raw_to) if raw_to is not None else float("nan")
+            mult = float(raw_mult) if raw_mult is not None else float("nan")
+        except (TypeError, ValueError) as conv_err:
+            raise RuntimeError(
+                f"Malformed applied dividend record for {sym_d} on {ex_d}: "
+                f"ratio_from={raw_from!r}, ratio_to={raw_to!r}, split_multiplier={raw_mult!r}"
+            ) from conv_err
+
+        if (
+            not math.isfinite(r_from) or not math.isfinite(r_to) or not math.isfinite(mult)
+            or r_from <= 0.0 or r_to <= 0.0 or mult <= 0.0 or r_from < r_to or mult > 1.0 + 1e-9
+        ):
+            raise RuntimeError(
+                f"Malformed applied dividend record for {sym_d} on {ex_d}: "
+                f"ratio_from={raw_from!r}, ratio_to={raw_to!r}, split_multiplier={raw_mult!r}"
+            )
+
+        if r_from > r_to:
+            ca_div_map[key] = {"cash_per_share": r_from - r_to, "fallback_mult": mult}
+        elif mult < 1.0 - 1e-9:
+            ca_div_map[key] = {"cash_per_share": 0.0, "fallback_mult": mult}
+        else:
+            ca_div_map[key] = {"cash_per_share": 0.0, "fallback_mult": 1.0}
+    return ca_div_map
+
+
+def apply_ex_date_cash_dividend(
+    sym: str,
+    date_str: str,
+    holdings: Dict[str, int],
+    cash: float,
+    div_spec: Optional[Dict[str, float]],
+    last_known_close: Dict[str, float],
+) -> Tuple[float, float]:
+    """
+    Credits cash dividends on ex_date for held shares (`holdings[sym]`).
+    Returns `(updated_cash, dividend_credited)`. Fails closed if `fallback_mult`
+    is needed without a valid positive finite prior close price.
+    """
+    if not div_spec or sym not in holdings or holdings[sym] <= 0:
+        return cash, 0.0
+    qty = holdings[sym]
+    cash_ps = float(div_spec.get("cash_per_share", 0.0))
+    if cash_ps <= 0.0:
+        fb_mult = float(div_spec.get("fallback_mult", 1.0))
+        if fb_mult < 1.0 - 1e-9:
+            p_prev = last_known_close.get(sym)
+            try:
+                p_val = float(p_prev) if p_prev is not None else float("nan")
+            except (TypeError, ValueError):
+                p_val = float("nan")
+            if not math.isfinite(p_val) or p_val <= 0.0:
+                raise RuntimeError(
+                    f"Unresolved cash dividend for {sym} on {date_str}: missing valid prior close ({p_prev!r})"
+                )
+            cash_ps = p_val * (1.0 - fb_mult)
+    if cash_ps <= 0.0:
+        return cash, 0.0
+    credit = qty * cash_ps
+    return cash + credit, credit
+
+
 class PortfolioBacktester:
     """
     Executes walk-forward systematic portfolio simulations with institutional friction modeling.
@@ -450,8 +544,9 @@ class PortfolioBacktester:
                 if o > 0:
                     open_price_map[(sym, d_val)] = o
 
-            # 2a. Pre-cache deduplicated SPLIT/BONUS corporate action multipliers for share adjustments on ex_date
+            # 2a. Pre-cache deduplicated SPLIT/BONUS and DIVIDEND corporate actions for ex_date adjustments
             ca_split_map = load_ca_split_map(conn, trading_dates[0], trading_dates[-1])
+            ca_div_map = load_ca_dividend_map(conn, trading_dates[0], trading_dates[-1])
 
         # 2b. Pre-cache universe market breadth: trading_date -> breadth float [0.0, 1.0]
         breadth_map: Dict[str, float] = {}
@@ -488,6 +583,7 @@ class PortfolioBacktester:
 
         total_friction_paid = 0.0
         total_cash_yield_earned = 0.0
+        total_dividends_received = 0.0
         total_trades = 0
         total_rebalances = 0
 
@@ -504,8 +600,12 @@ class PortfolioBacktester:
         pending_rebalance: Optional[Dict[str, Any]] = None
 
         for step_idx, date_str in enumerate(trading_dates):
-            # 5.0 Apply ex-date SPLIT/BONUS share adjustments + cash-in-lieu for fractional entitlements
+            # 5.0 Apply ex-date cash DIVIDEND credits first (on pre-split shares), then SPLIT/BONUS adjustments
             for sym in list(holdings.keys()):
+                div_spec = ca_div_map.get((sym, date_str))
+                if div_spec:
+                    cash, div_credit = apply_ex_date_cash_dividend(sym, date_str, holdings, cash, div_spec, last_known_close)
+                    total_dividends_received += div_credit
                 ca_mult = ca_split_map.get((sym, date_str))
                 if ca_mult and ca_mult > 0 and abs(ca_mult - 1.0) > 1e-9:
                     ref_p = open_price_map.get((sym, date_str)) or price_map.get((sym, date_str)) or 0.0
@@ -817,6 +917,7 @@ class PortfolioBacktester:
             "total_friction_paid": round(total_friction_paid, 2),
             "friction_drag_bps": round(friction_drag_bps, 2),
             "cash_yield_earned": round(total_cash_yield_earned, 2),
+            "total_dividends_received": round(total_dividends_received, 2),
             "hysteresis_buffer": hysteresis_buffer,
             "enable_dynamic_cash": enable_dynamic_cash,
             "cash_hurdle_rate": cash_hurdle_rate,

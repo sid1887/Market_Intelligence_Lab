@@ -209,8 +209,14 @@ class BacktestEngine:
                     "close": float(r[3]) if r[3] is not None else 0.0,
                 }
 
-            from src.quant.portfolio_backtester import load_ca_split_map
+            from src.quant.portfolio_backtester import (
+                apply_ex_date_cash_dividend,
+                apply_ex_date_corporate_action,
+                load_ca_dividend_map,
+                load_ca_split_map,
+            )
             ca_split_map = load_ca_split_map(conn, trading_dates[0], trading_dates[-1])
+            ca_div_map = load_ca_dividend_map(conn, trading_dates[0], trading_dates[-1])
 
         # 3. Portfolio State
         cash = float(initial_capital)
@@ -223,15 +229,19 @@ class BacktestEngine:
         total_dp_paid = 0.0
         total_turnover_fees = 0.0
         total_slippage_cost = 0.0
+        total_dividends_received = 0.0
 
         prev_rebalance_value = initial_capital
         pending_rebalance: Optional[Tuple[str, List[str], Dict[str, float]]] = None
 
         # 4. Simulation Day-by-Day Loop
         for idx, date in enumerate(trading_dates):
-            # Apply ex-date SPLIT/BONUS share adjustments + cash-in-lieu for fractional entitlements
-            from src.quant.portfolio_backtester import apply_ex_date_corporate_action
+            # Apply ex-date cash DIVIDEND credits first (on pre-split shares), then SPLIT/BONUS adjustments
             for sym in list(holdings.keys()):
+                div_spec = ca_div_map.get((sym, date))
+                if div_spec:
+                    cash, div_credit = apply_ex_date_cash_dividend(sym, date, holdings, cash, div_spec, last_known_close)
+                    total_dividends_received += div_credit
                 ca_mult = ca_split_map.get((sym, date))
                 if ca_mult and ca_mult > 0 and abs(ca_mult - 1.0) > 1e-9:
                     p_info = price_map.get((sym, date)) or {}
@@ -511,6 +521,7 @@ class BacktestEngine:
             "metrics": metrics["portfolio"],
             "benchmark_metrics": metrics["benchmark"],
             "simulation": metrics["simulation"],
+            "total_dividends_received": round(total_dividends_received, 2),
             "equity_curve": equity_curve,
             "rebalance_events": rebalance_records
         }
