@@ -1623,7 +1623,19 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
 
     manager = UniverseIngestionManager(DATABASE_PATH)
     is_lightweight = is_cloud_lightweight_mode()
-    
+
+    total_symbols = 0
+    total_batches = 0
+    all_provider_errors: List[str] = []
+    all_unavailable: List[str] = []
+    fetched_count_total = 0
+    bars_inserted_total = 0
+    batches_completed = 0
+    done_count_total = 0
+    last_processed_symbol: Optional[str] = None
+    rss_halted = False
+    factor_refresh_error: Optional[str] = None
+
     try:
         if target_symbols and len(target_symbols) > 0:
             priority_symbols = [s.strip().upper() for s in target_symbols if s.strip()]
@@ -1673,16 +1685,6 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
         sys.stdout.flush()
         
         from src.data.universe_expander import ingest_symbols_parallel
-        all_provider_errors: List[str] = []
-        all_unavailable: List[str] = []
-        fetched_count_total = 0
-        bars_inserted_total = 0
-        batches_completed = 0
-        done_count_total = 0
-        last_processed_symbol: Optional[str] = None
-        rss_halted = False
-        factor_refresh_error: Optional[str] = None
-
         for b_idx in range(total_batches):
             # Check RSS guard before each batch (skipped during unit testing unless explicitly enabled)
             current_rss = _get_rss_mb()
@@ -1848,18 +1850,31 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
     except Exception as e:
         logger.error(f"[CLOUD-INGEST] Fatal error in market ingestion: {e}", exc_info=True)
         sys.stdout.flush()
+        unique_unavailable = sorted(set(all_unavailable))
+        failed_count = len(all_provider_errors) + (1 if factor_refresh_error else 0) + 1
+        fatal_status = "incomplete" if batches_completed > 0 else "failed"
         _CLOUD_INGEST_STATUS.clear()
         _CLOUD_INGEST_STATUS.update({
-            "status": "error",
-            "stage": "ERROR",
-            "progress": 0,
-            "total": 0,
-            "current_batch": 0,
-            "total_batches": 0,
-            "last_symbol": None,
+            "status": fatal_status,
+            "stage": "FAILED",
+            "error_code": "INGESTION_INTERNAL_ERROR",
+            "progress": done_count_total,
+            "total": total_symbols,
+            "requested_count": total_symbols,
+            "fetched_count": fetched_count_total,
+            "unavailable_count": len(unique_unavailable),
+            "failed_count": failed_count,
+            "bars_inserted": bars_inserted_total,
+            "rss_halted": rss_halted,
+            "factor_refresh_error": factor_refresh_error,
+            "provider_errors": all_provider_errors[:25],
+            "unavailable_symbols": unique_unavailable[:100],
+            "current_batch": batches_completed,
+            "total_batches": total_batches,
+            "last_symbol": last_processed_symbol,
             "started_at": started_iso,
             "elapsed_sec": round(time.time() - t0, 1),
-            "message": f"Ingestion error: {str(e)}"
+            "message": "Market ingestion failed due to an internal error. Check server logs for details.",
         })
     finally:
         gc.collect()

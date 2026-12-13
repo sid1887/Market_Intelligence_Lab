@@ -4001,3 +4001,41 @@ def test_screener_cache_generation_race_and_cloud_ingest_final_statuses(tmp_path
     assert routes_market._CLOUD_INGEST_STATUS["status"] == "incomplete"
     assert routes_market._CLOUD_INGEST_STATUS["stage"] == "RSS_HALTED"
     assert routes_market._CLOUD_INGEST_STATUS["rss_halted"] is True
+
+    # 2e. Fatal exception after one partial batch preserves diagnostics without leaking raw exception text
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "1")
+    monkeypatch.setenv("CLOUD_LIGHTWEIGHT_MODE", "true")
+    rss_calls = {"n": 0}
+
+    def _rss_raise_on_batch2():
+        rss_calls["n"] += 1
+        if rss_calls["n"] >= 2:
+            raise RuntimeError("SECRET_INTERNAL_TRACEBACK_TOKEN_XYZ")
+        return 200.0
+
+    monkeypatch.setattr(routes_market, "_get_rss_mb", _rss_raise_on_batch2)
+    monkeypatch.setattr(
+        "src.data.universe_expander.ingest_symbols_parallel",
+        lambda db_m, chunk, **kw: {
+            "status": "PARTIAL_VENDOR_FAILURE",
+            "bars_inserted": 5,
+            "symbols_processed": 1,
+            "unavailable_symbols": ["DRONACHRYA"],
+            "provider_errors": ["YFINANCE_429_RATE_LIMIT: 429 Too Many Requests"],
+        },
+    )
+    eleven_syms = ["ITC", "DRONACHRYA"] + [f"SYM{i}" for i in range(9)]
+    routes_market.run_cloud_safe_ingestion(target_symbols=eleven_syms)
+    st_fatal = routes_market._CLOUD_INGEST_STATUS
+    assert st_fatal["status"] == "incomplete"
+    assert st_fatal["stage"] == "FAILED"
+    assert st_fatal["error_code"] == "INGESTION_INTERNAL_ERROR"
+    assert st_fatal["requested_count"] == 11
+    assert st_fatal["fetched_count"] == 1
+    assert st_fatal["unavailable_count"] == 1
+    assert st_fatal["bars_inserted"] == 5
+    assert st_fatal["current_batch"] == 1
+    assert st_fatal["total_batches"] == 2
+    assert st_fatal["unavailable_symbols"] == ["DRONACHRYA"]
+    assert any("YFINANCE_429_RATE_LIMIT" in e for e in st_fatal["provider_errors"])
+    assert "SECRET_INTERNAL_TRACEBACK_TOKEN_XYZ" not in st_fatal["message"]
