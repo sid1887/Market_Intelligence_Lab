@@ -85,7 +85,7 @@ class FundamentalFallbackEngine:
         from src.fundamentals.ttm_builder import PointInTimeTTMBuilder
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
 
@@ -164,7 +164,6 @@ class FundamentalFallbackEngine:
 
                     updated_count += 1
 
-            conn.commit()
             logger.info(f"Successfully computed authentic TTM fundamentals for {updated_count} equities.")
             return {"authentic_count": updated_count, "status": "COMPLETED"}
 

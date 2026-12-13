@@ -528,7 +528,7 @@ class PaperTradingEngine:
         executed_orders: List[Dict[str, Any]] = []
         total_friction_in_run = 0.0
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             # -------------------------------------------------------------
             # STEP 5: EXECUTE SELLS FIRST (Release capital + deduct friction)
             # -------------------------------------------------------------
@@ -687,7 +687,6 @@ class PaperTradingEngine:
                 SET status = 'EXECUTED'
                 WHERE proposal_id = ?
             """, (proposal_id,))
-            conn.commit()
 
         logger.info(
             f"Executed proposal {proposal_id} on account {account_id}: "

@@ -27,7 +27,7 @@ def refresh_selectivity_metadata(db: DatabaseManager) -> Dict[str, Any]:
     251+ = SMALL) using real market_cap_inr_crore where available and cross-sectional
     ADV rank otherwise.
     """
-    with db.get_connection() as conn:
+    with db.write_transaction() as conn:
         latest_row = conn.execute(
             "SELECT MAX(trading_date) FROM ohlcv_daily WHERE is_synthetic = 0 AND series = 'EQ'"
         ).fetchone()
@@ -101,7 +101,6 @@ def refresh_selectivity_metadata(db: DatabaseManager) -> Dict[str, Any]:
                 "UPDATE securities_master SET adv_20d_cr = ?, sebi_cap_tier = ? WHERE symbol = ?",
                 updates,
             )
-            conn.commit()
 
     return {"updated": len(updates), "latest_date": latest_dt, "tiers": tier_counts}
 
@@ -112,7 +111,7 @@ def run_post_eod_integrity_audit(db: DatabaseManager) -> Dict[str, Any]:
     and quarterly financial unit integrity (₹ Crores), logging into data_integrity_audit_log.
     """
     now_iso = datetime.now(timezone.utc).isoformat()
-    with db.get_connection() as conn:
+    with db.write_transaction() as conn:
         active_cnt = conn.execute(
             "SELECT COUNT(*) FROM securities_master WHERE is_active = 1"
         ).fetchone()[0]
@@ -191,7 +190,6 @@ def run_post_eod_integrity_audit(db: DatabaseManager) -> Dict[str, Any]:
                     now_iso,
                 ),
             )
-            conn.commit()
         except Exception as exc:
             logger.debug(f"Audit log insert notice: {exc}")
 
@@ -209,7 +207,7 @@ def expand_active_universe_from_ohlcv(
     are not yet registered as active in securities_master, and activates them cleanly.
     """
     now_iso = datetime.now(timezone.utc).isoformat()
-    with db.get_connection() as conn:
+    with db.write_transaction() as conn:
         latest_dt = conn.execute(
             "SELECT MAX(trading_date) FROM ohlcv_daily WHERE is_synthetic = 0 AND series = 'EQ'"
         ).fetchone()[0]
@@ -253,7 +251,6 @@ def expand_active_universe_from_ohlcv(
                 (str(sym), str(sym), float(adv_cr), now_iso),
             )
             inserted += 1
-        conn.commit()
 
     return {"activated": inserted, "latest_date": latest_dt}
 
@@ -311,7 +308,7 @@ def materialize_screener_mv(db: DatabaseManager) -> Dict[str, Any]:
         for item in results
     ]
 
-    with db.get_connection() as conn:
+    with db.write_transaction() as conn:
         conn.execute("DELETE FROM screener_latest_mv")
         conn.executemany(
             """
@@ -321,6 +318,5 @@ def materialize_screener_mv(db: DatabaseManager) -> Dict[str, Any]:
             """,
             mv_rows,
         )
-        conn.commit()
 
     return {"rows_materialized": len(mv_rows), "as_of_date": latest_dt}

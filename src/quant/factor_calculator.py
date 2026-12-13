@@ -359,7 +359,7 @@ class VectorizedFactorCalculator:
                 now_iso
             ))
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             # Canonical single-table upsert into quant_factors_daily (factors_daily is a SQL VIEW in 0017+)
             merged_records = [
                 (
@@ -397,7 +397,6 @@ class VectorizedFactorCalculator:
                     updated_at = excluded.updated_at
             """, merged_records)
             self._propagate_pit_fundamentals(conn, [symbol], now_iso=now_iso)
-            conn.commit()
 
         return len(records_factors)
 
@@ -597,9 +596,7 @@ class VectorizedFactorCalculator:
                 )
                 for rf in all_factors
             ]
-            with self.db.get_connection() as conn:
-                conn.execute("PRAGMA journal_mode = WAL;")
-                conn.execute("PRAGMA synchronous = NORMAL;")
+            with self.db.write_transaction() as conn:
                 conn.executemany("""
                     INSERT INTO quant_factors_daily (
                         symbol, trading_date, close_cache, adj_close_cache,
@@ -630,7 +627,6 @@ class VectorizedFactorCalculator:
                 if all_quant:
                     batch_ts = str(all_quant[0][-1])
                     self._propagate_pit_fundamentals(conn, list(set(all_processed)), now_iso=batch_ts)
-                conn.commit()
 
         duration = round(time.time() - t0, 3)
         logger.info(f"Parallel factor calculation completed: {len(all_processed)} symbols ({len(all_factors)} bars) in {duration}s across {n_workers} cores.")

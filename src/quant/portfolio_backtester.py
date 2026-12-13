@@ -107,12 +107,16 @@ def apply_ex_date_corporate_action(
     new_qty = math.floor(exact_qty + 1e-9)
     frac_shares = max(0.0, exact_qty - new_qty)
     if frac_shares > 1e-9:
-        if not ref_price or ref_price <= 0:
+        try:
+            ref_f = float(ref_price) if ref_price is not None else float("nan")
+        except (TypeError, ValueError):
+            ref_f = float("nan")
+        if not math.isfinite(ref_f) or ref_f <= 0.0:
             raise RuntimeError(
                 f"Unresolved fractional corporate-action entitlement for {sym} on {date_str}: "
-                f"missing valid reference price for {frac_shares:.6f} shares"
+                f"missing or non-finite reference price ({ref_price!r}) for {frac_shares:.6f} shares"
             )
-        cash += frac_shares * float(ref_price)
+        cash += frac_shares * ref_f
     if new_qty <= 0:
         del holdings[sym]
     else:

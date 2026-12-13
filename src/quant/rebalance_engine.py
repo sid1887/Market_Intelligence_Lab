@@ -506,7 +506,7 @@ class RebalanceEngine:
         # ---------------------------------------------------------
         # Step 5: Ledger Commit & Return Payload
         # ---------------------------------------------------------
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 INSERT INTO rebalance_proposals (
                     proposal_id, session_date, model_composite_id, status,
@@ -524,7 +524,6 @@ class RebalanceEngine:
                 json.dumps(trade_deltas),
                 now_iso
             ))
-            conn.commit()
 
         logger.info(
             f"Generated Rebalance Proposal '{proposal_id}' for {session_date} (Account: {account_id}): "

@@ -3524,8 +3524,35 @@ def test_workstream_a09_engines_fail_closed_on_missing_ca_ref_price_and_malforme
             rebalance_frequency="MONTHLY", top_n=1, initial_capital=7500.0, slippage_bps=0.0, save_to_db=False,
         )
 
-    # Malformed applied CA multiplier (<= 0 or None) must fail closed in both engines, never silently skipped
+    # Non-finite reference prices (NaN, +inf, -inf) must fail closed in helper & both engines
     from src.quant.portfolio_backtester import apply_ex_date_corporate_action
+    for bad_ref in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(RuntimeError, match="Unresolved fractional corporate-action entitlement"):
+            apply_ex_date_corporate_action("REVX", "2026-01-14", {"REVX": 1}, 2500.0, 10.0, bad_ref, {})
+
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                is_eligible_for_backtest, source, provenance_class, data_status
+            ) VALUES ('REVX', '2026-01-14', 'EQ', ?, ?, ?, ?, ?, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+            """,
+            (float("inf"), float("inf"), float("inf"), float("inf"), float("inf")),
+        )
+    with pytest.raises(RuntimeError, match="Unresolved fractional corporate-action entitlement"):
+        PortfolioBacktester(db_manager=db).run_backtest(
+            start_date="2026-01-12", end_date="2026-01-19", top_n=1, rebalance_cadence=10,
+            initial_capital=7500.0, apply_friction=False, enable_dynamic_cash=False, cash_hurdle_rate=0.0,
+        )
+    with pytest.raises(RuntimeError, match="Unresolved fractional corporate-action entitlement"):
+        BacktestEngine(db_manager=db).run_backtest(
+            strategy_name="MOMENTUM_QUALITY", start_date="2026-01-12", end_date="2026-01-19",
+            rebalance_frequency="MONTHLY", top_n=1, initial_capital=7500.0, slippage_bps=0.0, save_to_db=False,
+        )
+
+    # Malformed applied CA multiplier (<= 0 or None) must fail closed in both engines, never silently skipped
     with pytest.raises(RuntimeError, match="Malformed corporate action multiplier"):
         apply_ex_date_corporate_action("REVX", "2026-01-14", {"REVX": 1}, 2500.0, None, 100.0, {})
 
@@ -3547,3 +3574,47 @@ def test_workstream_a09_engines_fail_closed_on_missing_ca_ref_price_and_malforme
                 strategy_name="MOMENTUM_QUALITY", start_date="2026-01-12", end_date="2026-01-19",
                 rebalance_frequency="MONTHLY", top_n=1, initial_capital=7500.0, slippage_bps=0.0, save_to_db=False,
             )
+
+
+def test_workstream_c01_write_transaction_rollback_and_concurrency(tmp_path):
+    """Verify C-01 write_transaction() rolls back atomically on error and serializes concurrent writers."""
+    import concurrent.futures
+    import pytest
+
+    db = DatabaseManager(str(tmp_path / "c01_tx.db"))
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO saved_screener_presets (preset_id, name, description, predicate_ast_json, sorts_json, updated_at) "
+            "VALUES ('p0', 'Initial', 'seed', '{}', '[]', '2026-01-01T00:00:00Z')"
+        )
+
+    # Rollback on exception leaves prior state intact
+    with pytest.raises(RuntimeError, match="boom"):
+        with db.write_transaction() as conn:
+            conn.execute(
+                "INSERT INTO saved_screener_presets (preset_id, name, description, predicate_ast_json, sorts_json, updated_at) "
+                "VALUES ('p_fail', 'ShouldRollback', 'bad', '{}', '[]', '2026-01-01T00:00:00Z')"
+            )
+            raise RuntimeError("boom")
+
+    with db.get_readonly_connection() as conn:
+        ids = {r[0] for r in conn.execute("SELECT preset_id FROM saved_screener_presets").fetchall()}
+    assert ids == {"p0"}
+
+    # 8 concurrent threads serialized via _write_lock without sqlite3 OperationalError
+    def _write_worker(i: int) -> int:
+        with db.write_transaction() as conn:
+            conn.execute(
+                "INSERT INTO saved_screener_presets (preset_id, name, description, predicate_ast_json, sorts_json, updated_at) "
+                "VALUES (?, ?, 'concurrent', '{}', '[]', '2026-01-01T00:00:00Z')",
+                (f"p_{i}", f"Preset {i}"),
+            )
+        return i
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_write_worker, range(1, 17)))
+    assert len(results) == 16
+
+    with db.get_readonly_connection() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM saved_screener_presets").fetchone()[0]
+    assert total == 17

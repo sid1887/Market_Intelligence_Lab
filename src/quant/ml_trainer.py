@@ -517,7 +517,7 @@ class WalkForwardMLTrainer:
         tr_filter_raw = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
         verified_rows: Optional[Dict[Tuple[str, str], Tuple[Any, ...]]] = None
         try:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 ok_cur = conn.execute(
                     f"""
                     SELECT symbol, trading_date, open, high, low, close,
@@ -802,7 +802,7 @@ class WalkForwardMLTrainer:
 
         # 2. PEAD features
         try:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 fin_sql = """
                 SELECT symbol, period_end_date, filing_date, eps, revenue, ebitda, net_profit, 'OBSERVED_TIMESTAMP' as pit_provenance
                 FROM financial_statements_quarterly
@@ -2239,7 +2239,7 @@ class TwoStageTournamentRunner:
         status = "CHAMPION" if champ["promotion_status"] == "CHAMPION" else "CANDIDATE"
 
         try:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 if status == "CHAMPION":
                     conn.execute(
                         "UPDATE model_registry SET status = 'RETIRED' WHERE status = 'CHAMPION' AND COALESCE(target_horizon_days, 20) = ?",
@@ -2270,7 +2270,6 @@ class TwoStageTournamentRunner:
                     champ["cpcv_mean_sharpe"],
                     self.horizon_days
                 ))
-                conn.commit()
 
             # Mark durable state dirty so Azure Blob Cool storage syncs it
             mark_state_dirty()
