@@ -408,9 +408,13 @@ def train_and_export_regime_hmm(
     feature_cols = ["nifty_ret_20d", "realized_vol_20d", "breadth_thrust", "xs_dispersion"]
     raw_X = df[feature_cols].to_numpy(dtype=np.float64)
 
-    if train_cutoff_date is not None and "trading_date" in df.columns:
+    if train_cutoff_date is not None:
+        if df.empty or "trading_date" not in df.columns:
+            raise ValueError(f"Cannot apply train_cutoff_date={train_cutoff_date}: empty or dateless HMM feature matrix.")
         fit_mask = df["trading_date"].astype(str) <= str(train_cutoff_date)
-        fit_X = raw_X[fit_mask.to_numpy()] if fit_mask.any() else raw_X
+        if not fit_mask.any():
+            raise ValueError(f"No regime HMM training rows at or before train_cutoff_date={train_cutoff_date}.")
+        fit_X = raw_X[fit_mask.to_numpy()]
     else:
         fit_X = raw_X
 

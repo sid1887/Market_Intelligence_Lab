@@ -125,17 +125,17 @@ def test_alpha_v3_tournament_end_to_end_and_summary_artifact(tmp_path):
 def test_a06_purged_inner_cv_enforces_horizon_purge_and_embargo():
     """
     A-06 regression: TwoStageTournamentRunner inner Stage-1 OOF and Stage-2 Calibrator
-    splits must group by trading_date and enforce purge >= horizon_days before validation
-    and embargo >= embargo_sessions after validation.
+    splits must be strictly forward-only (past-to-future), group by trading_date, and
+    enforce purge >= horizon_days before validation without using future dates.
     """
-    dates = pd.bdate_range("2024-01-01", periods=120).strftime("%Y-%m-%d")
-    # 2 symbols per date -> 240 rows
+    dates = pd.bdate_range("2024-01-01", periods=160).strftime("%Y-%m-%d")
+    # 2 symbols per date -> 320 rows
     train_dates = np.repeat(dates, 2)
     splits = TwoStageTournamentRunner.build_purged_inner_cv_splits(
         train_dates=train_dates,
         horizon_days=20,
         embargo_sessions=5,
-        n_splits=3,
+        n_splits=4,
     )
     assert len(splits) == 3
 
@@ -145,27 +145,76 @@ def test_a06_purged_inner_cv_enforces_horizon_purge_and_embargo():
     for tr_idx, val_idx in splits:
         tr_pos = {date_pos[train_dates[i]] for i in tr_idx}
         val_pos = {date_pos[train_dates[i]] for i in val_idx}
-        v_min, v_max = min(val_pos), max(val_pos)
-        # Same date must never appear in both train and val
+        v_min = min(val_pos)
         assert tr_pos.isdisjoint(val_pos)
-        # Purge before validation block
+        # Strictly past-only: no future dates (>= v_min) and purge gap > 20
+        assert max(tr_pos) < v_min
         for p in tr_pos:
-            if p < v_min:
-                assert (v_min - p) > 20, f"Pre-val purge violated: {v_min - p}"
-            if p > v_max:
-                assert (p - v_max) > 5, f"Post-val embargo violated: {p - v_max}"
+            assert (v_min - p) > 20, f"Pre-val purge violated: {v_min - p}"
 
-    # Verify _fit_and_predict_two_stage runs cleanly with train_dates
+    # Verify _fit_and_predict_stage1_with_mask excludes pre-fold rows from oof_mask
     rng = np.random.default_rng(11)
     X_tr = rng.normal(size=(len(train_dates), 4))
     y_tr = (rng.uniform(size=len(train_dates)) > 0.5).astype(int)
     X_ev = rng.normal(size=(10, 4))
     runner = TwoStageTournamentRunner(horizon_days=20, feature_set="alpha_v2_flow_pead")
+    _, _, oof_mask = runner._fit_and_predict_stage1_with_mask(
+        "HGB", X_tr, y_tr, X_ev, train_dates=train_dates, horizon_days=20
+    )
+    # First block of dates has no past fold, so oof_mask must be False there and True later
+    assert not np.all(oof_mask)
+    assert np.any(oof_mask)
+
     p1, probs = runner._fit_and_predict_two_stage(
         "HGB", X_tr, y_tr, X_ev, train_dates=train_dates, horizon_days=20
     )
     assert len(p1) == 10 and len(probs) == 10
     assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+
+def test_a06_two_stage_fails_closed_without_valid_oof_and_hmm_cutoff_fails_closed(tmp_path, monkeypatch):
+    """
+    A-06 regression:
+    1. When too few sessions exist for purged forward-only splits, _fit_and_predict_stage1_with_mask
+       must not fabricate in-sample Stage-1 predictions and _fit_and_predict_two_stage must fail closed (0.50).
+    2. When train_cutoff_date matches no rows in train_and_export_regime_hmm, it must raise ValueError
+       rather than falling back to all future dates.
+    """
+    import pytest
+    from src.quant import regime_hmm
+
+    rng = np.random.default_rng(23)
+    short_dates = np.repeat(pd.bdate_range("2024-01-01", periods=10).strftime("%Y-%m-%d"), 2)
+    X_tr = rng.normal(size=(len(short_dates), 4))
+    y_tr = (rng.uniform(size=len(short_dates)) > 0.5).astype(int)
+    X_ev = rng.normal(size=(5, 4))
+    runner = TwoStageTournamentRunner(horizon_days=20, feature_set="alpha_v2_flow_pead")
+
+    _, _, oof_mask = runner._fit_and_predict_stage1_with_mask(
+        "HGB", X_tr, y_tr, X_ev, train_dates=short_dates, horizon_days=20
+    )
+    assert not np.any(oof_mask)
+
+    _, probs = runner._fit_and_predict_two_stage(
+        "HGB", X_tr, y_tr, X_ev, train_dates=short_dates, horizon_days=20
+    )
+    assert np.allclose(probs, 0.50)
+
+    # Empty HMM cutoff must fail closed
+    sample_hmm_df = pd.DataFrame({
+        "trading_date": ["2024-06-03", "2024-06-04", "2024-06-05"],
+        "close": [22000.0, 22100.0, 22200.0],
+        "nifty_ret_20d": [0.01, 0.02, 0.015],
+        "realized_vol_20d": [0.12, 0.13, 0.11],
+        "breadth_thrust": [0.55, 0.58, 0.60],
+        "xs_dispersion": [0.02, 0.021, 0.019],
+    })
+    monkeypatch.setattr(regime_hmm, "build_regime_feature_matrix", lambda **kw: sample_hmm_df)
+    with pytest.raises(ValueError, match="train_cutoff_date"):
+        regime_hmm.train_and_export_regime_hmm(
+            output_path=tmp_path / "hmm_state.json",
+            train_cutoff_date="2020-01-01",
+        )
 
 
 def test_a06_alpha_v3_no_static_spillover_or_hmm_leakage_across_history():

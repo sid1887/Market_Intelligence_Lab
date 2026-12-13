@@ -1898,12 +1898,13 @@ class TwoStageTournamentRunner:
         train_dates: Optional[np.ndarray],
         horizon_days: int = 20,
         embargo_sessions: int = 5,
-        n_splits: int = 3,
+        n_splits: int = 4,
     ) -> List[Tuple[np.ndarray, np.ndarray]]:
         """
-        Builds chronological, session-grouped, purged & embargoed inner CV splits.
-        For each validation date block [b_start, b_end), excludes any training sample
-        whose trading_date falls within [b_start - horizon_days, b_end + embargo_sessions).
+        Builds strictly forward-only (past-to-future), session-grouped, purged inner CV splits.
+        For each validation date block [b_start, b_end), training indices only include rows
+        strictly before the purge boundary `p_start = max(0, b_start - horizon_days)` — never
+        future dates after the validation block.
         """
         if train_dates is None or len(train_dates) == 0:
             return []
@@ -1917,18 +1918,17 @@ class TwoStageTournamentRunner:
         row_pos = np.array([date_to_pos[d] for d in dates_arr], dtype=int)
         bounds = np.linspace(0, n_dates, n_splits + 1, dtype=int)
         purge_w = max(0, int(horizon_days))
-        embargo_w = max(0, int(embargo_sessions))
 
         splits: List[Tuple[np.ndarray, np.ndarray]] = []
-        for k in range(n_splits):
+        for k in range(1, n_splits):
             b_start = int(bounds[k])
             b_end = int(bounds[k + 1])
             if b_end <= b_start:
                 continue
             val_idx = np.where((row_pos >= b_start) & (row_pos < b_end))[0]
             p_start = max(0, b_start - purge_w)
-            e_end = min(n_dates, b_end + embargo_w)
-            tr_idx = np.where((row_pos < p_start) | (row_pos >= e_end))[0]
+            # Strictly past-only training rows: row_pos < p_start (never future row_pos >= b_end)
+            tr_idx = np.where(row_pos < p_start)[0]
             if len(tr_idx) > 0 and len(val_idx) > 0:
                 splits.append((tr_idx, val_idx))
         return splits
@@ -1944,6 +1944,27 @@ class TwoStageTournamentRunner:
         horizon_days: int = 20,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Fits Stage-1 estimator on (X_train, y_train) and returns (oof_train_preds, eval_preds)."""
+        p1_oof, p1_eval, _ = cls._fit_and_predict_stage1_with_mask(
+            cand_type,
+            X_train,
+            y_train,
+            X_eval,
+            train_dates=train_dates,
+            horizon_days=horizon_days,
+        )
+        return p1_oof, p1_eval
+
+    @classmethod
+    def _fit_and_predict_stage1_with_mask(
+        cls,
+        cand_type: str,
+        X_train: np.ndarray,
+        y_train: np.ndarray,
+        X_eval: np.ndarray,
+        train_dates: Optional[np.ndarray] = None,
+        horizon_days: int = 20,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Fits Stage-1 estimator on (X_train, y_train) and returns (oof_train_preds, eval_preds, oof_mask)."""
         from sklearn.model_selection import StratifiedKFold
 
         def _sanitize_for_est(est, X_mat: np.ndarray) -> np.ndarray:
@@ -1975,43 +1996,38 @@ class TwoStageTournamentRunner:
             else:
                 est.fit(_sanitize_for_est(est, Xt), yt)
 
-        # Out-of-fold Stage-1 predictions on X_train to prevent in-sample leakage into Stage-2 MetaCalibrator
+        # Out-of-fold Stage-1 predictions on X_train to prevent in-sample leakage into Stage-2 MetaCalibrator.
+        # Track genuine OOF coverage via oof_mask; never fabricate in-sample fallback predictions.
         p1_oof = np.zeros(len(X_train), dtype=int)
+        oof_mask = np.zeros(len(X_train), dtype=bool)
         if train_dates is not None:
             purged_splits = cls.build_purged_inner_cv_splits(
                 train_dates=train_dates,
                 horizon_days=horizon_days,
                 embargo_sessions=max(5, int(horizon_days) // 4),
-                n_splits=3,
+                n_splits=4,
             )
             valid_splits = [
                 (tr_i, val_i) for tr_i, val_i in purged_splits
                 if len(np.unique(y_train[tr_i])) >= 2
             ]
-            if valid_splits:
-                for tr_i, val_i in valid_splits:
-                    fold_est = cls._build_stage1_estimator(cand_type)
-                    _fit_est(fold_est, X_train[tr_i], y_train[tr_i])
-                    p1_oof[val_i] = _predict_binary(fold_est, X_train[val_i])
-            else:
-                full_est_fallback = cls._build_stage1_estimator(cand_type)
-                _fit_est(full_est_fallback, X_train, y_train)
-                p1_oof = _predict_binary(full_est_fallback, X_train)
+            for tr_i, val_i in valid_splits:
+                fold_est = cls._build_stage1_estimator(cand_type)
+                _fit_est(fold_est, X_train[tr_i], y_train[tr_i])
+                p1_oof[val_i] = _predict_binary(fold_est, X_train[val_i])
+                oof_mask[val_i] = True
         elif len(np.unique(y_train)) >= 2 and min(np.sum(y_train == 0), np.sum(y_train == 1)) >= 3:
             skf = StratifiedKFold(n_splits=3, shuffle=False)
             for tr_i, val_i in skf.split(X_train, y_train):
                 fold_est = cls._build_stage1_estimator(cand_type)
                 _fit_est(fold_est, X_train[tr_i], y_train[tr_i])
                 p1_oof[val_i] = _predict_binary(fold_est, X_train[val_i])
-        else:
-            full_est_fallback = cls._build_stage1_estimator(cand_type)
-            _fit_est(full_est_fallback, X_train, y_train)
-            p1_oof = _predict_binary(full_est_fallback, X_train)
+                oof_mask[val_i] = True
 
         full_est = cls._build_stage1_estimator(cand_type)
         _fit_est(full_est, X_train, y_train)
         p1_eval = _predict_binary(full_est, X_eval)
-        return p1_oof, p1_eval
+        return p1_oof, p1_eval, oof_mask
 
     def _fit_and_predict_two_stage(
         self,
@@ -2032,7 +2048,7 @@ class TwoStageTournamentRunner:
                 X_eval = X_eval.copy()
                 X_eval[:, all_nan] = 0.0
         h_days = int(horizon_days if horizon_days is not None else self.horizon_days)
-        p1_oof, p1_eval = self._fit_and_predict_stage1(
+        p1_oof, p1_eval, oof_mask = self._fit_and_predict_stage1_with_mask(
             cand_type,
             X_train,
             y_train,
@@ -2040,20 +2056,30 @@ class TwoStageTournamentRunner:
             train_dates=train_dates,
             horizon_days=h_days,
         )
-        y_meta_train = ((y_train == 1) & (p1_oof == 1)).astype(int)
-        X_meta_train = np.hstack([X_train, p1_oof.reshape(-1, 1)])
+
+        # Fail closed if no genuine OOF Stage-1 predictions exist
+        if not np.any(oof_mask):
+            return p1_eval, np.full(len(X_eval), 0.50)
+
+        X_tr_oof = X_train[oof_mask]
+        y_tr_oof = y_train[oof_mask]
+        p1_tr_oof = p1_oof[oof_mask]
+        dates_oof = np.asarray(train_dates)[oof_mask] if train_dates is not None else None
+
+        y_meta_train = ((y_tr_oof == 1) & (p1_tr_oof == 1)).astype(int)
+        X_meta_train = np.hstack([X_tr_oof, p1_tr_oof.reshape(-1, 1)])
         X_meta_eval = np.hstack([X_eval, p1_eval.reshape(-1, 1)])
 
         if np.sum(y_meta_train) >= 5 and np.sum(1 - y_meta_train) >= 5:
             X_meta_tr_clean = np.nan_to_num(X_meta_train, nan=0.0, posinf=0.0, neginf=0.0)
             X_meta_ev_clean = np.nan_to_num(X_meta_eval, nan=0.0, posinf=0.0, neginf=0.0)
             meta_base = HistGradientBoostingClassifier(max_iter=30, max_leaf_nodes=10, random_state=42)
-            if train_dates is not None:
+            if dates_oof is not None:
                 purged_cal_splits = self.build_purged_inner_cv_splits(
-                    train_dates=train_dates,
+                    train_dates=dates_oof,
                     horizon_days=h_days,
                     embargo_sessions=max(5, h_days // 4),
-                    n_splits=3,
+                    n_splits=4,
                 )
                 valid_cal_splits = [
                     (tr_i, val_i) for tr_i, val_i in purged_cal_splits
@@ -2064,8 +2090,8 @@ class TwoStageTournamentRunner:
                     meta_cal.fit(X_meta_tr_clean, y_meta_train)
                     probs_eval = meta_cal.predict_proba(X_meta_ev_clean)[:, 1]
                 else:
-                    meta_base.fit(X_meta_tr_clean, y_meta_train)
-                    probs_eval = meta_base.predict_proba(X_meta_ev_clean)[:, 1]
+                    # Fail closed rather than falling back to unpurged CV or uncalibrated fit
+                    probs_eval = np.full(len(X_eval), 0.50)
             else:
                 meta_cal = CalibratedClassifierCV(estimator=meta_base, method="sigmoid", cv=3)
                 meta_cal.fit(X_meta_tr_clean, y_meta_train)
