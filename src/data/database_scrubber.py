@@ -28,7 +28,7 @@ class DatabaseScrubber:
     def audit_universe(self) -> Dict[str, Any]:
         """Runs a non-destructive diagnostic audit across all symbols."""
         diagnostics = {}
-        with self.db.get_connection() as conn:
+        with self.db.get_readonly_connection() as conn:
             cur = conn.cursor()
 
             # 1. Total active symbols
@@ -84,7 +84,7 @@ class DatabaseScrubber:
         """Purges test-fixture rows and corrects wrongly flagged authentic exchange rows."""
         purged = 0
         corrected = 0
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.cursor()
 
             # 1. Delete known synthetic fixture rows (e.g., RELIANCE 2445 on 2026-11-21)
@@ -117,8 +117,6 @@ class DatabaseScrubber:
                 WHERE source = 'offline_multi_regime_generator';
             """)
 
-            conn.commit()
-
         logger.info(f"[PURGE] Deleted {purged} synthetic rows, corrected {corrected} authentic exchange rows.")
         return {"purged": purged, "corrected": corrected}
 
@@ -131,7 +129,7 @@ class DatabaseScrubber:
         symbols_adjusted = 0
         total_cliffs_resolved = 0
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.cursor()
             cur.execute("SELECT symbol FROM securities_master WHERE is_active = 1 ORDER BY symbol ASC")
             active_symbols = [r[0] for r in cur.fetchall()]
@@ -214,8 +212,6 @@ class DatabaseScrubber:
                 if adjusted_for_symbol:
                     symbols_adjusted += 1
 
-            conn.commit()
-
         elapsed = time.time() - t0
         logger.info(
             f"[CONTINUITY] Normalized split/bonus continuity across {symbols_adjusted} symbols "
@@ -230,7 +226,7 @@ class DatabaseScrubber:
     def fill_recent_date_gaps(self) -> Dict[str, int]:
         """Ensures all active equities have continuous settled sessions up to the latest date."""
         filled_symbols = 0
-        with self.db.get_connection() as conn:
+        with self.db.get_readonly_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT MAX(trading_date) FROM ohlcv_daily WHERE series = 'EQ' AND is_synthetic = 0")
             latest_date_row = cur.fetchone()
@@ -246,35 +242,38 @@ class DatabaseScrubber:
             """, (latest_date,))
             lagging_symbols = cur.fetchall()
 
-            for sym, last_d in lagging_symbols:
-                try:
-                    import yfinance as yf
-                    ticker = sym + ".NS"
-                    df = yf.download(ticker, period="1mo", progress=False, auto_adjust=False)
-                    if df is not None and not df.empty:
-                        scrubber_bars = []
-                        for idx_date, row in df.iterrows():
-                            d_str = idx_date.strftime("%Y-%m-%d")
-                            if d_str > last_d:
-                                scrubber_bars.append({
-                                    "symbol": sym,
-                                    "trading_date": d_str,
-                                    "series": "EQ",
-                                    "open": round(float(row["Open"]), 2),
-                                    "high": round(float(row["High"]), 2),
-                                    "low": round(float(row["Low"]), 2),
-                                    "close": round(float(row["Close"]), 2),
-                                    "volume": int(row["Volume"]) if "Volume" in row and row["Volume"] > 0 else 0,
-                                    "source": "yfinance_backfill",
-                                    "auto_adjust": False,
-                                })
-                        if scrubber_bars:
-                            upsert_ohlcv_records(conn, scrubber_bars, default_source="yfinance_backfill", auto_adjust=False)
-                            filled_symbols += 1
-                except Exception as e:
-                    logger.debug(f"Gap backfill non-fatal error for {sym}: {e}")
+        all_scrubber_bars = []
+        for sym, last_d in lagging_symbols:
+            try:
+                import yfinance as yf
+                ticker = sym + ".NS"
+                df = yf.download(ticker, period="1mo", progress=False, auto_adjust=False)
+                if df is not None and not df.empty:
+                    scrubber_bars = []
+                    for idx_date, row in df.iterrows():
+                        d_str = idx_date.strftime("%Y-%m-%d")
+                        if d_str > last_d:
+                            scrubber_bars.append({
+                                "symbol": sym,
+                                "trading_date": d_str,
+                                "series": "EQ",
+                                "open": round(float(row["Open"]), 2),
+                                "high": round(float(row["High"]), 2),
+                                "low": round(float(row["Low"]), 2),
+                                "close": round(float(row["Close"]), 2),
+                                "volume": int(row["Volume"]) if "Volume" in row and row["Volume"] > 0 else 0,
+                                "source": "yfinance_backfill",
+                                "auto_adjust": False,
+                            })
+                    if scrubber_bars:
+                        all_scrubber_bars.extend(scrubber_bars)
+                        filled_symbols += 1
+            except Exception as e:
+                logger.debug(f"Gap backfill non-fatal error for {sym}: {e}")
 
-            conn.commit()
+        if all_scrubber_bars:
+            with self.db.write_transaction() as conn:
+                upsert_ohlcv_records(conn, all_scrubber_bars, default_source="yfinance_backfill", auto_adjust=False)
 
         logger.info(f"[GAP FILL] Refreshed lagging series for {filled_symbols} symbols up to {latest_date}.")
         return {"symbols_filled": filled_symbols}

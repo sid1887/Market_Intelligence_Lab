@@ -114,7 +114,7 @@ class FullSpectrumHarvester:
 
     def _ensure_tables(self) -> None:
         """Ensures index_daily, corporate_disclosures, and backfill_checkpoints exist."""
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS backfill_checkpoints (
                     pipeline TEXT PRIMARY KEY,
@@ -143,7 +143,6 @@ class FullSpectrumHarvester:
                     PRIMARY KEY (index_name, trading_date, index_type)
                 );
             """)
-            conn.commit()
 
     # ─────────────────────────────────────────────────────────────────────────
     # 1. RESOLVE GENERIC "EQUITIES" SECTORS
@@ -175,7 +174,7 @@ class FullSpectrumHarvester:
         symbols_to_fetch_yf: List[Dict[str, Any]] = []
 
         # Pass 1: Local curated dictionary lookup
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             for row in unmapped:
                 sym = row["symbol"]
                 if sym in curated_map:
@@ -188,7 +187,6 @@ class FullSpectrumHarvester:
                     resolved_count += 1
                 else:
                     symbols_to_fetch_yf.append(dict(row))
-            conn.commit()
 
         logger.info(f"[SECTOR RESOLUTION] Pass 1 (Curated Dictionary) resolved {resolved_count} equities. Fetching remaining {len(symbols_to_fetch_yf)} via yfinance...")
 
@@ -208,24 +206,26 @@ class FullSpectrumHarvester:
             return sym, None, None
 
         if symbols_to_fetch_yf:
+            sector_updates = []
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {executor.submit(_fetch_yf_sector, item): item for item in symbols_to_fetch_yf}
-                with self.db.get_connection() as conn:
-                    for f in as_completed(futures):
-                        try:
-                            s, raw_sec, raw_ind = f.result()
-                            if raw_sec:
-                                canonical = self._map_to_canonical(raw_sec, raw_ind)
-                                industry = raw_ind or canonical
-                                conn.execute("""
-                                    UPDATE securities_master
-                                    SET sector = ?, industry = ?, updated_at = ?
-                                    WHERE symbol = ?
-                                """, (canonical, industry, datetime.datetime.now(datetime.timezone.utc).isoformat(), s))
-                                resolved_count += 1
-                        except Exception as e:
-                            logger.debug(f"Failed to resolve sector for {f}: {e}")
-                    conn.commit()
+                for f in as_completed(futures):
+                    try:
+                        s, raw_sec, raw_ind = f.result()
+                        if raw_sec:
+                            canonical = self._map_to_canonical(raw_sec, raw_ind)
+                            industry = raw_ind or canonical
+                            sector_updates.append((canonical, industry, datetime.datetime.now(datetime.timezone.utc).isoformat(), s))
+                    except Exception as e:
+                        logger.debug(f"Failed to resolve sector for {f}: {e}")
+            if sector_updates:
+                with self.db.write_transaction() as conn:
+                    conn.executemany("""
+                        UPDATE securities_master
+                        SET sector = ?, industry = ?, updated_at = ?
+                        WHERE symbol = ?
+                    """, sector_updates)
+                resolved_count += len(sector_updates)
 
         logger.info(f"[SECTOR RESOLUTION] Completed: {resolved_count}/{total_unmapped} equities mapped to canonical sectors.")
         return {"resolved": resolved_count, "total": total_unmapped}
@@ -258,43 +258,43 @@ class FullSpectrumHarvester:
         total_inserted = 0
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        with self.db.get_connection() as conn:
-            for filepath in files:
-                try:
-                    with open(filepath, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    if not isinstance(data, list):
+        for filepath in files:
+            try:
+                with open(filepath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, list):
+                    continue
+
+                fname = os.path.basename(filepath)
+                idx_type = "TRI" if "TRI" in fname.upper() else "PRI"
+
+                rows_to_insert = []
+                for item in data:
+                    raw_date = item.get("HistoricalDate")
+                    if not raw_date:
+                        continue
+                    try:
+                        # Format: "23 Oct 2026"
+                        trading_date = datetime.datetime.strptime(raw_date.strip(), "%d %b %Y").strftime("%Y-%m-%d")
+                    except Exception:
                         continue
 
-                    fname = os.path.basename(filepath)
-                    idx_type = "TRI" if "TRI" in fname.upper() else "PRI"
+                    raw_name = item.get("INDEX_NAME") or item.get("Index Name") or fname.split("_")[1]
+                    index_name = raw_name.strip().upper()
+                    close_val = float(str(item.get("CLOSE", "0")).replace(",", ""))
+                    open_val = float(str(item.get("OPEN", "0")).replace(",", "")) if item.get("OPEN") else None
+                    high_val = float(str(item.get("HIGH", "0")).replace(",", "")) if item.get("HIGH") else None
+                    low_val = float(str(item.get("LOW", "0")).replace(",", "")) if item.get("LOW") else None
 
-                    rows_to_insert = []
-                    for item in data:
-                        raw_date = item.get("HistoricalDate")
-                        if not raw_date:
-                            continue
-                        try:
-                            # Format: "23 Oct 2026"
-                            trading_date = datetime.datetime.strptime(raw_date.strip(), "%d %b %Y").strftime("%Y-%m-%d")
-                        except Exception:
-                            continue
+                    rows_to_insert.append((
+                        index_name, trading_date, idx_type,
+                        open_val, high_val, low_val, close_val,
+                        None, None, None, None,
+                        "raw_archive", now_ts
+                    ))
 
-                        raw_name = item.get("INDEX_NAME") or item.get("Index Name") or fname.split("_")[1]
-                        index_name = raw_name.strip().upper()
-                        close_val = float(str(item.get("CLOSE", "0")).replace(",", ""))
-                        open_val = float(str(item.get("OPEN", "0")).replace(",", "")) if item.get("OPEN") else None
-                        high_val = float(str(item.get("HIGH", "0")).replace(",", "")) if item.get("HIGH") else None
-                        low_val = float(str(item.get("LOW", "0")).replace(",", "")) if item.get("LOW") else None
-
-                        rows_to_insert.append((
-                            index_name, trading_date, idx_type,
-                            open_val, high_val, low_val, close_val,
-                            None, None, None, None,
-                            "raw_archive", now_ts
-                        ))
-
-                    if rows_to_insert:
+                if rows_to_insert:
+                    with self.db.write_transaction() as conn:
                         conn.executemany("""
                             INSERT OR REPLACE INTO index_daily (
                                 index_name, trading_date, index_type,
@@ -303,10 +303,9 @@ class FullSpectrumHarvester:
                                 source, retrieval_timestamp
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """, rows_to_insert)
-                        conn.commit()
-                        total_inserted += len(rows_to_insert)
-                except Exception as e:
-                    logger.warning(f"Error processing index file {filepath}: {e}")
+                    total_inserted += len(rows_to_insert)
+            except Exception as e:
+                logger.warning(f"Error processing index file {filepath}: {e}")
 
         logger.info(f"[INDEX INGESTION] Inserted/updated {total_inserted} records from data/raw/indices/.")
         return total_inserted
@@ -322,36 +321,36 @@ class FullSpectrumHarvester:
         inserted_count = 0
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        with self.db.get_connection() as conn:
-            for filepath in files:
-                try:
-                    with open(filepath, "r", encoding="utf-8") as f:
-                        content = json.load(f)
+        for filepath in files:
+            try:
+                with open(filepath, "r", encoding="utf-8") as f:
+                    content = json.load(f)
 
-                    symbol = content.get("symbol")
-                    records = content.get("data", [])
-                    if not symbol or not records:
-                        continue
+                symbol = content.get("symbol")
+                records = content.get("data", [])
+                if not symbol or not records:
+                    continue
 
-                    insert_rows = []
-                    for r in records:
-                        seq_id = str(r.get("seq_id") or r.get("dt") or r.get("sort_date"))
-                        disc_id = f"nse-{symbol}-{seq_id}"
-                        sort_dt = r.get("sort_date") or r.get("an_dt") or ""
-                        broadcast_ts = sort_dt if "T" in sort_dt else sort_dt.replace(" ", "T")
-                        effective_session = sort_dt[:10] if len(sort_dt) >= 10 else ""
-                        category = r.get("desc") or "GENERAL"
-                        subject = r.get("desc") or "Corporate Announcement"
-                        summary = r.get("attchmntText") or subject
-                        url = r.get("attchmntFile")
+                insert_rows = []
+                for r in records:
+                    seq_id = str(r.get("seq_id") or r.get("dt") or r.get("sort_date"))
+                    disc_id = f"nse-{symbol}-{seq_id}"
+                    sort_dt = r.get("sort_date") or r.get("an_dt") or ""
+                    broadcast_ts = sort_dt if "T" in sort_dt else sort_dt.replace(" ", "T")
+                    effective_session = sort_dt[:10] if len(sort_dt) >= 10 else ""
+                    category = r.get("desc") or "GENERAL"
+                    subject = r.get("desc") or "Corporate Announcement"
+                    summary = r.get("attchmntText") or subject
+                    url = r.get("attchmntFile")
 
-                        insert_rows.append((
-                            disc_id, symbol, broadcast_ts, effective_session,
-                            category, subject, summary, url, now_ts,
-                            "VERIFIED", "EXCHANGE_OFFICIAL"
-                        ))
+                    insert_rows.append((
+                        disc_id, symbol, broadcast_ts, effective_session,
+                        category, subject, summary, url, now_ts,
+                        "VERIFIED", "EXCHANGE_OFFICIAL"
+                    ))
 
-                    if insert_rows:
+                if insert_rows:
+                    with self.db.write_transaction() as conn:
                         conn.executemany("""
                             INSERT OR IGNORE INTO corporate_disclosures (
                                 disclosure_id, symbol, broadcast_timestamp, effective_session_date,
@@ -359,10 +358,9 @@ class FullSpectrumHarvester:
                                 verification_status, audit_status
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """, insert_rows)
-                        conn.commit()
-                        inserted_count += len(insert_rows)
-                except Exception as e:
-                    logger.debug(f"Error reading disclosure file {filepath}: {e}")
+                    inserted_count += len(insert_rows)
+            except Exception as e:
+                logger.debug(f"Error reading disclosure file {filepath}: {e}")
 
         logger.info(f"[DISCLOSURE INGESTION] Ingested {inserted_count} official corporate filings.")
         return inserted_count
@@ -378,17 +376,17 @@ class FullSpectrumHarvester:
         inserted_count = 0
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        with self.db.get_connection() as conn:
-            for filepath in files:
-                try:
-                    with open(filepath, "r", encoding="utf-8") as f:
-                        content = json.load(f)
+        for filepath in files:
+            try:
+                with open(filepath, "r", encoding="utf-8") as f:
+                    content = json.load(f)
 
-                    symbol = content.get("symbol")
-                    statements = content.get("statements", [])
-                    if not symbol or not statements:
-                        continue
+                symbol = content.get("symbol")
+                statements = content.get("statements", [])
+                if not symbol or not statements:
+                    continue
 
+                with self.db.write_transaction() as conn:
                     for s in statements:
                         period_end = s.get("period_end_date")
                         if not period_end:
@@ -419,9 +417,8 @@ class FullSpectrumHarvester:
                             now_ts
                         ))
                         inserted_count += 1
-                    conn.commit()
-                except Exception as e:
-                    logger.debug(f"Error parsing financial statement file {filepath}: {e}")
+            except Exception as e:
+                logger.debug(f"Error parsing financial statement file {filepath}: {e}")
 
         logger.info(f"[FINANCIALS INGESTION] Ingested {inserted_count} structured statement periods.")
         return inserted_count
@@ -436,34 +433,34 @@ class FullSpectrumHarvester:
         inserted_bars = 0
         now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        with self.db.get_connection() as conn:
-            for idx_name, meta in NSE_SECTORAL_INDICES.items():
-                yf_ticker = meta["ticker"]
-                idx_type = meta["type"]
-                try:
-                    t = yf.Ticker(yf_ticker)
-                    hist = t.history(period="max", auto_adjust=False)
-                    if hist.empty:
-                        logger.warning(f"Could not retrieve history for index {idx_name} ({yf_ticker})")
-                        continue
+        for idx_name, meta in NSE_SECTORAL_INDICES.items():
+            yf_ticker = meta["ticker"]
+            idx_type = meta["type"]
+            try:
+                t = yf.Ticker(yf_ticker)
+                hist = t.history(period="max", auto_adjust=False)
+                if hist.empty:
+                    logger.warning(f"Could not retrieve history for index {idx_name} ({yf_ticker})")
+                    continue
 
-                    insert_rows = []
-                    for ts, row in hist.iterrows():
-                        date_str = ts.strftime("%Y-%m-%d")
-                        insert_rows.append((
-                            idx_name,
-                            date_str,
-                            idx_type,
-                            float(row["Open"]),
-                            float(row["High"]),
-                            float(row["Low"]),
-                            float(row["Close"]),
-                            int(row["Volume"]) if pd.notnull(row["Volume"]) else None,
-                            None, None, None,
-                            "yfinance_index",
-                            now_ts
-                        ))
+                insert_rows = []
+                for ts, row in hist.iterrows():
+                    date_str = ts.strftime("%Y-%m-%d")
+                    insert_rows.append((
+                        idx_name,
+                        date_str,
+                        idx_type,
+                        float(row["Open"]),
+                        float(row["High"]),
+                        float(row["Low"]),
+                        float(row["Close"]),
+                        int(row["Volume"]) if pd.notnull(row["Volume"]) else None,
+                        None, None, None,
+                        "yfinance_index",
+                        now_ts
+                    ))
 
+                with self.db.write_transaction() as conn:
                     conn.executemany("""
                         INSERT OR REPLACE INTO index_daily (
                             index_name, trading_date, index_type,
@@ -472,11 +469,10 @@ class FullSpectrumHarvester:
                             source, retrieval_timestamp
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, insert_rows)
-                    conn.commit()
-                    inserted_bars += len(insert_rows)
-                    logger.info(f"[INDEX FETCH] Ingested {len(insert_rows)} daily bars for {idx_name} ({yf_ticker}).")
-                except Exception as e:
-                    logger.warning(f"Error fetching sectoral index {idx_name}: {e}")
+                inserted_bars += len(insert_rows)
+                logger.info(f"[INDEX FETCH] Ingested {len(insert_rows)} daily bars for {idx_name} ({yf_ticker}).")
+            except Exception as e:
+                logger.warning(f"Error fetching sectoral index {idx_name}: {e}")
 
         logger.info(f"[SECTORAL INDICES] Total index bars harvested: {inserted_bars}")
         return inserted_bars
@@ -562,18 +558,17 @@ class FullSpectrumHarvester:
                 executor.submit(_fetch_ticker_history, row["symbol"], row["listing_date"]): row["symbol"]
                 for row in targets
             }
-            with self.db.get_connection() as conn:
-                for f in as_completed(future_to_sym):
-                    sym = future_to_sym[f]
-                    try:
-                        s, rows = f.result()
-                        if rows:
+            for f in as_completed(future_to_sym):
+                sym = future_to_sym[f]
+                try:
+                    s, rows = f.result()
+                    if rows:
+                        with self.db.write_transaction() as conn:
                             upsert_ohlcv_records(conn, rows, default_source="yfinance_backfill", auto_adjust=False)
-                            conn.commit()
-                            total_bars_inserted += len(rows)
-                            logger.info(f"[TICKER BACKFILL] Ingested {len(rows)} bars for {sym}.")
-                    except Exception as e:
-                        logger.warning(f"Failed backfilling ticker {sym}: {e}")
+                        total_bars_inserted += len(rows)
+                        logger.info(f"[TICKER BACKFILL] Ingested {len(rows)} bars for {sym}.")
+                except Exception as e:
+                    logger.warning(f"Failed backfilling ticker {sym}: {e}")
 
         logger.info(f"[TICKER BACKFILL] Successfully backfilled {len(targets)} tickers with {total_bars_inserted:,} bars.")
         return {"backfilled": len(targets), "total_bars": total_bars_inserted}
@@ -643,12 +638,12 @@ class FullSpectrumHarvester:
                 executor.submit(_fetch_fundamentals, row["symbol"], row["sector"]): row["symbol"]
                 for row in targets
             }
-            with self.db.get_connection() as conn:
-                for f in as_completed(future_to_sym):
-                    sym = future_to_sym[f]
-                    try:
-                        s, metrics = f.result()
-                        if metrics:
+            for f in as_completed(future_to_sym):
+                sym = future_to_sym[f]
+                try:
+                    s, metrics = f.result()
+                    if metrics:
+                        with self.db.write_transaction() as conn:
                             # 1. Update latest quant_factors_daily row
                             conn.execute("""
                                 UPDATE quant_factors_daily
@@ -690,10 +685,9 @@ class FullSpectrumHarvester:
                                 metrics.get("roe_pct"), metrics.get("opm_pct"), metrics.get("debt_to_equity"),
                                 metrics.get("ttm_pe"), metrics.get("sector") or "General", now_ts
                             ))
-                            conn.commit()
-                            enriched_count += 1
-                    except Exception as e:
-                        logger.debug(f"Error enriching fundamentals for {sym}: {e}")
+                        enriched_count += 1
+                except Exception as e:
+                    logger.debug(f"Error enriching fundamentals for {sym}: {e}")
 
         logger.info(f"[FUNDAMENTALS ENRICHMENT] Enriched {enriched_count}/{len(targets)} active equities with fundamental metrics.")
         return {"enriched": enriched_count}

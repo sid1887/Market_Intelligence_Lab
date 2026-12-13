@@ -4039,3 +4039,49 @@ def test_screener_cache_generation_race_and_cloud_ingest_final_statuses(tmp_path
     assert st_fatal["unavailable_symbols"] == ["DRONACHRYA"]
     assert any("YFINANCE_429_RATE_LIMIT" in e for e in st_fatal["provider_errors"])
     assert "SECRET_INTERNAL_TRACEBACK_TOKEN_XYZ" not in st_fatal["message"]
+
+
+def test_workstream_c01_tradebook_and_data_multi_step_rollback(tmp_path):
+    """Verify multi-step write_transaction() rollback in tradebook_engine, database_scrubber, and historical_backfill."""
+    import pytest
+    from src.portfolio.tradebook_engine import EncryptedTradebookEngine
+    from src.data.database_scrubber import DatabaseScrubber
+
+    db = DatabaseManager(str(tmp_path / "c01_multi_rollback.db"))
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO real_closed_roundtrips (
+                isin, symbol, scrip_name, qty, buy_date, sell_date, hold_days,
+                avg_buy_price, buy_value, avg_sell_price, sell_value, gross_pnl,
+                trade_charges, stt, dp_charge, net_pnl, net_return_pct, outcome
+            ) VALUES ('INE000TCS001', 'TCS', 'TCS Ltd', 10, '2026-01-01', '2026-01-10', 9,
+                      100.0, 1000.0, 120.0, 1200.0, 200.0, 10.0, 2.0, 23.60, 166.40, 16.64, 'WIN')
+            """
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+            "source, provenance_class, data_status) VALUES ('RELIANCE', '2026-11-21', 'EQ', 2400.0, 2450.0, 2390.0, 2445.0, 2445.0, 2000000, "
+            "'RAW_EXCHANGE', 1, 0, 0, 0, 'INTERNAL_SYNC', 'VENDOR_OBSERVED', 'provisional_vendor')"
+        )
+
+    # 1. TradebookEngine: drop real_dp_charges mid-way so _reconcile_dp_charges_per_settlement fails AFTER resetting dp_charge = 0.0 -> must roll back to 23.60!
+    with db.write_transaction() as conn:
+        conn.execute("DROP TABLE real_dp_charges")
+    tb = EncryptedTradebookEngine(db=db)
+    with pytest.raises(Exception):
+        tb._reconcile_dp_charges_per_settlement()
+    with db.get_readonly_connection() as conn:
+        dp_val = conn.execute("SELECT dp_charge FROM real_closed_roundtrips WHERE symbol = 'TCS'").fetchone()[0]
+    assert abs(float(dp_val) - 23.60) < 1e-6
+
+    # 2. DatabaseScrubber: drop quant_factors_daily so purge_synthetic_pollution fails AFTER DELETE FROM ohlcv_daily -> must roll back deleted RELIANCE bar!
+    with db.write_transaction() as conn:
+        conn.execute("DROP TABLE quant_factors_daily")
+    scrubber = DatabaseScrubber(db=db)
+    with pytest.raises(Exception):
+        scrubber.purge_synthetic_pollution()
+    with db.get_readonly_connection() as conn:
+        rel_cnt = conn.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'RELIANCE' AND trading_date = '2026-11-21'").fetchone()[0]
+    assert rel_cnt == 1

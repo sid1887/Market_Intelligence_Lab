@@ -54,7 +54,7 @@ class Bhavcopy10YHarvester:
 
     def _ensure_checkpoint_table(self) -> None:
         """Initializes backfill_checkpoints table if not already present."""
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS backfill_checkpoints (
                     pipeline TEXT PRIMARY KEY,
@@ -65,7 +65,6 @@ class Bhavcopy10YHarvester:
                     updated_at TEXT
                 );
             """)
-            conn.commit()
 
     def get_checkpoint(self) -> Dict[str, Any]:
         """Loads existing backfill checkpoint."""
@@ -96,7 +95,7 @@ class Bhavcopy10YHarvester:
     ) -> None:
         """Atomically persists backfill checkpoint progress."""
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 INSERT INTO backfill_checkpoints (
                     pipeline, last_completed_date, earliest_completed_date, status, records_harvested, updated_at
@@ -115,7 +114,6 @@ class Bhavcopy10YHarvester:
                 records_harvested,
                 now_iso
             ))
-            conn.commit()
 
     def load_corporate_action_adjustments(self) -> Dict[str, List[Dict[str, Any]]]:
         """
@@ -270,11 +268,10 @@ class Bhavcopy10YHarvester:
                     }
                     for r in hot_records
                 ]
-                with self.db.get_connection() as conn:
+                with self.db.write_transaction() as conn:
                     written = upsert_ohlcv_records(
                         conn, bar_dicts, default_source="NSE_BHAVCOPY_ARCHIVE", auto_adjust=False
                     )
-                    conn.commit()
                 logger.info(f"Upserted {written} hot-tier bars into SQLite ohlcv_daily.")
 
         # 3. Update checkpoint
@@ -365,7 +362,7 @@ class Bhavcopy10YHarvester:
 
         if updates:
             # Align to canonical quant_factors_daily columns (updated_at timestamp) instead of dropped legacy cols
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.executemany("""
                     INSERT INTO quant_factors_daily (
                         symbol, trading_date, is_orphaned, updated_at
@@ -373,7 +370,6 @@ class Bhavcopy10YHarvester:
                     ON CONFLICT(symbol, trading_date) DO UPDATE SET
                         updated_at = excluded.updated_at;
                 """, [(u[0], u[1], u[5]) for u in updates])
-                conn.commit()
 
         logger.info(f"Computed and upserted microstructure features for {len(updates)} daily bars.")
         return len(updates)

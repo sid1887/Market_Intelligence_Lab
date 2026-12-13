@@ -180,7 +180,7 @@ class InstrumentMaster:
     def sync_listing_dates_to_db(self) -> int:
         """Synchronizes authoritative listing dates into securities_master."""
         updated = 0
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             for sym, ld in NSE_LISTING_DATES.items():
                 cur = conn.execute(
                     "UPDATE securities_master SET listing_date = ? WHERE symbol = ?",
@@ -188,6 +188,5 @@ class InstrumentMaster:
                 )
                 if cur.rowcount > 0:
                     updated += cur.rowcount
-            conn.commit()
         logger.info(f"Synchronized listing dates for {updated} securities in securities_master.")
         return updated

@@ -50,7 +50,7 @@ class HistoricalBackfillCoordinator:
 
     def _ensure_system_events_table(self) -> None:
         """Ensures system_events table exists for telemetry publishing."""
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS system_events (
                     event_id TEXT PRIMARY KEY,
@@ -59,7 +59,6 @@ class HistoricalBackfillCoordinator:
                     created_at TEXT NOT NULL
                 );
             """)
-            conn.commit()
 
     def get_universe_symbols(self) -> List[str]:
         """
@@ -104,7 +103,7 @@ class HistoricalBackfillCoordinator:
             f"= {total_units} target work units ({start_year}-01 to {end_year}-{end_month:02d})."
         )
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             records = []
             for sym in sym_list:
                 for y, m in ym_pairs:
@@ -118,7 +117,6 @@ class HistoricalBackfillCoordinator:
                     latest_date_ingested, error_message, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, records)
-            conn.commit()
 
         stats = self.get_checkpoint_stats()
         logger.info(
@@ -252,7 +250,7 @@ class HistoricalBackfillCoordinator:
         evt_id = f"evt_{uuid.uuid4().hex[:12]}"
         payload_str = json.dumps(event_data)
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             # 1. system_events
             conn.execute("""
                 INSERT INTO system_events (event_id, event_type, payload_json, created_at)
@@ -267,8 +265,6 @@ class HistoricalBackfillCoordinator:
                     INSERT INTO job_events (job_id, sequence, event_type, stage, payload_json, created_at)
                     VALUES (?, ?, 'PROGRESS', 'HISTORICAL_BACKFILL_PROGRESS', ?, ?)
                 """, (job_id, seq, payload_str, now_iso))
-
-            conn.commit()
 
     def execute_backfill_batch(
         self,
@@ -314,7 +310,7 @@ class HistoricalBackfillCoordinator:
                     f"Backfill chunk {chk_id}: {sym} not yet listed on NSE in {y}-{m:02d} "
                     f"(IPO listing date: {ld}). Marking NOT_YET_LISTED with 0 rows."
                 )
-                with self.db.get_connection() as conn:
+                with self.db.write_transaction() as conn:
                     conn.execute("""
                         UPDATE backfill_sync_checkpoints
                         SET status = 'NOT_YET_LISTED',
@@ -325,7 +321,6 @@ class HistoricalBackfillCoordinator:
                             updated_at = ?
                         WHERE checkpoint_id = ?
                     """, (f"Instrument unlisted prior to {ld}", now_iso, chk_id))
-                    conn.commit()
 
                 not_yet_listed_count += 1
                 processed_count += 1
@@ -339,7 +334,7 @@ class HistoricalBackfillCoordinator:
 
                 if bars and len(bars) > 0:
                     from src.data.price_policy import upsert_ohlcv_records
-                    with self.db.get_connection() as conn:
+                    with self.db.write_transaction() as conn:
                         upsert_ohlcv_records(conn, bars, default_source="nse_bhavcopy", auto_adjust=False)
 
                         earliest_d = min(b["trading_date"] for b in bars)
@@ -355,7 +350,6 @@ class HistoricalBackfillCoordinator:
                                 updated_at = ?
                             WHERE checkpoint_id = ?
                         """, (len(bars), earliest_d, latest_d, now_iso, chk_id))
-                        conn.commit()
 
                     processed_count += 1
                     logger.info(f"Backfill chunk {chk_id}: Ingested {len(bars)} authentic bars for {sym}.")
@@ -366,7 +360,7 @@ class HistoricalBackfillCoordinator:
                         f"Backfill chunk {chk_id}: Authentic exchange bhavcopy missing for {sym} "
                         f"in {y}-{m:02d}. Recording MISSING_SOURCE_DATA without price fabrication."
                     )
-                    with self.db.get_connection() as conn:
+                    with self.db.write_transaction() as conn:
                         conn.execute("""
                             UPDATE backfill_sync_checkpoints
                             SET status = 'MISSING_SOURCE_DATA',
@@ -381,7 +375,6 @@ class HistoricalBackfillCoordinator:
                             now_iso,
                             chk_id
                         ))
-                        conn.commit()
 
                     missing_source_count += 1
                     processed_count += 1
@@ -390,7 +383,7 @@ class HistoricalBackfillCoordinator:
                 logger.error(f"Failed processing backfill chunk {chk_id} for {sym}: {e}", exc_info=True)
                 failed_count += 1
                 err_iso = datetime.now(timezone.utc).isoformat()
-                with self.db.get_connection() as conn:
+                with self.db.write_transaction() as conn:
                     conn.execute("""
                         UPDATE backfill_sync_checkpoints
                         SET status = 'FAILED',
@@ -398,7 +391,6 @@ class HistoricalBackfillCoordinator:
                             updated_at = ?
                         WHERE checkpoint_id = ?
                     """, (str(e), err_iso, chk_id))
-                    conn.commit()
 
             # Emit progress telemetry
             current_stats = self.get_checkpoint_stats()
@@ -488,7 +480,7 @@ class HistoricalBackfillCoordinator:
         missing_source_count = 0
 
         # 3. Process universe and insert atomically per month
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             for chk_id, sym in chunks:
                 # Guard 1: Pre-IPO check
                 if self.instrument_master.is_month_prior_to_listing(sym, year, month):
@@ -548,8 +540,6 @@ class HistoricalBackfillCoordinator:
                         chk_id
                     ))
                     missing_source_count += 1
-
-            conn.commit()
 
         # Free memory of older months
         self.fetcher.clear_month_cache(keep_latest=True)

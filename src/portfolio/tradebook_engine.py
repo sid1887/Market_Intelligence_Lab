@@ -121,7 +121,7 @@ class EncryptedTradebookEngine:
         (symbol, qty, round(avg_buy, 2), round(avg_sell, 2)) matches a complete row
         having non-empty isin and sell_date.
         """
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.cursor()
             cur.execute("""
                 DELETE FROM real_closed_roundtrips
@@ -138,15 +138,14 @@ class EncryptedTradebookEngine:
                   );
             """)
             deleted = cur.rowcount
-            if deleted > 0:
-                conn.commit()
-                logger.info(f"EncryptedTradebookEngine: Deduplicated {deleted} incomplete rows in real_closed_roundtrips.")
-                try:
-                    from src.storage.durable_state import mark_state_dirty
-                    mark_state_dirty()
-                except Exception:
-                    pass
-            return deleted
+        if deleted > 0:
+            logger.info(f"EncryptedTradebookEngine: Deduplicated {deleted} incomplete rows in real_closed_roundtrips.")
+            try:
+                from src.storage.durable_state import mark_state_dirty
+                mark_state_dirty()
+            except Exception:
+                pass
+        return deleted
 
     # =========================================================================
     # MULTI-REPORT ZERO-PII IN-MEMORY PARSER
@@ -484,14 +483,13 @@ class EncryptedTradebookEngine:
             ))
 
         if rows_to_insert:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.executemany("""
                     INSERT OR REPLACE INTO real_trade_executions (
                         order_id, trade_id, symbol, scrip_name, side, trade_date, qty, price,
                         brokerage, gst, stt, sebi_tax, exchange_charges, stamp_duty, total_charges, segment, exchange
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, rows_to_insert)
-                conn.commit()
             inserted_count = len(rows_to_insert)
 
         return inserted_count
@@ -639,24 +637,24 @@ class EncryptedTradebookEngine:
                     charges, stt, closing_rate, curr_val, unreal_pnl, unreal_pct
                 ))
 
-        with self.db.get_connection() as conn:
-            if closed_rows:
-                conn.executemany("""
-                    INSERT OR REPLACE INTO real_closed_roundtrips (
-                        isin, symbol, scrip_name, qty, buy_date, sell_date, hold_days,
-                        avg_buy_price, buy_value, avg_sell_price, sell_value, gross_pnl,
-                        trade_charges, stt, dp_charge, net_pnl, net_return_pct, outcome
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, closed_rows)
+        if closed_rows or open_rows:
+            with self.db.write_transaction() as conn:
+                if closed_rows:
+                    conn.executemany("""
+                        INSERT OR REPLACE INTO real_closed_roundtrips (
+                            isin, symbol, scrip_name, qty, buy_date, sell_date, hold_days,
+                            avg_buy_price, buy_value, avg_sell_price, sell_value, gross_pnl,
+                            trade_charges, stt, dp_charge, net_pnl, net_return_pct, outcome
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, closed_rows)
 
-            if open_rows:
-                conn.executemany("""
-                    INSERT OR REPLACE INTO real_open_holdings (
-                        isin, symbol, scrip_name, qty, avg_buy_price, buy_value,
-                        charges, stt, closing_rate, current_value, unrealized_pnl, unrealized_pnl_pct
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, open_rows)
-            conn.commit()
+                if open_rows:
+                    conn.executemany("""
+                        INSERT OR REPLACE INTO real_open_holdings (
+                            isin, symbol, scrip_name, qty, avg_buy_price, buy_value,
+                            charges, stt, closing_rate, current_value, unrealized_pnl, unrealized_pnl_pct
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, open_rows)
 
         return len(closed_rows), len(open_rows)
 
@@ -717,13 +715,12 @@ class EncryptedTradebookEngine:
                 dp_rows.append(("", desc, post_date or "", 0, 3.50, 16.50, 3.60, debit or DEFAULT_ANGEL_ONE_DP_CHARGE))
 
         if dp_rows:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.executemany("""
                     INSERT OR IGNORE INTO real_dp_charges (
                         isin, scrip_name, charge_date, qty_sold, cdsl_charge, angelone_charge, gst, total_charge
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, dp_rows)
-                conn.commit()
 
         return len(dp_rows)
 
@@ -769,7 +766,7 @@ class EncryptedTradebookEngine:
         c_net = self._find_col_in_dict(col_map, ["net pnl", "net profit"])
 
         rows_merged = 0
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             for row in sheet.iter_rows(min_row=anchor_row + 1, values_only=True):
                 if not row or all(v is None for v in row):
                     continue
@@ -817,7 +814,6 @@ class EncryptedTradebookEngine:
                         gross_pnl, trade_taxes, dp_charge, net_pnl, net_ret, outcome
                     ))
                 rows_merged += 1
-            conn.commit()
 
         return rows_merged
 
@@ -878,13 +874,12 @@ class EncryptedTradebookEngine:
                 cap_rows.append((tx_desc, tx_date, voucher, debit, credit, bal))
 
         if cap_rows:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.executemany("""
                     INSERT OR IGNORE INTO real_capital_ledger (
                         transaction_type, tx_date, voucher, debit, credit, running_balance
                     ) VALUES (?, ?, ?, ?, ?, ?)
                 """, cap_rows)
-                conn.commit()
 
         return len(cap_rows)
 
@@ -946,13 +941,12 @@ class EncryptedTradebookEngine:
             dp_rows.append((isin, scrip_name, chg_date, qty_sold, cdsl, angel, gst, total))
 
         if dp_rows:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.executemany("""
                     INSERT OR REPLACE INTO real_dp_charges (
                         isin, scrip_name, charge_date, qty_sold, cdsl_charge, angelone_charge, gst, total_charge
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, dp_rows)
-                conn.commit()
 
         return len(dp_rows)
 
@@ -967,7 +961,7 @@ class EncryptedTradebookEngine:
         (assigned to the first lot of that (isin, sell_date) or matched from real_dp_charges),
         never once per closed FIFO lot. Updates True Net Realized P&L = Gross - Taxes - DP.
         """
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("UPDATE real_closed_roundtrips SET dp_charge = 0.0;")
 
             rows = conn.execute(
@@ -1009,11 +1003,11 @@ class EncryptedTradebookEngine:
                     net_return_pct = CASE WHEN COALESCE(buy_value, 0.0) > 0 THEN ROUND(((COALESCE(gross_pnl, 0.0) - COALESCE(trade_charges, 0.0) - COALESCE(dp_charge, 0.0)) / buy_value) * 100.0, 2) ELSE 0.0 END,
                     outcome = CASE WHEN (COALESCE(gross_pnl, 0.0) - COALESCE(trade_charges, 0.0) - COALESCE(dp_charge, 0.0)) > 0 THEN 'WIN' ELSE 'LOSS' END
             """)
-            conn.commit()
 
     def _enrich_open_holdings_live_ltp(self) -> None:
         """Enriches open holdings with live/latest LTP from ohlcv_daily."""
-        with self.db.get_connection() as conn:
+        updates = []
+        with self.db.get_readonly_connection() as conn:
             holdings = conn.execute("SELECT id, symbol, isin, qty, avg_buy_price, buy_value FROM real_open_holdings").fetchall()
             for hid, sym, isin, qty, avg_buy, buy_val in holdings:
                 ltp = None
@@ -1046,12 +1040,15 @@ class EncryptedTradebookEngine:
                     curr_val = round(ltp * qty, 2)
                     unreal_pnl = round(curr_val - buy_val, 2)
                     unreal_pct = round((unreal_pnl / buy_val * 100.0), 2) if buy_val > 0 else 0.0
-                    conn.execute("""
-                        UPDATE real_open_holdings
-                        SET closing_rate = ?, current_value = ?, unrealized_pnl = ?, unrealized_pnl_pct = ?, updated_at = CURRENT_TIMESTAMP
-                        WHERE id = ?
-                    """, (ltp, curr_val, unreal_pnl, unreal_pct, hid))
-            conn.commit()
+                    updates.append((ltp, curr_val, unreal_pnl, unreal_pct, hid))
+
+        if updates:
+            with self.db.write_transaction() as conn:
+                conn.executemany("""
+                    UPDATE real_open_holdings
+                    SET closing_rate = ?, current_value = ?, unrealized_pnl = ?, unrealized_pnl_pct = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                """, updates)
 
     # =========================================================================
     # SUMMARY KPI METRICS

@@ -236,7 +236,7 @@ class CorporateActionsManager:
         act_id = action_id or f"ca_{sym}_{ex_date.replace('-', '')}_{act_type.lower()}_{uuid.uuid4().hex[:6]}"
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 INSERT INTO corporate_action_adjustments (
                     action_id, symbol, ex_date, record_date, action_type, action_category,
@@ -256,7 +256,6 @@ class CorporateActionsManager:
                 r_from, r_to, split_multiplier, is_applied,
                 source, now_iso
             ))
-            conn.commit()
 
         logger.debug(
             f"Recorded corporate action for {sym}: {act_type} {ratio_from}:{ratio_to} "
@@ -531,29 +530,29 @@ class CorporateActionsManager:
         sym = symbol.strip().upper()
         self.sync_from_corporate_actions_table()
 
-        with self.db.get_connection() as conn:
+        with self.db.get_readonly_connection() as conn:
             cur = conn.execute(
                 "SELECT trading_date, close FROM factors_daily WHERE symbol = ? ORDER BY trading_date ASC",
                 (sym,)
             )
             rows = cur.fetchall()
-            if not rows:
-                return 0
+        if not rows:
+            return 0
 
-            dates = [r[0] for r in rows]
-            mult_series = self.get_adjustment_factors_series(sym, dates=dates, include_dividends=True)
+        dates = [r[0] for r in rows]
+        mult_series = self.get_adjustment_factors_series(sym, dates=dates, include_dividends=True)
 
-            updates = []
-            for r in rows:
-                dt = r[0]
-                close = float(r[1])
-                m = float(mult_series.get(dt, 1.0))
-                adj_close = round(close * m, 2)
-                updates.append((adj_close, sym, dt))
+        updates = []
+        for r in rows:
+            dt = r[0]
+            close = float(r[1])
+            m = float(mult_series.get(dt, 1.0))
+            adj_close = round(close * m, 2)
+            updates.append((adj_close, sym, dt))
 
+        with self.db.write_transaction() as conn:
             conn.executemany(
                 "UPDATE quant_factors_daily SET adj_close_cache = ? WHERE symbol = ? AND trading_date = ?",
                 updates
             )
-            conn.commit()
-            return len(updates)
+        return len(updates)
