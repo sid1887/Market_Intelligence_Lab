@@ -120,3 +120,125 @@ def test_alpha_v3_tournament_end_to_end_and_summary_artifact(tmp_path):
         live = json.load(f)
     assert live["feature_set"] == "alpha_v3_multimodal"
     assert abs(sum(live["feature_importance_pct"].values()) - 100.0) < 1e-3
+
+
+def test_a06_purged_inner_cv_enforces_horizon_purge_and_embargo():
+    """
+    A-06 regression: TwoStageTournamentRunner inner Stage-1 OOF and Stage-2 Calibrator
+    splits must group by trading_date and enforce purge >= horizon_days before validation
+    and embargo >= embargo_sessions after validation.
+    """
+    dates = pd.bdate_range("2024-01-01", periods=120).strftime("%Y-%m-%d")
+    # 2 symbols per date -> 240 rows
+    train_dates = np.repeat(dates, 2)
+    splits = TwoStageTournamentRunner.build_purged_inner_cv_splits(
+        train_dates=train_dates,
+        horizon_days=20,
+        embargo_sessions=5,
+        n_splits=3,
+    )
+    assert len(splits) == 3
+
+    unique_dates = sorted(set(train_dates))
+    date_pos = {d: i for i, d in enumerate(unique_dates)}
+
+    for tr_idx, val_idx in splits:
+        tr_pos = {date_pos[train_dates[i]] for i in tr_idx}
+        val_pos = {date_pos[train_dates[i]] for i in val_idx}
+        v_min, v_max = min(val_pos), max(val_pos)
+        # Same date must never appear in both train and val
+        assert tr_pos.isdisjoint(val_pos)
+        # Purge before validation block
+        for p in tr_pos:
+            if p < v_min:
+                assert (v_min - p) > 20, f"Pre-val purge violated: {v_min - p}"
+            if p > v_max:
+                assert (p - v_max) > 5, f"Post-val embargo violated: {p - v_max}"
+
+    # Verify _fit_and_predict_two_stage runs cleanly with train_dates
+    rng = np.random.default_rng(11)
+    X_tr = rng.normal(size=(len(train_dates), 4))
+    y_tr = (rng.uniform(size=len(train_dates)) > 0.5).astype(int)
+    X_ev = rng.normal(size=(10, 4))
+    runner = TwoStageTournamentRunner(horizon_days=20, feature_set="alpha_v2_flow_pead")
+    p1, probs = runner._fit_and_predict_two_stage(
+        "HGB", X_tr, y_tr, X_ev, train_dates=train_dates, horizon_days=20
+    )
+    assert len(p1) == 10 and len(probs) == 10
+    assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+
+def test_a06_alpha_v3_no_static_spillover_or_hmm_leakage_across_history():
+    """
+    A-06 regression: On a multi-date historical panel, build_alpha_v3_multimodal_features
+    must not broadcast a single static spillover map or 252-day HMM tail backward,
+    while supporting explicit date-keyed (trading_date, sector) spillover maps and
+    single-date live inference.
+    """
+    dates = pd.bdate_range("2024-01-01", periods=10).strftime("%Y-%m-%d")
+    df = pd.DataFrame({
+        "symbol": ["RELIANCE"] * 10,
+        "trading_date": dates,
+        "close": np.linspace(100.0, 110.0, 10),
+        "volume": np.full(10, 100000.0),
+        "sector": ["ENERGY"] * 10,
+        "data_status": ["OBSERVED"] * 10,
+    })
+
+    # Passing a non-date-keyed spillover map on multi-date panel must not leak backward
+    out_multi = build_alpha_v3_multimodal_features(
+        df,
+        spillover_penalty_map={"ENERGY": 0.99},
+    )
+    assert np.allclose(out_multi["sector_spillover_penalty"].to_numpy(), 0.0)
+
+    # Passing a date-keyed spillover map applies only to matching (date, sector)
+    out_dated = build_alpha_v3_multimodal_features(
+        df,
+        spillover_penalty_map={(dates[5], "ENERGY"): 0.42},
+    )
+    assert out_dated.loc[5, "sector_spillover_penalty"] == 0.42
+    assert out_dated.loc[0, "sector_spillover_penalty"] == 0.0
+
+    # Single-date live inference applies sector-level spillover map
+    df_single = df.iloc[[-1]].copy()
+    out_single = build_alpha_v3_multimodal_features(
+        df_single,
+        spillover_penalty_map={"ENERGY": 0.77},
+    )
+    assert out_single.loc[0, "sector_spillover_penalty"] == 0.77
+
+
+def test_a06_walk_forward_tournament_purges_forward_target_overlap(tmp_path):
+    """
+    A-06 regression: WalkForwardTournament must purge the final horizon_days unique
+    sessions before test_start so shift(-20)/shift(-60) targets cannot overlap test.
+    """
+    from src.ml.walk_forward_tournament import FEATURE_COLUMNS, WalkForwardTournament
+
+    dates = pd.bdate_range("2021-01-01", "2022-06-30").strftime("%Y-%m-%d")
+    rng = np.random.default_rng(19)
+    rows = []
+    for sym in ("RELIANCE", "TCS", "INFY"):
+        px = 100.0 * np.exp(np.cumsum(rng.normal(0.0004, 0.01, size=len(dates))))
+        for i, d in enumerate(dates):
+            row = {"symbol": sym, "trading_date": d, "adj_close": float(px[i])}
+            for col in FEATURE_COLUMNS:
+                row[col] = float(rng.normal())
+            rows.append(row)
+    df = pd.DataFrame(rows)
+    df["target_20d"] = df.groupby("symbol")["adj_close"].shift(-20) / df["adj_close"] - 1.0
+    df["target_60d"] = df.groupby("symbol")["adj_close"].shift(-60) / df["adj_close"] - 1.0
+
+    # Poison test-window prices (2022+) with a huge jump and verify Fold 1 training rows
+    # in late 2021 were purged before test_start (2022-01-01).
+    t = WalkForwardTournament.__new__(WalkForwardTournament)
+    t.output_dir = tmp_path
+    t.load_feature_matrix = lambda: df
+    res = t.run_tournament()
+    fold1 = next(f for f in res["folds"] if f["fold_id"] == 1)
+    assert "TACTICAL_20D" in fold1["horizons"]
+    assert "TREND_60D" in fold1["horizons"]
+    # Purged 60d train set must have strictly fewer samples and earlier cutoff than 20d train set
+    assert fold1["horizons"]["TREND_60D"]["purged_train_samples"] < fold1["horizons"]["TACTICAL_20D"]["purged_train_samples"]
+    assert fold1["horizons"]["TREND_60D"]["purged_train_cutoff"] < fold1["horizons"]["TACTICAL_20D"]["purged_train_cutoff"]

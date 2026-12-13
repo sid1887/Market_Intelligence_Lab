@@ -118,17 +118,18 @@ class WalkForwardTournament:
 
         for fold in FOLDS:
             f_id = fold["fold_id"]
-            train_mask = df["trading_date"] <= fold["train_end"]
+            raw_train_mask = df["trading_date"] <= fold["train_end"]
             test_mask = (df["trading_date"] >= fold["test_start"]) & (df["trading_date"] <= fold["test_end"])
 
-            df_train_raw = df[train_mask]
+            df_train_base = df[raw_train_mask]
             df_test_raw = df[test_mask]
+            train_unique_dates = sorted(df_train_base["trading_date"].astype(str).unique())
 
             fold_result: Dict[str, Any] = {
                 "fold_id": f_id,
                 "train_end": fold["train_end"],
                 "test_window": f"{fold['test_start']} to {fold['test_end']}",
-                "train_samples": len(df_train_raw),
+                "train_samples": len(df_train_base),
                 "test_samples": len(df_test_raw),
                 "horizons": {}
             }
@@ -136,6 +137,14 @@ class WalkForwardTournament:
             for hz in horizons:
                 hz_name = hz["name"]
                 t_col = hz["target_col"]
+                hz_days = int(hz["horizon_days"])
+
+                # Purge final `hz_days` unique sessions before test_start so forward targets
+                # (shift(-hz_days)) never overlap into the test window.
+                if len(train_unique_dates) <= hz_days:
+                    continue
+                purged_train_cutoff = train_unique_dates[-(hz_days + 1)]
+                df_train_raw = df_train_base[df_train_base["trading_date"].astype(str) <= purged_train_cutoff]
 
                 # Filter valid non-nan rows
                 tr = df_train_raw.dropna(subset=[t_col] + FEATURE_COLUMNS).copy()
@@ -188,7 +197,9 @@ class WalkForwardTournament:
                 fold_result["horizons"][hz_name] = {
                     "hist_gradient_boosting_ic": round(ic_hgb, 4),
                     "ridge_ic": round(ic_ridge, 4),
-                    "winner": "HistGradientBoosting" if ic_hgb >= ic_ridge else "Ridge"
+                    "winner": "HistGradientBoosting" if ic_hgb >= ic_ridge else "Ridge",
+                    "purged_train_samples": int(len(tr)),
+                    "purged_train_cutoff": str(purged_train_cutoff),
                 }
 
             results["folds"].append(fold_result)

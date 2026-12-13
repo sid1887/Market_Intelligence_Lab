@@ -1893,8 +1893,56 @@ class TwoStageTournamentRunner:
             return ("RIDGE_HGB_ENSEMBLE", RidgeClassifier(alpha=1.0), HistGradientBoostingClassifier(max_iter=40, max_leaf_nodes=15, min_samples_leaf=10, random_state=42))
         return ExtraTreesClassifier(n_estimators=30, max_depth=6, min_samples_leaf=10, random_state=42, n_jobs=1)
 
+    @staticmethod
+    def build_purged_inner_cv_splits(
+        train_dates: Optional[np.ndarray],
+        horizon_days: int = 20,
+        embargo_sessions: int = 5,
+        n_splits: int = 3,
+    ) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """
+        Builds chronological, session-grouped, purged & embargoed inner CV splits.
+        For each validation date block [b_start, b_end), excludes any training sample
+        whose trading_date falls within [b_start - horizon_days, b_end + embargo_sessions).
+        """
+        if train_dates is None or len(train_dates) == 0:
+            return []
+        dates_arr = np.asarray(train_dates).astype(str)
+        unique_dates = np.array(sorted(set(dates_arr)))
+        n_dates = len(unique_dates)
+        if n_dates < n_splits * 2:
+            return []
+
+        date_to_pos = {d: idx for idx, d in enumerate(unique_dates)}
+        row_pos = np.array([date_to_pos[d] for d in dates_arr], dtype=int)
+        bounds = np.linspace(0, n_dates, n_splits + 1, dtype=int)
+        purge_w = max(0, int(horizon_days))
+        embargo_w = max(0, int(embargo_sessions))
+
+        splits: List[Tuple[np.ndarray, np.ndarray]] = []
+        for k in range(n_splits):
+            b_start = int(bounds[k])
+            b_end = int(bounds[k + 1])
+            if b_end <= b_start:
+                continue
+            val_idx = np.where((row_pos >= b_start) & (row_pos < b_end))[0]
+            p_start = max(0, b_start - purge_w)
+            e_end = min(n_dates, b_end + embargo_w)
+            tr_idx = np.where((row_pos < p_start) | (row_pos >= e_end))[0]
+            if len(tr_idx) > 0 and len(val_idx) > 0:
+                splits.append((tr_idx, val_idx))
+        return splits
+
     @classmethod
-    def _fit_and_predict_stage1(cls, cand_type: str, X_train: np.ndarray, y_train: np.ndarray, X_eval: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def _fit_and_predict_stage1(
+        cls,
+        cand_type: str,
+        X_train: np.ndarray,
+        y_train: np.ndarray,
+        X_eval: np.ndarray,
+        train_dates: Optional[np.ndarray] = None,
+        horizon_days: int = 20,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """Fits Stage-1 estimator on (X_train, y_train) and returns (oof_train_preds, eval_preds)."""
         from sklearn.model_selection import StratifiedKFold
 
@@ -1929,7 +1977,27 @@ class TwoStageTournamentRunner:
 
         # Out-of-fold Stage-1 predictions on X_train to prevent in-sample leakage into Stage-2 MetaCalibrator
         p1_oof = np.zeros(len(X_train), dtype=int)
-        if len(np.unique(y_train)) >= 2 and min(np.sum(y_train == 0), np.sum(y_train == 1)) >= 3:
+        if train_dates is not None:
+            purged_splits = cls.build_purged_inner_cv_splits(
+                train_dates=train_dates,
+                horizon_days=horizon_days,
+                embargo_sessions=max(5, int(horizon_days) // 4),
+                n_splits=3,
+            )
+            valid_splits = [
+                (tr_i, val_i) for tr_i, val_i in purged_splits
+                if len(np.unique(y_train[tr_i])) >= 2
+            ]
+            if valid_splits:
+                for tr_i, val_i in valid_splits:
+                    fold_est = cls._build_stage1_estimator(cand_type)
+                    _fit_est(fold_est, X_train[tr_i], y_train[tr_i])
+                    p1_oof[val_i] = _predict_binary(fold_est, X_train[val_i])
+            else:
+                full_est_fallback = cls._build_stage1_estimator(cand_type)
+                _fit_est(full_est_fallback, X_train, y_train)
+                p1_oof = _predict_binary(full_est_fallback, X_train)
+        elif len(np.unique(y_train)) >= 2 and min(np.sum(y_train == 0), np.sum(y_train == 1)) >= 3:
             skf = StratifiedKFold(n_splits=3, shuffle=False)
             for tr_i, val_i in skf.split(X_train, y_train):
                 fold_est = cls._build_stage1_estimator(cand_type)
@@ -1951,6 +2019,8 @@ class TwoStageTournamentRunner:
         X_train: np.ndarray,
         y_train: np.ndarray,
         X_eval: np.ndarray,
+        train_dates: Optional[np.ndarray] = None,
+        horizon_days: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Runs Stage-1 (OOF) + Stage-2 MetaCalibrator and returns (p1_eval, probs_eval)."""
         # Guard HistGradientBoosting _BinMapper against 100%-NaN feature columns
@@ -1961,7 +2031,15 @@ class TwoStageTournamentRunner:
                 X_train[:, all_nan] = 0.0
                 X_eval = X_eval.copy()
                 X_eval[:, all_nan] = 0.0
-        p1_oof, p1_eval = self._fit_and_predict_stage1(cand_type, X_train, y_train, X_eval)
+        h_days = int(horizon_days if horizon_days is not None else self.horizon_days)
+        p1_oof, p1_eval = self._fit_and_predict_stage1(
+            cand_type,
+            X_train,
+            y_train,
+            X_eval,
+            train_dates=train_dates,
+            horizon_days=h_days,
+        )
         y_meta_train = ((y_train == 1) & (p1_oof == 1)).astype(int)
         X_meta_train = np.hstack([X_train, p1_oof.reshape(-1, 1)])
         X_meta_eval = np.hstack([X_eval, p1_eval.reshape(-1, 1)])
@@ -1970,9 +2048,28 @@ class TwoStageTournamentRunner:
             X_meta_tr_clean = np.nan_to_num(X_meta_train, nan=0.0, posinf=0.0, neginf=0.0)
             X_meta_ev_clean = np.nan_to_num(X_meta_eval, nan=0.0, posinf=0.0, neginf=0.0)
             meta_base = HistGradientBoostingClassifier(max_iter=30, max_leaf_nodes=10, random_state=42)
-            meta_cal = CalibratedClassifierCV(estimator=meta_base, method="sigmoid", cv=3)
-            meta_cal.fit(X_meta_tr_clean, y_meta_train)
-            probs_eval = meta_cal.predict_proba(X_meta_ev_clean)[:, 1]
+            if train_dates is not None:
+                purged_cal_splits = self.build_purged_inner_cv_splits(
+                    train_dates=train_dates,
+                    horizon_days=h_days,
+                    embargo_sessions=max(5, h_days // 4),
+                    n_splits=3,
+                )
+                valid_cal_splits = [
+                    (tr_i, val_i) for tr_i, val_i in purged_cal_splits
+                    if len(np.unique(y_meta_train[tr_i])) >= 2 and len(val_i) >= 2
+                ]
+                if len(valid_cal_splits) >= 2:
+                    meta_cal = CalibratedClassifierCV(estimator=meta_base, method="sigmoid", cv=valid_cal_splits)
+                    meta_cal.fit(X_meta_tr_clean, y_meta_train)
+                    probs_eval = meta_cal.predict_proba(X_meta_ev_clean)[:, 1]
+                else:
+                    meta_base.fit(X_meta_tr_clean, y_meta_train)
+                    probs_eval = meta_base.predict_proba(X_meta_ev_clean)[:, 1]
+            else:
+                meta_cal = CalibratedClassifierCV(estimator=meta_base, method="sigmoid", cv=3)
+                meta_cal.fit(X_meta_tr_clean, y_meta_train)
+                probs_eval = meta_cal.predict_proba(X_meta_ev_clean)[:, 1]
         else:
             probs_eval = np.full(len(X_eval), 0.50)
         return p1_eval, probs_eval
@@ -2024,13 +2121,22 @@ class TwoStageTournamentRunner:
             abstained_count = 0
             traded_count = 0
 
+            train_dates_all = dev_df["trading_date"].astype(str).to_numpy() if "trading_date" in dev_df.columns else None
             for train_idx, test_idx in cv_splits:
                 X_train, y_train = X[train_idx], y[train_idx]
                 X_test = X[test_idx]
                 test_rets = net_returns[test_idx]
+                tr_dates = train_dates_all[train_idx] if train_dates_all is not None else None
 
-                # 1 & 2. Stage 1 (Out-of-Fold) + Stage 2 Meta-Label Calibrator
-                p1_test, probs_test = self._fit_and_predict_two_stage(cand["type"], X_train, y_train, X_test)
+                # 1 & 2. Stage 1 (Out-of-Fold) + Stage 2 Meta-Label Calibrator (purged & embargoed inner CV)
+                p1_test, probs_test = self._fit_and_predict_two_stage(
+                    cand["type"],
+                    X_train,
+                    y_train,
+                    X_test,
+                    train_dates=tr_dates,
+                    horizon_days=self.horizon_days,
+                )
 
                 # 3. Decision Gating with Abstention
                 # If meta probability < min_meta_prob, output ABSTAIN
@@ -2170,7 +2276,15 @@ class TwoStageTournamentRunner:
                     "ExtraTreesClassifier + MetaCalibrator": "EXTRA_TREES",
                 }
                 best_type = cand_type_map.get(best_cand.get("candidate_name", ""), "HGB")
-                p1_hold, probs_hold = self._fit_and_predict_two_stage(best_type, X_dev, y_dev, X_hold)
+                dev_dates = dev_df["trading_date"].astype(str).to_numpy() if "trading_date" in dev_df.columns else None
+                p1_hold, probs_hold = self._fit_and_predict_two_stage(
+                    best_type,
+                    X_dev,
+                    y_dev,
+                    X_hold,
+                    train_dates=dev_dates,
+                    horizon_days=self.horizon_days,
+                )
                 hold_mask = (p1_hold == 1) & (probs_hold >= self.min_meta_prob)
                 if np.any(hold_mask):
                     active_hold = hold_rets[hold_mask]

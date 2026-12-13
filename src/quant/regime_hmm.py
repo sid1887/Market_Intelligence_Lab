@@ -397,16 +397,24 @@ def train_and_export_regime_hmm(
     milz_path: str = "data/archive/bhavcopy_10y.milz",
     output_path: str | Path = DEFAULT_HMM_STATE_PATH,
     history_tail: int = 252,
+    train_cutoff_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Fits the 3-State Gaussian HMM offline on historical NSE data, performs strictly
+    Fits the 3-State Gaussian HMM offline on historical NSE data (optionally restricted to
+    `trading_date <= train_cutoff_date` for strict PIT training), performs strictly
     causal forward-only filtering, and exports `data/models/regime_hmm_state.json`.
     """
     df = build_regime_feature_matrix(db_path=db_path, milz_path=milz_path)
     feature_cols = ["nifty_ret_20d", "realized_vol_20d", "breadth_thrust", "xs_dispersion"]
     raw_X = df[feature_cols].to_numpy(dtype=np.float64)
 
-    hmm = GaussianRegimeHMM(n_states=3, max_iter=60, random_state=42).fit(raw_X)
+    if train_cutoff_date is not None and "trading_date" in df.columns:
+        fit_mask = df["trading_date"].astype(str) <= str(train_cutoff_date)
+        fit_X = raw_X[fit_mask.to_numpy()] if fit_mask.any() else raw_X
+    else:
+        fit_X = raw_X
+
+    hmm = GaussianRegimeHMM(n_states=3, max_iter=60, random_state=42).fit(fit_X)
     filtered_probs = hmm.forward_filter(raw_X)
 
     df["p_low_vol_trend"] = filtered_probs[:, 0]

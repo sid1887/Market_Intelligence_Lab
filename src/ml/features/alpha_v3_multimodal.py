@@ -212,17 +212,22 @@ def build_alpha_v3_multimodal_features(
     out["quality_x_pead"] = np.clip((out["roce_ttm"] / 25.0) * out["pead_reaction_score"], -10.0, 10.0)
     out["inst_flow_x_clv"] = np.clip(out["fii_dii_delta_qoq"] * (2.0 * out["clv_1d"] - 1.0), -10.0, 10.0)
 
-    # Causal Phase 8 HMM Regime Conditioning (never leak 2026 latest_probabilities backward)
+    # Causal Phase 8 HMM Regime Conditioning:
+    # Only query latest 252-day artifact automatically for single-date live scoring;
+    # on multi-date historical panels, avoid mixing a future-fit 252d tail with older neutral rows
+    # unless an explicit causal hmm_history_map is supplied.
     neutral_probs = {"LOW_VOL_TREND": 0.34, "STRESS_DRAWDOWN": 0.33}
+    is_single_date = out["trading_date"].nunique() <= 1
     if hmm_history_map is None:
         hmm_history_map = {}
-        try:
-            from src.quant.regime_hmm import load_regime_hmm_state
-            hmm_state = load_regime_hmm_state()
-            for item in hmm_state.get("recent_history", []):
-                hmm_history_map[str(item.get("trading_date"))] = item.get("probabilities", {})
-        except Exception:
-            pass
+        if is_single_date:
+            try:
+                from src.quant.regime_hmm import load_regime_hmm_state
+                hmm_state = load_regime_hmm_state()
+                for item in hmm_state.get("recent_history", []):
+                    hmm_history_map[str(item.get("trading_date"))] = item.get("probabilities", {})
+            except Exception:
+                pass
 
     out["hmm_p_low_vol_trend"] = [
         float(hmm_history_map.get(d, neutral_probs).get("LOW_VOL_TREND", 0.34))
@@ -233,10 +238,12 @@ def build_alpha_v3_multimodal_features(
         for d in out["trading_date"]
     ]
 
-    # Causal Phase 9 Sector Granger Spillover Penalty (applied consistently across training & scoring)
+    # Causal Phase 9 Sector Granger Spillover Penalty:
+    # Do NOT broadcast a single latest spillover_graph.json snapshot backward across multi-date history.
+    # Use date-keyed (trading_date, sector) lookup when supplied, or single-date live lookup only.
     if spillover_penalty_map is None:
         spillover_penalty_map = {}
-        if "sector" in out.columns:
+        if is_single_date and "sector" in out.columns:
             try:
                 from src.quant.spillover_graph import get_sector_spillover_penalty
                 for sec in out["sector"].dropna().unique():
@@ -247,7 +254,15 @@ def build_alpha_v3_multimodal_features(
                 pass
 
     if "sector" in out.columns:
-        out["sector_spillover_penalty"] = out["sector"].astype(str).map(spillover_penalty_map).fillna(0.0)
+        if any(isinstance(k, tuple) for k in spillover_penalty_map.keys()):
+            out["sector_spillover_penalty"] = [
+                float(spillover_penalty_map.get((str(d), str(s)), 0.0))
+                for d, s in zip(out["trading_date"], out["sector"].astype(str))
+            ]
+        elif is_single_date:
+            out["sector_spillover_penalty"] = out["sector"].astype(str).map(spillover_penalty_map).fillna(0.0)
+        else:
+            out["sector_spillover_penalty"] = 0.0
     else:
         out["sector_spillover_penalty"] = 0.0
 
