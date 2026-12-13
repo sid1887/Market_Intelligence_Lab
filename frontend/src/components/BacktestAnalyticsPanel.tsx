@@ -27,7 +27,7 @@ export default function BacktestAnalyticsPanel({
   useEffect(() => {
     if (!equityCurve || equityCurve.length < 20) return;
     let active = true;
-    apiFetch<BacktestAnalyticsData>("/api/v1/backtest/analytics", {
+    apiFetch<BacktestAnalyticsData>("/backtest/analytics", {
       method: "POST",
       body: JSON.stringify({ equity_curve: equityCurve }),
     })

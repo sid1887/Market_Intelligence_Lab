@@ -110,6 +110,7 @@ logger = logging.getLogger(__name__)
 # Thread-safe In-Memory Screener Materialized Snapshot View (Milestone B6 / P0)
 SCREENER_CACHE_MAX_ITEMS: int = 1500
 _screener_cache_lock = threading.RLock()
+_screener_build_lock = threading.Lock()
 _screener_snapshot_cache: Optional[Dict[str, Any]] = None
 _screener_cached_bytes: Optional[bytes] = None
 _screener_cached_gzip: Optional[bytes] = None
@@ -604,9 +605,11 @@ def get_supervisor_status(force_refresh: bool = False):
 
 
 def clear_screener_caches() -> None:
-    """Clears optional large 1000-row serialized buffers under RSS pressure while keeping the core snapshot cache warm."""
-    global _screener_cached_1000_bytes, _screener_cached_1000_gzip
+    """Clears serialized screener byte/gzip buffers under RSS pressure while keeping the core snapshot cache warm."""
+    global _screener_cached_bytes, _screener_cached_gzip, _screener_cached_1000_bytes, _screener_cached_1000_gzip
     with _screener_cache_lock:
+        _screener_cached_bytes = None
+        _screener_cached_gzip = None
         _screener_cached_1000_bytes = None
         _screener_cached_1000_gzip = None
 
@@ -859,7 +862,40 @@ def get_screener(
 
         accepts_gzip = "gzip" in request.headers.get("accept-encoding", "").lower()
 
-        # Fast In-Memory Materialized View Serve (< 5ms) with Double-Checked Single-Flight Lock
+        def _serve_cached_screener_snapshot(stale: bool = False) -> Optional[Response]:
+            if _screener_snapshot_cache is None:
+                return None
+            cached_items = _screener_snapshot_cache["items"]
+            cached_date = _screener_cache_date
+            extra_headers = {"X-Cache": "STALE" if stale else "HIT"}
+            if offset == 0 and limit == 1000:
+                if accepts_gzip and _screener_cached_1000_gzip is not None:
+                    return Response(content=_screener_cached_1000_gzip, media_type="application/json", headers={"Content-Encoding": "gzip", **extra_headers})
+                if _screener_cached_1000_gzip is not None:
+                    return Response(content=gzip.decompress(_screener_cached_1000_gzip), media_type="application/json", headers=extra_headers)
+            if offset == 0 and limit >= len(cached_items):
+                if accepts_gzip and _screener_cached_gzip is not None:
+                    return Response(content=_screener_cached_gzip, media_type="application/json", headers={"Content-Encoding": "gzip", **extra_headers})
+                if _screener_cached_gzip is not None:
+                    return Response(content=gzip.decompress(_screener_cached_gzip), media_type="application/json", headers=extra_headers)
+
+            sliced_items = cached_items[offset: offset + limit]
+            payload = _build_screener_payload(
+                latest_date=cached_date,
+                screen_mode="common_session",
+                total_candidates=len(cached_items),
+                cov=_screener_snapshot_cache.get("cov", _screener_snapshot_cache),
+                items=sliced_items,
+                offset=offset,
+                limit=limit,
+                cached=True,
+            )
+            chunk_bytes = json.dumps(payload).encode("utf-8")
+            if accepts_gzip:
+                return Response(content=gzip.compress(chunk_bytes, compresslevel=4), media_type="application/json", headers={"Content-Encoding": "gzip", **extra_headers})
+            return Response(content=chunk_bytes, media_type="application/json", headers=extra_headers)
+
+        # Fast In-Memory Materialized View Serve (< 5ms) with Single-Flight Builder & Stale-While-Revalidate
         if is_default_query:
             with _screener_cache_lock:
                 now_time = time.monotonic()
@@ -867,36 +903,27 @@ def get_screener(
                     _screener_snapshot_cache is not None and
                     (now_time - _screener_cache_time < SCREENER_CACHE_TTL_SECONDS)
                 ):
-                    cached_items = _screener_snapshot_cache["items"]
-                    cached_date = _screener_cache_date
-                    if offset == 0 and limit == 1000:
-                        if accepts_gzip and _screener_cached_1000_gzip is not None:
-                            return Response(content=_screener_cached_1000_gzip, media_type="application/json", headers={"Content-Encoding": "gzip"})
-                        if _screener_cached_1000_gzip is not None:
-                            return Response(content=gzip.decompress(_screener_cached_1000_gzip), media_type="application/json")
-                    if offset == 0 and limit >= len(cached_items):
-                        if accepts_gzip and _screener_cached_gzip is not None:
-                            return Response(content=_screener_cached_gzip, media_type="application/json", headers={"Content-Encoding": "gzip"})
-                        if _screener_cached_gzip is not None:
-                            return Response(content=gzip.decompress(_screener_cached_gzip), media_type="application/json")
+                    hit_resp = _serve_cached_screener_snapshot(stale=False)
+                    if hit_resp is not None:
+                        return hit_resp
+                # If TTL expired while another worker is already rebuilding, serve stale immediately instead of queueing 6-8s
+                if _screener_snapshot_cache is not None and _screener_build_lock.locked():
+                    stale_resp = _serve_cached_screener_snapshot(stale=True)
+                    if stale_resp is not None:
+                        return stale_resp
 
-                    sliced_items = cached_items[offset: offset + limit]
-                    payload = _build_screener_payload(
-                        latest_date=cached_date,
-                        screen_mode="common_session",
-                        total_candidates=len(cached_items),
-                        cov=_screener_snapshot_cache.get("cov", _screener_snapshot_cache),
-                        items=sliced_items,
-                        offset=offset,
-                        limit=limit,
-                        cached=True,
-                    )
-                    chunk_bytes = json.dumps(payload).encode("utf-8")
-                    if accepts_gzip:
-                        return Response(content=gzip.compress(chunk_bytes, compresslevel=4), media_type="application/json", headers={"Content-Encoding": "gzip"})
-                    return Response(content=chunk_bytes, media_type="application/json")
+            with _screener_build_lock:
+                with _screener_cache_lock:
+                    now_time = time.monotonic()
+                    if (
+                        _screener_snapshot_cache is not None and
+                        (now_time - _screener_cache_time < SCREENER_CACHE_TTL_SECONDS)
+                    ):
+                        hit_resp = _serve_cached_screener_snapshot(stale=False)
+                        if hit_resp is not None:
+                            return hit_resp
 
-                # Cache miss or expired: Generate inside lock to prevent thundering-herd memory ballooning
+                # Cache miss or expired: Generate outside _screener_cache_lock so readers aren't blocked
                 db = DatabaseManager(DATABASE_PATH)
                 live_ohlcv_pred = sql_verified_live_analytics_filter("o")
                 cov = _compute_screener_coverage(db)
@@ -985,25 +1012,26 @@ def get_screener(
                 )).encode("utf-8")
                 raw_1000_gzip = gzip.compress(raw_1000_bytes, compresslevel=6)
 
-                _screener_snapshot_cache = {
-                    "trading_date": latest_date,
-                    "as_of_date": latest_date,
-                    "total_candidates": total_candidates,
-                    "cov": cov,
-                    "active_universe_count": cov["active_universe_count"],
-                    "same_session_verified_count": cov["same_session_verified_count"],
-                    "latest_available_count": cov["latest_available_count"],
-                    "verified_coverage_count": cov["verified_coverage_count"],
-                    "is_stale": cov["is_stale"],
-                    "coverage_note": cov["coverage_note"],
-                    "items": results
-                }
-                _screener_cached_bytes = None
-                _screener_cached_gzip = raw_gzip
-                _screener_cached_1000_bytes = None
-                _screener_cached_1000_gzip = raw_1000_gzip
-                _screener_cache_date = latest_date
-                _screener_cache_time = now_time
+                with _screener_cache_lock:
+                    _screener_snapshot_cache = {
+                        "trading_date": latest_date,
+                        "as_of_date": latest_date,
+                        "total_candidates": total_candidates,
+                        "cov": cov,
+                        "active_universe_count": cov["active_universe_count"],
+                        "same_session_verified_count": cov["same_session_verified_count"],
+                        "latest_available_count": cov["latest_available_count"],
+                        "verified_coverage_count": cov["verified_coverage_count"],
+                        "is_stale": cov["is_stale"],
+                        "coverage_note": cov["coverage_note"],
+                        "items": results
+                    }
+                    _screener_cached_bytes = None
+                    _screener_cached_gzip = raw_gzip
+                    _screener_cached_1000_bytes = None
+                    _screener_cached_1000_gzip = raw_1000_gzip
+                    _screener_cache_date = latest_date
+                    _screener_cache_time = now_time
 
                 del df, df_clean, raw_bytes, raw_1000_bytes
                 gc.collect()
@@ -1217,50 +1245,53 @@ class WatchlistAddRequest(BaseModel):
     notes: Optional[str] = None
 
 
+def _execute_watchlist_add(payload: WatchlistAddRequest, w_conn: sqlite3.Connection) -> Dict[str, Any]:
+    sym = payload.symbol.strip().upper()
+    if payload.action and payload.action.lower() == "remove":
+        w_conn.execute("DELETE FROM user_watchlists WHERE symbol = ?", (sym,))
+        mark_state_dirty()
+        return {
+            "status": "ok",
+            "message": f"{sym} removed from active user watchlist.",
+            "symbol": sym,
+            "is_watchlist": False,
+        }
+
+    sec = w_conn.execute(
+        "SELECT company_name, sector FROM securities_master WHERE symbol = ?", (sym,)
+    ).fetchone()
+    comp_name = sec["company_name"] if sec and sec["company_name"] else sym
+    sector = sec["sector"] if sec and sec["sector"] else "Equity"
+    today_str = datetime.date.today().isoformat()
+
+    w_conn.execute("""
+        INSERT INTO user_watchlists (symbol, company_name, sector, added_date, target_price, stop_loss, notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(symbol) DO UPDATE SET
+            target_price = COALESCE(excluded.target_price, user_watchlists.target_price),
+            stop_loss = COALESCE(excluded.stop_loss, user_watchlists.stop_loss),
+            notes = COALESCE(excluded.notes, user_watchlists.notes)
+    """, (sym, comp_name, sector, today_str, payload.target_price, payload.stop_loss, payload.notes))
+    mark_state_dirty()
+    return {
+        "status": "ok",
+        "message": f"{sym} added to active user watchlist.",
+        "symbol": sym,
+        "is_watchlist": True,
+    }
+
+
 @app.post("/watchlist")
 @app.post("/api/v1/watchlist")
 def add_to_watchlist(
     payload: WatchlistAddRequest,
-    conn: sqlite3.Connection = Depends(get_write_db_connection),
     _auth: str = Depends(verify_ui_session_or_api_key),
 ):
     """Adds, updates, or removes an equity symbol in user_watchlists with automated securities_master metadata."""
     sym = payload.symbol.strip().upper()
     try:
-        if payload.action and payload.action.lower() == "remove":
-            conn.execute("DELETE FROM user_watchlists WHERE symbol = ?", (sym,))
-            mark_state_dirty()
-            return {
-                "status": "ok",
-                "message": f"{sym} removed from active user watchlist.",
-                "symbol": sym,
-                "is_watchlist": False
-            }
-
-        # Lookup company_name & sector from securities_master
-        sec = conn.execute(
-            "SELECT company_name, sector FROM securities_master WHERE symbol = ?", (sym,)
-        ).fetchone()
-        comp_name = sec["company_name"] if sec and sec["company_name"] else sym
-        sector = sec["sector"] if sec and sec["sector"] else "Equity"
-        today_str = datetime.date.today().isoformat()
-
-        conn.execute("""
-            INSERT INTO user_watchlists (symbol, company_name, sector, added_date, target_price, stop_loss, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(symbol) DO UPDATE SET
-                target_price = COALESCE(excluded.target_price, user_watchlists.target_price),
-                stop_loss = COALESCE(excluded.stop_loss, user_watchlists.stop_loss),
-                notes = COALESCE(excluded.notes, user_watchlists.notes)
-        """, (sym, comp_name, sector, today_str, payload.target_price, payload.stop_loss, payload.notes))
-        mark_state_dirty()
-
-        return {
-            "status": "ok",
-            "message": f"{sym} added to active user watchlist.",
-            "symbol": sym,
-            "is_watchlist": True
-        }
+        with DatabaseManager(DATABASE_PATH).write_transaction() as w_conn:
+            return _execute_watchlist_add(payload, w_conn)
     except Exception as e:
         logger.error(f"Error adding {sym} to watchlist: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to add to watchlist: {str(e)}")
@@ -1270,19 +1301,19 @@ def add_to_watchlist(
 @app.delete("/api/v1/watchlist/{symbol}")
 def remove_from_watchlist(
     symbol: str,
-    conn: sqlite3.Connection = Depends(get_write_db_connection),
     _auth: str = Depends(verify_ui_session_or_api_key),
 ):
     """Removes an equity symbol from user_watchlists."""
     sym = symbol.strip().upper()
     try:
-        conn.execute("DELETE FROM user_watchlists WHERE symbol = ?", (sym,))
-        mark_state_dirty()
+        with DatabaseManager(DATABASE_PATH).write_transaction() as w_conn:
+            w_conn.execute("DELETE FROM user_watchlists WHERE symbol = ?", (sym,))
+            mark_state_dirty()
         return {
             "status": "ok",
             "message": f"{sym} removed from active user watchlist.",
             "symbol": sym,
-            "is_watchlist": False
+            "is_watchlist": False,
         }
     except Exception as e:
         logger.error(f"Error removing {sym} from watchlist: {e}", exc_info=True)

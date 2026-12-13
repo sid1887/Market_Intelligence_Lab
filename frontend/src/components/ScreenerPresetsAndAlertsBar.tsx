@@ -43,8 +43,8 @@ export default function ScreenerPresetsAndAlertsBar({
   const loadData = useCallback(async () => {
     try {
       const [pRes, oRes] = await Promise.allSettled([
-        apiFetch<{ presets: ScreenerPreset[] }>("/api/v1/screener/presets", { useCache: false }),
-        apiFetch<{ notifications: OutboxItem[] }>("/api/v1/alerts/outbox?limit=10", { useCache: false }),
+        apiFetch<{ presets: ScreenerPreset[] }>("/screener/presets", { useCache: false }),
+        apiFetch<{ notifications: OutboxItem[] }>("/alerts/outbox?limit=10", { useCache: false }),
       ]);
       if (pRes.status === "fulfilled" && Array.isArray(pRes.value?.presets)) {
         setPresets(pRes.value.presets);
@@ -74,7 +74,7 @@ export default function ScreenerPresetsAndAlertsBar({
         clauses.push({ field: "close", op: "<=", value: currentFilters.maxPrice });
       }
       const ast = clauses.length > 0 ? { and: clauses } : { field: "roe_pct", op: ">=", value: 12 };
-      await apiFetch("/api/v1/screener/presets", {
+      await apiFetch("/screener/presets", {
         method: "POST",
         body: JSON.stringify({
           name,
@@ -95,7 +95,7 @@ export default function ScreenerPresetsAndAlertsBar({
 
   const handleCreateAndEvalAlert = async () => {
     try {
-      await apiFetch("/api/v1/alerts/rules", {
+      await apiFetch("/alerts/rules", {
         method: "POST",
         body: JSON.stringify({
           symbol: ruleSym.trim().toUpperCase(),
@@ -104,7 +104,7 @@ export default function ScreenerPresetsAndAlertsBar({
           cooldown_minutes: 60,
         }),
       });
-      await apiFetch("/api/v1/alerts/evaluate", { method: "POST" });
+      await apiFetch("/alerts/evaluate", { method: "POST" });
       await loadData();
     } catch {
       // ignore

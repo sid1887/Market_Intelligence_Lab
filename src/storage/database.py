@@ -82,10 +82,15 @@ class DatabaseManager:
             return max(0, int(env_mb)) * 1024 * 1024
         return 0 if is_cloud else 67108864  # Disable mmap on 512MB Render; 64 MB local
 
-    def get_connection(self) -> sqlite3.Connection:
+    def get_connection(self, check_same_thread: bool = True) -> sqlite3.Connection:
         if self._mem_conn is not None:
             return self._mem_conn
-        conn = sqlite3.connect(self.db_path, timeout=60.0, factory=_AutoCloseConnection)
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=60.0,
+            check_same_thread=check_same_thread,
+            factory=_AutoCloseConnection,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 60000;")
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -104,12 +109,17 @@ class DatabaseManager:
             pass
         return conn
 
-    def get_readonly_connection(self) -> sqlite3.Connection:
+    def get_readonly_connection(self, check_same_thread: bool = True) -> sqlite3.Connection:
         """Returns a strictly read-only SQLite connection (ADR-0011, P0-08)."""
         if self._mem_conn is not None:
             return self._mem_conn
         abs_path = os.path.abspath(self.db_path)
-        conn = sqlite3.connect(f"file:{abs_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(
+            f"file:{abs_path}?mode=ro",
+            uri=True,
+            check_same_thread=check_same_thread,
+            factory=_AutoCloseConnection,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 10000;")
         conn.execute("PRAGMA synchronous = NORMAL;")

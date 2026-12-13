@@ -339,7 +339,7 @@ def ingest_symbols_parallel(
     # Group into chunks of chunk_size (default 30)
     chunks = [clean_symbols[i:i + chunk_size] for i in range(0, len(clean_symbols), chunk_size)]
 
-    def _fetch_chunk(chunk_tuples: List[Tuple[str, str]]) -> List[tuple]:
+    def _fetch_chunk(chunk_tuples: List[Tuple[str, str]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         chunk_tickers = [c[1] for c in chunk_tuples]
         ticker_to_orig = {c[1]: c[0] for c in chunk_tuples}
 
@@ -363,11 +363,17 @@ def ingest_symbols_parallel(
                     auto_adjust=False
                 )
         except Exception as e:
-            logger.warning(f"Batch download failed for chunk {chunk_tickers[:3]}...: {e}")
-            return []
+            err_str = str(e)
+            err_kind = (
+                "YFINANCE_401_CRUMB" if ("401" in err_str or "Invalid Crumb" in err_str)
+                else "YFINANCE_429_RATE_LIMIT" if ("429" in err_str or "Too Many Requests" in err_str or "Rate" in err_str)
+                else "YFINANCE_FETCH_ERROR"
+            )
+            logger.warning(f"Batch download failed ({err_kind}) for chunk {chunk_tickers[:3]}...: {e}")
+            return [], f"{err_kind}: {err_str[:160]}"
 
         if df is None or df.empty:
-            return []
+            return [], "YFINANCE_EMPTY_RESPONSE"
 
         chunk_bars = []
         is_multi = isinstance(df.columns, pd.MultiIndex)
@@ -430,35 +436,50 @@ def ingest_symbols_parallel(
                 logger.debug(f"Failed parsing bars for {mapped_ticker}: {e}")
                 continue
 
-        return chunk_bars
+        return chunk_bars, None
 
     all_bars: List[Dict[str, Any]] = []
+    provider_errors: List[str] = []
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(_fetch_chunk, ch) for ch in chunks]
         for f in as_completed(futures):
             try:
-                res = f.result()
-                if res:
-                    all_bars.extend(res)
+                res_bars, chunk_err = f.result()
+                if res_bars:
+                    all_bars.extend(res_bars)
+                if chunk_err:
+                    provider_errors.append(chunk_err)
             except Exception as e:
                 logger.warning(f"Worker chunk failed: {e}")
+                provider_errors.append(f"YFINANCE_WORKER_ERROR: {str(e)[:160]}")
 
-    # Dedicated single database writer flushing records in one WAL transaction
+    # Dedicated single database writer flushing records in one write_transaction
     if all_bars:
-        with db.get_connection() as conn:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
+        with db.write_transaction() as conn:
             upsert_ohlcv_records(conn, all_bars, default_source="yfinance_expander", auto_adjust=False)
-            conn.commit()
 
     duration = round(time.time() - t0, 3)
-    distinct_symbols = len(set(b["symbol"] for b in all_bars))
-    logger.info(f"Ingested {len(all_bars)} bars for {distinct_symbols} symbols in {duration}s via {max_workers} threads.")
+    fetched_symbols = {b["symbol"] for b in all_bars}
+    distinct_symbols = len(fetched_symbols)
+    requested_clean = {orig for orig, _ in clean_symbols}
+    unavailable_symbols = sorted(requested_clean - fetched_symbols)
+    status = "SUCCESS"
+    if len(all_bars) == 0 and (provider_errors or unavailable_symbols):
+        status = "VENDOR_FETCH_FAILED"
+    elif provider_errors or unavailable_symbols:
+        status = "PARTIAL_VENDOR_FAILURE"
+
+    logger.info(
+        f"Ingested {len(all_bars)} bars for {distinct_symbols} symbols in {duration}s via {max_workers} threads "
+        f"(status={status}, unavailable={len(unavailable_symbols)}, provider_errors={len(provider_errors)})."
+    )
     return {
-        "status": "SUCCESS",
+        "status": status,
         "bars_inserted": len(all_bars),
         "symbols_processed": distinct_symbols,
         "requested_symbols": len(symbols),
+        "unavailable_symbols": unavailable_symbols,
+        "provider_errors": provider_errors,
         "duration_seconds": duration
     }
 

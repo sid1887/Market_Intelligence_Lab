@@ -200,7 +200,12 @@ function getFromL2Cache<T>(url: string): { data: T; timestamp: number } | null {
  */
 export function peekCachedData<T>(endpoint: string): T | null {
   if (typeof window === "undefined") return null;
-  const normalizedEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const rawEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const normalizedEndpoint = rawEndpoint.startsWith("/api/v1/")
+    ? rawEndpoint.slice(7)
+    : rawEndpoint === "/api/v1"
+      ? "/"
+      : rawEndpoint;
   const url = `${getApiBase()}${normalizedEndpoint}`;
   const mem = memoryCache.get(url);
   if (mem) return mem.data as T;
@@ -214,7 +219,12 @@ export function peekCachedData<T>(endpoint: string): T | null {
 
 export function primeScreenerCache(payload: ScreenerResponse, endpoint: string = "/screener?limit=1500"): void {
   if (typeof window === "undefined") return;
-  const normalizedEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const rawEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const normalizedEndpoint = rawEndpoint.startsWith("/api/v1/")
+    ? rawEndpoint.slice(7)
+    : rawEndpoint === "/api/v1"
+      ? "/"
+      : rawEndpoint;
   const url = `${getApiBase()}${normalizedEndpoint}`;
   const now = Date.now();
   setMemoryCache(url, payload, now);
@@ -308,7 +318,12 @@ export async function apiFetch<T>(
 
   const isGet = options.method === undefined || options.method === "GET";
   const useCache = (options.useCache !== false) && isGet && !options.body && !options.forceRefresh;
-  const normalizedEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const rawEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const normalizedEndpoint = rawEndpoint.startsWith("/api/v1/")
+    ? rawEndpoint.slice(7)
+    : rawEndpoint === "/api/v1"
+      ? "/"
+      : rawEndpoint;
   const url = `${getApiBase()}${normalizedEndpoint}`;
   const now = Date.now();
   const cached = memoryCache.get(url);

@@ -3699,7 +3699,7 @@ def test_workstream_c01_tournament_record_trial_attempts_uses_write_transaction(
 def test_workstream_c01_no_inner_commit_rollback_on_post_mutation_failure(tmp_path, monkeypatch):
     """Verify removing inner conn.commit() in watchlist/alert_evaluator write_transaction paths preserves atomic rollback."""
     import pytest
-    from src.api.main import add_to_watchlist, WatchlistAddRequest
+    from src.api.main import _execute_watchlist_add, WatchlistAddRequest
     import src.api.main as api_main
     from src.tasks.alert_evaluator import evaluate_alert_rules
 
@@ -3726,9 +3726,9 @@ def test_workstream_c01_no_inner_commit_rollback_on_post_mutation_failure(tmp_pa
 
     # 1. Watchlist mutation inside write_transaction() must roll back if mark_state_dirty() raises after SQL execute
     monkeypatch.setattr(api_main, "mark_state_dirty", lambda: (_ for _ in ()).throw(RuntimeError("post-mutation boom")))
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="post-mutation boom"):
         with db.write_transaction() as conn:
-            add_to_watchlist(WatchlistAddRequest(symbol="TCS", notes="should rollback"), conn=conn, _auth="test")
+            _execute_watchlist_add(WatchlistAddRequest(symbol="TCS", notes="should rollback"), conn)
 
     with db.get_readonly_connection() as conn:
         wl_cnt = conn.execute("SELECT COUNT(*) FROM user_watchlists WHERE symbol = 'TCS'").fetchone()[0]
@@ -3744,3 +3744,141 @@ def test_workstream_c01_no_inner_commit_rollback_on_post_mutation_failure(tmp_pa
     with db.get_readonly_connection() as conn:
         outbox_cnt = conn.execute("SELECT COUNT(*) FROM notification_outbox").fetchone()[0]
     assert outbox_cnt == 0
+
+
+def test_render_log_bugs_sqlite_cross_thread_bundle_prefix_sync_and_yfinance(tmp_path, monkeypatch):
+    """Regression suite for Render log findings: cross-thread SQLite deps, /api/v1 prefix dedup, /internal/sync timings, screener SWR, memory guard, and YFinance 401/429."""
+    import concurrent.futures
+    import re
+    from pathlib import Path
+    import pandas as pd
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
+    import src.api.routes_internal as routes_internal
+    from src.data.universe_expander import ingest_symbols_parallel
+    from src.storage.cache import enforce_rss_memory_guard
+
+    db_path = tmp_path / "render_logs.db"
+    db = DatabaseManager(str(db_path))
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('ITC', 'ITC Ltd', 'INE154A01025', 'FMCG', 'FMCG', 'Consumer', 1, 'EQ', '2026-12-11')"
+        )
+        for i in range(65):
+            d_str = f"2026-09-{(i % 28) + 1:02d}" if i < 28 else (f"2026-10-{(i % 28) + 1:02d}" if i < 56 else f"2026-11-{(i % 28) + 1:02d}")
+            conn.execute(
+                "INSERT OR IGNORE INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('ITC', ?, 'EQ', 450.0, 455.0, 448.0, 452.0, 452.0, 100000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d_str,),
+            )
+
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(api_utils, "_DB_MANAGER_SINGLETON", db)
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(routes_market, "DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(routes_internal, "DATABASE_PATH", str(db_path))
+
+    # 1. Explicit cross-thread dependency lifecycle: enter on Thread A, query on Thread B, exit/close on Thread C
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool_a, \
+         concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool_b, \
+         concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool_c:
+        gen = api_utils.get_db_connection()
+        conn_obj = pool_a.submit(next, gen).result()
+        cnt = pool_b.submit(lambda c: c.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'ITC'").fetchone()[0], conn_obj).result()
+        assert cnt >= 1
+        # Cleanup on Thread C must not raise sqlite3.ProgrammingError
+        assert pool_c.submit(lambda g: next(g, None), gen).result() is None
+
+    # /api/v1/stocks/ITC/bundle via TestClient succeeds with 200 and zero cross-thread cleanup errors
+    client = TestClient(api_main.app)
+    resp_bundle = client.get("/api/v1/stocks/ITC/bundle")
+    assert resp_bundle.status_code == 200
+    assert resp_bundle.json().get("symbol") == "ITC"
+
+    # 2. Frontend static check: zero apiFetch(...) calls pass duplicated /api/v1/ prefix
+    fe_src = Path("frontend/src")
+    bad_calls = []
+    for ts_file in fe_src.rglob("*.ts*"):
+        text = ts_file.read_text(encoding="utf-8")
+        if re.search(r'apiFetch(?:<[^>]+>)?\(\s*[`"\']/api/v1/', text):
+            bad_calls.append(str(ts_file))
+    assert bad_calls == []
+
+    # 3. /internal/sync returns phase timings_ms and respects atomic transaction
+    monkeypatch.setenv("MIL_INTERNAL_SYNC_SECRET", "test-sync-secret")
+    resp_sync = client.post(
+        "/api/v1/internal/sync",
+        headers={"X-Internal-Token": "test-sync-secret"},
+        json={
+            "ohlcv_bars": [
+                {"symbol": "ITC", "trading_date": "2026-12-11", "open": 451.0, "high": 456.0, "low": 449.0, "close": 454.0, "volume": 120000}
+            ]
+        },
+    )
+    assert resp_sync.status_code == 200
+    sync_body = resp_sync.json()
+    assert sync_body["status"] == "synced"
+    assert sync_body["timings_ms"]["payload_bytes"] > 0
+    assert sync_body["timings_ms"]["db_upsert_ms"] >= 0.0
+    assert sync_body["timings_ms"]["total_ms"] >= sync_body["timings_ms"]["db_upsert_ms"]
+
+    # 3b. Memory guard at 375 MB triggers clear_screener_caches()
+    with api_main._screener_cache_lock:
+        api_main._screener_cached_gzip = b"dummy"
+        api_main._screener_cached_1000_gzip = b"dummy1000"
+    monkeypatch.setattr("src.storage.cache.get_current_process_rss_mb", lambda: 380.0)
+    guard = enforce_rss_memory_guard(threshold_mb=375.0)
+    assert guard["evicted"] is True
+    assert api_main._screener_cached_gzip is None
+    assert api_main._screener_cached_1000_gzip is None
+
+    # 3c. Screener stale-while-revalidate serves STALE immediately when _screener_build_lock is held
+    with api_main._screener_cache_lock:
+        api_main._screener_snapshot_cache = {
+            "trading_date": "2026-12-11",
+            "as_of_date": "2026-12-11",
+            "total_candidates": 1,
+            "cov": {"active_universe_count": 1, "same_session_verified_count": 1, "latest_available_count": 1, "verified_coverage_count": 1, "is_stale": False, "coverage_note": "ok"},
+            "items": [{"symbol": "ITC", "close": 454.0}],
+        }
+        api_main._screener_cached_gzip = b'{"status":"success","items":[{"symbol":"ITC"}]}'
+        api_main._screener_cache_date = "2026-12-11"
+        api_main._screener_cache_time = 0.0  # Expired TTL
+    api_main._screener_build_lock.acquire()
+    try:
+        resp_swr = client.get("/api/v1/screener?mode=common_session&limit=100")
+        assert resp_swr.status_code == 200
+        assert resp_swr.headers.get("X-Cache") == "STALE"
+    finally:
+        api_main._screener_build_lock.release()
+        api_main.invalidate_screener_cache()
+
+    # 4. YFinance 401/429 & unavailable symbol (DRONACHRYA) surfaced without fabricated bars or provenance upgrade
+    def _mock_yf_download(*args, **kwargs):
+        raise RuntimeError("HTTP Error 401: Invalid Crumb")
+
+    monkeypatch.setattr("src.data.universe_expander.yf.download", _mock_yf_download)
+    yf_fail = ingest_symbols_parallel(db, ["DRONACHRYA", "ITC"], max_workers=1, chunk_size=2, period="5d")
+    assert yf_fail["status"] == "VENDOR_FETCH_FAILED"
+    assert yf_fail["bars_inserted"] == 0
+    assert any("YFINANCE_401_CRUMB" in err for err in yf_fail["provider_errors"])
+    assert "DRONACHRYA" in yf_fail["unavailable_symbols"]
+
+    # Partial batch: ITC returns bar, DRONACHRYA absent -> PARTIAL_VENDOR_FAILURE, DRONACHRYA stays unavailable, ITC stays VENDOR_OBSERVED
+    def _mock_yf_partial(*args, **kwargs):
+        idx = pd.to_datetime(["2026-12-11"])
+        cols = pd.MultiIndex.from_tuples([("ITC.NS", "Open"), ("ITC.NS", "High"), ("ITC.NS", "Low"), ("ITC.NS", "Close"), ("ITC.NS", "Volume")])
+        return pd.DataFrame([[451.0, 456.0, 449.0, 455.0, 10000]], index=idx, columns=cols)
+
+    monkeypatch.setattr("src.data.universe_expander.yf.download", _mock_yf_partial)
+    yf_partial = ingest_symbols_parallel(db, ["DRONACHRYA", "ITC"], max_workers=1, chunk_size=2, period="5d")
+    assert yf_partial["status"] == "PARTIAL_VENDOR_FAILURE"
+    assert "DRONACHRYA" in yf_partial["unavailable_symbols"]
+    with db.get_readonly_connection() as conn:
+        drona_cnt = conn.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'DRONACHRYA'").fetchone()[0]
+    assert drona_cnt == 0

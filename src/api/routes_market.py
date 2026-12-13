@@ -1673,6 +1673,8 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
         sys.stdout.flush()
         
         from src.data.universe_expander import ingest_symbols_parallel
+        all_provider_errors: List[str] = []
+        all_unavailable: List[str] = []
         for b_idx in range(total_batches):
             # Check RSS guard before each batch (skipped during unit testing)
             current_rss = _get_rss_mb()
@@ -1688,9 +1690,13 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             sys.stdout.flush()
 
             try:
-                ingest_symbols_parallel(manager.db, chunk, max_workers=2, chunk_size=len(chunk), period="5d")
+                batch_res = ingest_symbols_parallel(manager.db, chunk, max_workers=2, chunk_size=len(chunk), period="5d")
+                if isinstance(batch_res, dict):
+                    all_provider_errors.extend(batch_res.get("provider_errors") or [])
+                    all_unavailable.extend(batch_res.get("unavailable_symbols") or [])
             except Exception as e:
                 logger.warning(f"[CLOUD-INGEST] Batch {b_idx + 1} partial failure: {e}")
+                all_provider_errors.append(str(e)[:160])
                 sys.stdout.flush()
 
             _CLOUD_INGEST_STATUS.update({
@@ -1698,6 +1704,8 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                 "current_batch": b_idx + 1,
                 "last_symbol": chunk[-1],
                 "elapsed_sec": round(time.time() - t0, 1),
+                "provider_errors": all_provider_errors[:25],
+                "unavailable_symbols": sorted(set(all_unavailable))[:100],
                 "message": f"Batch {b_idx + 1}/{total_batches} • Synced {done_count}/{total_symbols} equities ({chunk[-1]})..."
             })
             gc.collect()

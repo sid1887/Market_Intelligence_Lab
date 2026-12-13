@@ -39,9 +39,9 @@ export default function StockQuantilesAndShapPanel({ symbol }: { symbol: string 
     if (!symbol) return;
     let active = true;
     Promise.allSettled([
-      apiFetch<PeerQuantilesResponse>(`/api/v1/stocks/${encodeURIComponent(symbol)}/peer-quantiles`),
+      apiFetch<PeerQuantilesResponse>(`/stocks/${encodeURIComponent(symbol)}/peer-quantiles`),
       apiFetch<{ forecast?: { shap_top_drivers?: Array<{ feature: string; shap_value: number }> } }>(
-        `/api/v1/ml/forecast/${encodeURIComponent(symbol)}/shap`
+        `/ml/forecast/${encodeURIComponent(symbol)}/shap`
       ),
     ]).then(([pRes, sRes]) => {
       if (!active) return;

@@ -289,6 +289,13 @@ def sync_internal_state_endpoint(
     Receives precomputed artifacts from external 7GB compute runners (GitHub Actions/Kaggle)
     and merges them into the local database, file models, and in-memory caches.
     """
+    sync_t0 = time.monotonic()
+    try:
+        payload_bytes = len(payload.model_dump_json().encode("utf-8"))
+    except Exception:
+        payload_bytes = 0
+    db_upsert_ms = 0.0
+    cache_invalidation_ms = 0.0
     db = DatabaseManager(DATABASE_PATH)
     counts = {
         "push_subscriptions_restored": 0,
@@ -615,6 +622,7 @@ def sync_internal_state_endpoint(
     # 5 & 6. Atomic OHLCV Bars + Factor Updates + screener_latest_mv Invalidation
     # Single write_transaction guarantees zero partial commits if any write or cache invalidation fails, making retries safe & idempotent.
     if payload.ohlcv_bars or payload.factor_updates:
+        db_t0 = time.monotonic()
         try:
             with db.write_transaction() as conn:
                 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -704,6 +712,8 @@ def sync_internal_state_endpoint(
         except Exception as e:
             logger.error(f"[INTERNAL-SYNC] Atomic sync transaction failed (rolled back): {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=f"Internal sync failed atomically: {e}")
+        finally:
+            db_upsert_ms = round((time.monotonic() - db_t0) * 1000.0, 2)
 
     # 7. Autonomous Closed-Loop Post-Sync Orchestration
     # A. Recompute Portfolio Rebalance Targets (target_allocation_pct)
@@ -750,6 +760,7 @@ def sync_internal_state_endpoint(
 
     # If prices, factors, or models were updated, invalidate in-memory screener & API caches
     if payload.ohlcv_bars or payload.factor_updates or payload.ml_forecasts:
+        inv_t0 = time.monotonic()
         try:
             from src.api.main import invalidate_screener_cache, clear_all_api_caches
             invalidate_screener_cache()
@@ -757,10 +768,25 @@ def sync_internal_state_endpoint(
             logger.info("[INTERNAL-SYNC] In-memory screener & API response caches invalidated.")
         except Exception as e:
             logger.warning(f"[INTERNAL-SYNC] Failed to invalidate screener cache: {e}")
+        finally:
+            cache_invalidation_ms = round((time.monotonic() - inv_t0) * 1000.0, 2)
+
+    total_ms = round((time.monotonic() - sync_t0) * 1000.0, 2)
+    timings_ms = {
+        "payload_bytes": payload_bytes,
+        "db_upsert_ms": db_upsert_ms,
+        "cache_invalidation_ms": cache_invalidation_ms,
+        "total_ms": total_ms,
+    }
+    logger.info(
+        f"[INTERNAL-SYNC] Complete: payload_bytes={payload_bytes}, "
+        f"db_upsert_ms={db_upsert_ms}, cache_invalidation_ms={cache_invalidation_ms}, total_ms={total_ms}"
+    )
 
     return sanitize_for_json({
         "status": "synced",
         "counts": counts,
+        "timings_ms": timings_ms,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     })
 

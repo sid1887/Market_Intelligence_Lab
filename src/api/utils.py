@@ -23,35 +23,48 @@ DATABASE_PATH = os.path.abspath(
 _DB_MANAGER_SINGLETON: Optional[Any] = None
 
 
-def get_database_manager(db_path: str = DATABASE_PATH):
+def get_database_manager(db_path: Optional[str] = None):
     """
     Returns a process-wide DatabaseManager singleton, avoiding redundant schema checks.
     """
     global _DB_MANAGER_SINGLETON
     from src.storage.database import DatabaseManager
-    if _DB_MANAGER_SINGLETON is None or _DB_MANAGER_SINGLETON.db_path != db_path:
-        _DB_MANAGER_SINGLETON = DatabaseManager(db_path)
+    target_path = db_path or DATABASE_PATH
+    if _DB_MANAGER_SINGLETON is None or _DB_MANAGER_SINGLETON.db_path != target_path:
+        _DB_MANAGER_SINGLETON = DatabaseManager(target_path)
     return _DB_MANAGER_SINGLETON
 
 
 def get_db_connection():
     """
     Dependency that provides a safe read-only SQLite connection configured for concurrent WAL reads.
-    Applies WAL performance PRAGMAs (busy_timeout, cache_size, mmap, query_only).
-    Does not block concurrent writes or reader transactions.
+    Uses check_same_thread=False because FastAPI may enter, execute, and exit generator dependencies
+    across different anyio worker threads sequentially within one request lifecycle.
     """
-    from src.storage.database import DatabaseManager
-    with DatabaseManager(DATABASE_PATH).get_readonly_connection() as conn:
+    db_mgr = get_database_manager()
+    conn = db_mgr.get_readonly_connection(check_same_thread=False)
+    try:
         yield conn
+    finally:
+        conn.close()
 
 
 def get_write_db_connection():
     """
-    Dependency that provides a serialized, write-locked SQLite transaction connection.
+    Dependency that provides a writable SQLite connection safe across FastAPI worker-thread transitions.
     """
     db_mgr = get_database_manager()
-    with db_mgr.write_transaction() as conn:
+    conn = db_mgr.get_connection(check_same_thread=False)
+    try:
         yield conn
+        if conn.in_transaction:
+            conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def safe_float(val: Any, precision: Optional[int] = None) -> Optional[float]:
