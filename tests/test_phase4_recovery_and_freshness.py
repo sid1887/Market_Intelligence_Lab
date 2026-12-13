@@ -3694,3 +3694,53 @@ def test_workstream_c01_tournament_record_trial_attempts_uses_write_transaction(
     assert _record_trial_attempts(db, "test_runner", ["c1"], horizon_days=20, raise_on_error=False) == 1
     with pytest.raises(RuntimeError, match="simulated write failure"):
         _record_trial_attempts(db, "test_runner", ["c1"], horizon_days=20, raise_on_error=True)
+
+
+def test_workstream_c01_no_inner_commit_rollback_on_post_mutation_failure(tmp_path, monkeypatch):
+    """Verify removing inner conn.commit() in watchlist/alert_evaluator write_transaction paths preserves atomic rollback."""
+    import pytest
+    from src.api.main import add_to_watchlist, WatchlistAddRequest
+    import src.api.main as api_main
+    from src.tasks.alert_evaluator import evaluate_alert_rules
+
+    db = DatabaseManager(str(tmp_path / "c01_inner_commit.db"))
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT', 'IT', 'Tech', 1, 'EQ', '2026-01-12')"
+        )
+        conn.execute(
+            "INSERT INTO alert_rules (rule_id, symbol, rule_name, condition_json, cooldown_minutes, is_active) "
+            "VALUES ('r1', 'TCS', 'Price > 0', '{\"field\": \"close\", \"op\": \">\", \"value\": 0}', 60, 1)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+            "source, provenance_class, data_status) VALUES ('TCS', '2026-01-12', 'EQ', 100.0, 102.0, 99.0, 101.0, 101.0, 10000, "
+            "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, rsi_14, is_orphaned) "
+            "VALUES ('TCS', '2026-01-12', 101.0, 50.0, 0)"
+        )
+
+    # 1. Watchlist mutation inside write_transaction() must roll back if mark_state_dirty() raises after SQL execute
+    monkeypatch.setattr(api_main, "mark_state_dirty", lambda: (_ for _ in ()).throw(RuntimeError("post-mutation boom")))
+    with pytest.raises(Exception):
+        with db.write_transaction() as conn:
+            add_to_watchlist(WatchlistAddRequest(symbol="TCS", notes="should rollback"), conn=conn, _auth="test")
+
+    with db.get_readonly_connection() as conn:
+        wl_cnt = conn.execute("SELECT COUNT(*) FROM user_watchlists WHERE symbol = 'TCS'").fetchone()[0]
+    assert wl_cnt == 0
+
+    # 2. evaluate_alert_rules(..., commit=False) inside write_transaction() must roll back on subsequent failure
+    with pytest.raises(RuntimeError, match="post-eval boom"):
+        with db.write_transaction() as conn:
+            res = evaluate_alert_rules(conn, as_of_date="2026-01-12", commit=False)
+            assert res["triggered_events"] == 1
+            raise RuntimeError("post-eval boom")
+
+    with db.get_readonly_connection() as conn:
+        outbox_cnt = conn.execute("SELECT COUNT(*) FROM notification_outbox").fetchone()[0]
+    assert outbox_cnt == 0

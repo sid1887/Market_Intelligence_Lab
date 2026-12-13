@@ -77,7 +77,7 @@ async def create_alert_rule(payload: Dict[str, Any] = Body(...)) -> Dict[str, An
 async def trigger_alert_evaluation() -> Dict[str, Any]:
     db = _get_db()
     with db.write_transaction() as conn:
-        return evaluate_alert_rules(conn)
+        return evaluate_alert_rules(conn, commit=False)
 
 
 @router.get("/alerts/outbox")

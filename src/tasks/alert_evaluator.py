@@ -50,7 +50,7 @@ def evaluate_condition_tree(row: Dict[str, Any], node: Dict[str, Any]) -> bool:
     return _eval_leaf(row, node)
 
 
-def evaluate_alert_rules(conn: sqlite3.Connection, as_of_date: str | None = None) -> Dict[str, Any]:
+def evaluate_alert_rules(conn: sqlite3.Connection, as_of_date: str | None = None, commit: bool = True) -> Dict[str, Any]:
     conn.row_factory = sqlite3.Row
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
@@ -131,5 +131,6 @@ def evaluate_alert_rules(conn: sqlite3.Connection, as_of_date: str | None = None
                         "UPDATE alert_rules SET last_triggered_at = ? WHERE rule_id = ?",
                         (now_iso, rule["rule_id"]),
                     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return {"evaluated_rules": len(rules), "triggered_events": triggered, "as_of_date": latest_dt}

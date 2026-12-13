@@ -382,7 +382,6 @@ def sync_internal_state_endpoint(
                     existing_catalysts.add(dedup_key)
                     new_catalyst_records.append(cat)
 
-                conn.commit()
                 counts["catalysts"] = len(new_catalyst_records)
                 logger.info(f"[INTERNAL-SYNC] Inserted {len(new_catalyst_records)} new unique catalysts.")
         except Exception as e:

@@ -50,10 +50,18 @@ def _get_db():
     return DatabaseManager(target_db).get_connection()
 
 
+def _write_tx():
+    target_db = DB_PATH
+    if target_db == os.path.join(DATA_DIR, "market_lab.db"):
+        target_db = os.getenv("MIL_DATABASE_PATH") or os.getenv("DATABASE_PATH") or target_db
+    os.makedirs(os.path.dirname(os.path.abspath(target_db)), exist_ok=True)
+    return DatabaseManager(target_db).write_transaction()
+
+
 def init_telegram_tables():
     """Initializes the telegram_config table in SQLite."""
     try:
-        with _get_db() as conn:
+        with _write_tx() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS telegram_config (
                     key TEXT PRIMARY KEY,
@@ -61,7 +69,6 @@ def init_telegram_tables():
                     updated_at TEXT NOT NULL
                 );
             """)
-            conn.commit()
     except Exception as e:
         logger.error(f"Error initializing telegram_config table: {e}")
 
@@ -83,12 +90,11 @@ def set_telegram_config(key: str, value: str):
     init_telegram_tables()
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
-        with _get_db() as conn:
+        with _write_tx() as conn:
             conn.execute("""
                 INSERT OR REPLACE INTO telegram_config (key, value, updated_at)
                 VALUES (?, ?, ?)
             """, (key, str(value), now_iso))
-            conn.commit()
     except Exception as e:
         logger.error(f"Error writing telegram_config for key '{key}': {e}")
 

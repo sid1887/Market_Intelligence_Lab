@@ -52,7 +52,7 @@ class SupervisorStateMachine:
         3. Updates active_model_id and recovers supervisor_state to NORMAL.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE is_synthetic = 1 AND provenance_class != 'SYNTHETIC_TEST'")
             unquarantined = cur.fetchone()[0]
@@ -110,7 +110,6 @@ class SupervisorStateMachine:
                 """,
                 (target_model_id, now_iso, now_iso)
             )
-            conn.commit()
             logger.info(f"Supervisor recovered to NORMAL with active model: {target_display_name} ({target_model_id})")
 
         return self.get_current_state()
@@ -142,8 +141,8 @@ class SupervisorStateMachine:
             # Invariant 2: Active model pointer MUST point to an approved champion or baseline
             if not active_model_id:
                 if current_state == "NORMAL":
-                    conn.execute("UPDATE supervisor_state SET current_state = 'NO_ACTIVE_MODEL' WHERE singleton_id = 1")
-                    conn.commit()
+                    with self.db.write_transaction() as w_conn:
+                        w_conn.execute("UPDATE supervisor_state SET current_state = 'NO_ACTIVE_MODEL' WHERE singleton_id = 1")
                 return {
                     "status": "NO_ACTIVE_MODEL",
                     "current_state": "NO_ACTIVE_MODEL",
@@ -171,8 +170,8 @@ class SupervisorStateMachine:
             
             if not model_row or model_row[0] not in ('CHAMPION', 'PROMOTED') or current_state == "DEGRADED":
                 if current_state == "NORMAL":
-                    conn.execute("UPDATE supervisor_state SET current_state = 'DEGRADED' WHERE singleton_id = 1")
-                    conn.commit()
+                    with self.db.write_transaction() as w_conn:
+                        w_conn.execute("UPDATE supervisor_state SET current_state = 'DEGRADED' WHERE singleton_id = 1")
                 return {
                     "status": "DEGRADED",
                     "current_state": "DEGRADED",

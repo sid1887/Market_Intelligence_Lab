@@ -1229,7 +1229,6 @@ def add_to_watchlist(
     try:
         if payload.action and payload.action.lower() == "remove":
             conn.execute("DELETE FROM user_watchlists WHERE symbol = ?", (sym,))
-            conn.commit()
             mark_state_dirty()
             return {
                 "status": "ok",
@@ -1254,7 +1253,6 @@ def add_to_watchlist(
                 stop_loss = COALESCE(excluded.stop_loss, user_watchlists.stop_loss),
                 notes = COALESCE(excluded.notes, user_watchlists.notes)
         """, (sym, comp_name, sector, today_str, payload.target_price, payload.stop_loss, payload.notes))
-        conn.commit()
         mark_state_dirty()
 
         return {
@@ -1279,7 +1277,6 @@ def remove_from_watchlist(
     sym = symbol.strip().upper()
     try:
         conn.execute("DELETE FROM user_watchlists WHERE symbol = ?", (sym,))
-        conn.commit()
         mark_state_dirty()
         return {
             "status": "ok",

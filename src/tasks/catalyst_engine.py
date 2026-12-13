@@ -88,7 +88,6 @@ def init_catalyst_tables():
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_catalysts_symbol ON market_catalysts(symbol);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_catalysts_triggered_at ON market_catalysts(triggered_at);")
-        conn.commit()
 
 
 class CausalCatalystEngine:
@@ -510,7 +509,6 @@ class CausalCatalystEngine:
                 json.dumps(synth["causal_bullets"]),
                 now_iso,
             ))
-            conn.commit()
             catalyst_id = cur.lastrowid
 
         synth["id"] = catalyst_id
