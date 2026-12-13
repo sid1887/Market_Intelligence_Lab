@@ -4154,3 +4154,14 @@ def test_workstream_a08_conformal_session_level_grouping():
     assert uneq_cell["session_count"] == 40
     assert uneq_cell["rolling_60_coverage_80"] == 0.8
     assert uneq_cell["drift_flag"] == "CALIBRATED"
+
+    # 3. Fewer than 20 rows must also return None OOS coverage (never fabricated 0.80/0.95 defaults)
+    tiny_cell = calibrate_regime_conformal_cell(
+        residuals=np.ones(10) * 0.5,
+        sigmas=np.ones(10),
+        trading_dates=np.array([f"2026-01-{i + 1:02d}" for i in range(10)]),
+    )
+    assert tiny_cell["sample_count"] == 10
+    assert tiny_cell["drift_flag"] == "INSUFFICIENT_SAMPLES"
+    assert tiny_cell["rolling_60_coverage_80"] is None
+    assert tiny_cell["rolling_60_coverage_95"] is None

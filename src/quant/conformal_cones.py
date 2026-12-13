@@ -105,8 +105,8 @@ def calibrate_regime_conformal_cell(
             "q_95": 2.15,
             "raw_q_80": 1.35,
             "raw_q_95": 2.15,
-            "rolling_60_coverage_80": 0.80,
-            "rolling_60_coverage_95": 0.95,
+            "rolling_60_coverage_80": None,
+            "rolling_60_coverage_95": None,
             "drift_flag": "INSUFFICIENT_SAMPLES",
             "drift_widening_factor": 1.0,
         }
