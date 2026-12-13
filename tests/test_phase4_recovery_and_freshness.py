@@ -4115,3 +4115,42 @@ def test_workstream_a08_conformal_session_level_grouping():
     assert cell["rolling_60_coverage_80"] == 0.0
     assert cell["drift_flag"] == "CONFORMAL_COVERAGE_DRIFT"
     assert cell["q_95"] >= cell["q_80"] * 1.15
+
+    # 1. Fewer than 25 unique sessions (even with >= 20 rows) must report INSUFFICIENT_SESSIONS, NOT in-sample CALIBRATED
+    short_sessions = [d.strftime("%Y-%m-%d") for d in pd.date_range("2026-01-01", periods=10, freq="B")]
+    short_dates = [d for d in short_sessions for _ in range(5)]  # 50 rows across only 10 sessions
+    short_cell = calibrate_regime_conformal_cell(
+        residuals=np.ones(len(short_dates)) * 0.5,
+        sigmas=np.ones(len(short_dates)),
+        trading_dates=np.array(short_dates),
+    )
+    assert short_cell["session_count"] == 10
+    assert short_cell["drift_flag"] == "INSUFFICIENT_SESSIONS"
+    assert short_cell["rolling_60_coverage_80"] is None
+    assert short_cell["rolling_60_coverage_95"] is None
+
+    # 2. Unequal symbols per session: 30 prefix sessions (score=1.0), 10 tail sessions:
+    #    - 8 tail sessions have 1 stock with score=0.5 (100% covered)
+    #    - 2 tail sessions have 50 stocks with score=5.0 (0% covered)
+    #    Row-weighted mean would be 8 / 108 = 7.4%; equal session-weighted mean MUST be 8 / 10 = 0.8000!
+    uneq_sessions = [d.strftime("%Y-%m-%d") for d in pd.date_range("2026-01-01", periods=40, freq="B")]
+    uneq_dates, uneq_res = [], []
+    for s_i, d_str in enumerate(uneq_sessions):
+        if s_i < 30:
+            uneq_dates.append(d_str)
+            uneq_res.append(1.0)
+        elif s_i < 38:
+            uneq_dates.append(d_str)
+            uneq_res.append(0.5)
+        else:
+            for _ in range(50):
+                uneq_dates.append(d_str)
+                uneq_res.append(5.0)
+    uneq_cell = calibrate_regime_conformal_cell(
+        residuals=np.array(uneq_res),
+        sigmas=np.ones(len(uneq_res)),
+        trading_dates=np.array(uneq_dates),
+    )
+    assert uneq_cell["session_count"] == 40
+    assert uneq_cell["rolling_60_coverage_80"] == 0.8
+    assert uneq_cell["drift_flag"] == "CALIBRATED"

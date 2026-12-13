@@ -128,7 +128,7 @@ def calibrate_regime_conformal_cell(
             cutoff_session = n_sessions - eval_sessions
             prefix_mask = s_idx < cutoff_session
             tail_mask = s_idx >= cutoff_session
-            if int(np.sum(prefix_mask)) >= 20 and int(np.sum(tail_mask)) >= 1:
+            if cutoff_session >= 15 and int(np.sum(prefix_mask)) >= 20 and int(np.sum(tail_mask)) >= 1:
                 pref_scores = scores[prefix_mask]
                 pref_s = s_idx[prefix_mask]
                 pref_counts = np.maximum(np.bincount(pref_s), 1).astype(np.float64)
@@ -137,14 +137,39 @@ def calibrate_regime_conformal_cell(
                 pref_w /= np.sum(pref_w)
                 eval_q80 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.20)
                 eval_q95 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.05)
+
+                tail_scores = scores[tail_mask]
+                tail_s = s_idx[tail_mask]
+                unique_tail_s = np.unique(tail_s)
+                # Equal session-weighted OOS coverage across tail sessions
+                cov_80 = float(np.mean([np.mean(tail_scores[tail_s == sid] <= eval_q80) for sid in unique_tail_s]))
+                cov_95 = float(np.mean([np.mean(tail_scores[tail_s == sid] <= eval_q95) for sid in unique_tail_s]))
             else:
-                eval_q80 = raw_q80
-                eval_q95 = raw_q95
-            tail_scores = scores[tail_mask]
+                return {
+                    "sample_count": int(n),
+                    "session_count": int(n_sessions),
+                    "q_80": round(raw_q80, 4),
+                    "q_95": round(raw_q95, 4),
+                    "raw_q_80": round(raw_q80, 4),
+                    "raw_q_95": round(raw_q95, 4),
+                    "rolling_60_coverage_80": None,
+                    "rolling_60_coverage_95": None,
+                    "drift_flag": "INSUFFICIENT_SESSIONS",
+                    "drift_widening_factor": 1.0,
+                }
         else:
-            eval_q80 = raw_q80
-            eval_q95 = raw_q95
-            tail_scores = scores
+            return {
+                "sample_count": int(n),
+                "session_count": int(n_sessions),
+                "q_80": round(raw_q80, 4),
+                "q_95": round(raw_q95, 4),
+                "raw_q_80": round(raw_q80, 4),
+                "raw_q_95": round(raw_q95, 4),
+                "rolling_60_coverage_80": None,
+                "rolling_60_coverage_95": None,
+                "drift_flag": "INSUFFICIENT_SESSIONS",
+                "drift_widening_factor": 1.0,
+            }
     else:
         n_sessions = int(n)
         # Exponentially decayed weights favoring recent observations
@@ -165,14 +190,22 @@ def calibrate_regime_conformal_cell(
             pref_w /= np.sum(pref_w)
             eval_q80 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.20)
             eval_q95 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.05)
+            tail_scores = scores[-eval_n:]
+            cov_80 = float(np.mean(tail_scores <= eval_q80))
+            cov_95 = float(np.mean(tail_scores <= eval_q95))
         else:
-            eval_q80 = raw_q80
-            eval_q95 = raw_q95
-
-        tail_scores = scores[-eval_n:]
-
-    cov_80 = float(np.mean(tail_scores <= eval_q80))
-    cov_95 = float(np.mean(tail_scores <= eval_q95))
+            return {
+                "sample_count": int(n),
+                "session_count": int(n_sessions),
+                "q_80": round(raw_q80, 4),
+                "q_95": round(raw_q95, 4),
+                "raw_q_80": round(raw_q80, 4),
+                "raw_q_95": round(raw_q95, 4),
+                "rolling_60_coverage_80": None,
+                "rolling_60_coverage_95": None,
+                "drift_flag": "INSUFFICIENT_SAMPLES",
+                "drift_widening_factor": 1.0,
+            }
 
     drift_flag = "CALIBRATED"
     widening_factor = 1.0
