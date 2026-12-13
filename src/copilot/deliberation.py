@@ -94,7 +94,9 @@ class MultiAgentDeliberationEngine:
         try:
             if hasattr(self, "db") and self.db is not None:
                 with self.db.get_connection() as conn:
-                    rows = conn.execute("SELECT symbol, company_name FROM securities_master WHERE is_active = 1 LIMIT 500").fetchall()
+                    rows = conn.execute(
+                        "SELECT symbol, company_name FROM securities_master WHERE is_active = 1 ORDER BY symbol ASC"
+                    ).fetchall()
                     for r in rows:
                         sym = str(r["symbol"]).strip().upper()
                         merged[sym] = sym
@@ -877,6 +879,16 @@ class MultiAgentDeliberationEngine:
         except Exception as me:
             logger.debug(f"[COPILOT] Episodic memory turn recording skipped: {me}")
 
+        stream_vetoes = list(
+            verdict_meta.get("hard_veto_reasons")
+            or verdict_meta.get("hard_vetoes")
+            or []
+        )
+        stream_coaching = (
+            verdict_meta.get("trader_dna_eval")
+            or verdict_meta.get("coaching")
+            or {}
+        )
         # COMPLETE
         yield self._sse_event({
             "stage": "complete",
@@ -891,10 +903,12 @@ class MultiAgentDeliberationEngine:
                 "entry_price": price,
                 "target_price": verdict_meta.get("target_price", forecast.get("upper_80", round(price * 1.08, 2))),
                 "stop_loss": verdict_meta.get("stop_loss", forecast.get("lower_80", round(price * 0.94, 2))),
-                "can_trade": verdict_meta.get("can_trade", True),
-                "hard_veto_reasons": verdict_meta.get("hard_veto_reasons", []),
+                "can_trade": bool(verdict_meta.get("can_trade", True)) and (len(stream_vetoes) == 0),
+                "hard_veto_reasons": stream_vetoes,
+                "hard_vetoes": stream_vetoes,
                 "position_sizing": verdict_meta.get("position_sizing", {}),
-                "trader_dna_eval": verdict_meta.get("trader_dna_eval", {}),
+                "trader_dna_eval": stream_coaching,
+                "coaching": stream_coaching,
                 "regime_analogs": verdict_meta.get("regime_analogs"),
                 "conformal_cones": verdict_meta.get("conformal_cones"),
                 "bull_thesis": bull_content,
@@ -1869,6 +1883,16 @@ class MultiAgentDeliberationEngine:
 
             fc = forecast or {}
             has_p = price is not None and price > 0
+            resolved_vetoes = list(
+                verdict_meta.get("hard_veto_reasons")
+                or verdict_meta.get("hard_vetoes")
+                or []
+            )
+            resolved_coaching = (
+                verdict_meta.get("trader_dna_eval")
+                or verdict_meta.get("coaching")
+                or {}
+            )
             result = {
                 "symbol": primary_sym,
                 "verdict": verdict_meta.get("verdict", "ABSTAIN"),
@@ -1876,10 +1900,12 @@ class MultiAgentDeliberationEngine:
                 "entry_price": price,
                 "target_price": verdict_meta.get("target_price") if verdict_meta.get("target_price") is not None else (fc.get("expected_20d_price") if fc.get("expected_20d_price") is not None else (round(price * 1.05, 2) if has_p else None)),
                 "stop_loss": verdict_meta.get("stop_loss") if verdict_meta.get("stop_loss") is not None else (fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.95, 2) if has_p else None)),
-                "can_trade": verdict_meta.get("can_trade", True),
-                "hard_veto_reasons": verdict_meta.get("hard_veto_reasons", []),
+                "can_trade": bool(verdict_meta.get("can_trade", True)) and (len(resolved_vetoes) == 0),
+                "hard_veto_reasons": resolved_vetoes,
+                "hard_vetoes": resolved_vetoes,
                 "position_sizing": verdict_meta.get("position_sizing", {}),
-                "trader_dna_eval": verdict_meta.get("trader_dna_eval", {}),
+                "trader_dna_eval": resolved_coaching,
+                "coaching": resolved_coaching,
                 "regime_analogs": verdict_meta.get("regime_analogs"),
                 "conformal_cones": verdict_meta.get("conformal_cones"),
                 "bull_thesis": bull_content,

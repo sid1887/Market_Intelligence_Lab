@@ -174,6 +174,9 @@ def store_teacher_trace(
         "ml_20d_bps": float(fc_20.get("expected_excess_bps", 0.0) or 0.0),
         "price_above_sma200": 1.0 if tech.get("price_above_sma200") else 0.0,
     }
+    for ok_key in ("empirical_outcome_score", "realized_20d_return_pct", "outcome_return_pct", "matured_outcome_score"):
+        if data.get(ok_key) is not None:
+            features[ok_key] = float(data[ok_key])
     features_json = json.dumps(features)
     created_at = datetime.now(timezone.utc).isoformat()
 
@@ -213,7 +216,7 @@ def store_teacher_trace(
                     created_at,
                     intent,
                     symbol,
-                    sector or grounded_data.get("sector", "Equities"),
+                    sector or data.get("sector", "Equities"),
                     user_prompt,
                     abstracted_prompt,
                     features_json,
@@ -283,30 +286,51 @@ class CopilotKnowledgeDistiller:
         vectorizer = TfidfVectorizer(ngram_range=(1, 2), max_features=2500, min_df=1)
         tfidf_matrix = vectorizer.fit_transform(prompts)
 
-        # 2. Calibrate Ridge regression on quantitative telemetry
-        X_feats = []
-        y_conviction = []
-        for r in rows:
+        # 2. Calibrate Ridge regression strictly on resolved, matured empirical outcomes
+        # (never synthetic heuristic targets). Enforce >= 100 empirical episodes + chronological validation.
+        MIN_EMPIRICAL_EPISODES = 100
+        X_emp: List[List[float]] = []
+        y_emp: List[float] = []
+        for r in reversed(rows):  # chronological order (oldest -> newest)
             try:
                 feats = json.loads(r.get("telemetry_features_json") or "{}")
+                emp_outcome = None
+                for k in ("empirical_outcome_score", "realized_20d_return_pct", "outcome_return_pct", "matured_outcome_score"):
+                    if feats.get(k) is not None:
+                        emp_outcome = float(feats[k])
+                        break
+                if emp_outcome is None or not np.isfinite(emp_outcome):
+                    continue
                 vec = [
-                    feats.get("ret_20d_pct", 0.0),
-                    feats.get("roe_pct", 15.0),
-                    feats.get("ttm_pe", 25.0),
-                    feats.get("debt_to_equity", 0.5),
-                    feats.get("ml_20d_bps", 0.0),
-                    feats.get("price_above_sma200", 0.0),
+                    float(feats.get("ret_20d_pct", 0.0) or 0.0),
+                    float(feats.get("roe_pct", 15.0) or 15.0),
+                    float(feats.get("ttm_pe", 25.0) or 25.0),
+                    float(feats.get("debt_to_equity", 0.5) or 0.5),
+                    float(feats.get("ml_20d_bps", 0.0) or 0.0),
+                    float(feats.get("price_above_sma200", 0.0) or 0.0),
                 ]
-                X_feats.append(vec)
-                # Proxy target conviction from positive drift & ROE
-                target_score = 50.0 + min(35.0, max(-35.0, vec[0] * 1.5 + (vec[1] - 15.0) * 0.8))
-                y_conviction.append(target_score)
+                X_emp.append(vec)
+                y_emp.append(emp_outcome)
             except Exception:
-                X_feats.append([0.0, 15.0, 25.0, 0.5, 0.0, 0.0])
-                y_conviction.append(65.0)
+                continue
 
-        ridge = Ridge(alpha=1.0)
-        ridge.fit(np.array(X_feats), np.array(y_conviction))
+        ridge = None
+        conviction_trained = False
+        conviction_status = "WARMING_UP"
+        val_mae = None
+        if len(X_emp) >= MIN_EMPIRICAL_EPISODES:
+            split_idx = max(1, int(len(X_emp) * 0.8))
+            X_arr = np.asarray(X_emp, dtype=np.float64)
+            y_arr = np.asarray(y_emp, dtype=np.float64)
+            ridge_val = Ridge(alpha=1.0)
+            ridge_val.fit(X_arr[:split_idx], y_arr[:split_idx])
+            if split_idx < len(X_arr):
+                preds_val = ridge_val.predict(X_arr[split_idx:])
+                val_mae = round(float(np.mean(np.abs(preds_val - y_arr[split_idx:]))), 4)
+            ridge = Ridge(alpha=1.0)
+            ridge.fit(X_arr, y_arr)
+            conviction_trained = True
+            conviction_status = "TRAINED"
 
         os.makedirs(os.path.dirname(os.path.abspath(self.model_path)), exist_ok=True)
         artifact = {
@@ -315,6 +339,7 @@ class CopilotKnowledgeDistiller:
             "templates": templates,
             "rows": rows,
             "ridge": ridge,
+            "conviction_model_status": conviction_status,
         }
         joblib.dump(artifact, self.model_path, compress=3)
         self._cached_artifact = artifact
@@ -326,6 +351,11 @@ class CopilotKnowledgeDistiller:
             "trace_count": len(rows),
             "corpus_size": len(rows),
             "vocabulary_size": len(vectorizer.vocabulary_),
+            "conviction_trained": conviction_trained,
+            "conviction_model_status": conviction_status,
+            "empirical_episode_count": len(X_emp),
+            "min_empirical_episodes": MIN_EMPIRICAL_EPISODES,
+            "chronological_val_mae": val_mae,
             "model_path": self.model_path,
         }
         with open(self.meta_path, "w", encoding="utf-8") as f:

@@ -139,13 +139,26 @@ class QuantMCPBridge:
         """
         sym = symbol.strip().upper()
         with self.db.get_connection() as conn:
-            # Query recent 850 bars (~3 years with safety margin for deduplication) to conserve RAM
+            # Query recent 850 bars (~3 years with safety margin for deduplication) to conserve RAM.
+            # Use corporate-action-adjusted prices (COALESCE(adj_close, close)) so splits/bonuses
+            # never fabricate artificial crashes or drawdowns.
             df = pd.read_sql_query("""
-                SELECT trading_date, open, high, low, close, volume
+                SELECT
+                    trading_date,
+                    CASE WHEN close > 0 AND adj_close IS NOT NULL AND adj_close > 0
+                         THEN open * (adj_close / close) ELSE open END AS open,
+                    CASE WHEN close > 0 AND adj_close IS NOT NULL AND adj_close > 0
+                         THEN high * (adj_close / close) ELSE high END AS high,
+                    CASE WHEN close > 0 AND adj_close IS NOT NULL AND adj_close > 0
+                         THEN low * (adj_close / close) ELSE low END AS low,
+                    COALESCE(NULLIF(adj_close, 0), close) AS close,
+                    volume
                 FROM (
-                    SELECT trading_date, open, high, low, close, volume, retrieval_timestamp
+                    SELECT trading_date, open, high, low, close, adj_close, volume, retrieval_timestamp
                     FROM ohlcv_daily
                     WHERE symbol = ? AND (series = 'EQ' OR series IS NULL OR series = '')
+                      AND COALESCE(is_synthetic, 0) = 0
+                      AND close IS NOT NULL AND close > 0
                     ORDER BY trading_date DESC, retrieval_timestamp DESC
                     LIMIT 850
                 )
@@ -157,6 +170,9 @@ class QuantMCPBridge:
 
         # Deduplicate multiple series/retrievals on same trading_date by keeping latest
         df = df.drop_duplicates(subset=["trading_date"], keep="last").reset_index(drop=True)
+        df = df[pd.to_numeric(df["close"], errors="coerce") > 0].reset_index(drop=True)
+        if len(df) < 5:
+            return {"symbol": sym, "error": "Insufficient positive historical bars."}
 
         df_3y = df.tail(750).reset_index(drop=True)
         current_price = float(df_3y.iloc[-1]["close"])
@@ -171,12 +187,15 @@ class QuantMCPBridge:
         l52_price = round(float(df_52w.loc[l52_idx, "low"]), 2)
         l52_date = str(df_52w.loc[l52_idx, "trading_date"])
 
-        # 60-Day Peak & Pullback
+        # 60-Day Peak & Pullback (guard zero/non-finite peak prices)
         df_60d = df_3y.tail(60)
         p60_idx = df_60d["high"].idxmax()
         p60_price = round(float(df_60d.loc[p60_idx, "high"]), 2)
         p60_date = str(df_60d.loc[p60_idx, "trading_date"])
-        pullback_60d_pct = round(((current_price / p60_price) - 1.0) * 100, 2)
+        pullback_60d_pct = (
+            round(((current_price / p60_price) - 1.0) * 100, 2)
+            if math.isfinite(p60_price) and p60_price > 0 else 0.0
+        )
 
         # Single-day worst drops and best rallies
         df_3y["daily_ret_pct"] = df_3y["close"].pct_change() * 100
@@ -204,7 +223,7 @@ class QuantMCPBridge:
             c = float(df_3y.iloc[i]["close"])
             d = str(df_3y.iloc[i]["trading_date"])
             if c >= p_val:
-                drop = ((t_val / p_val) - 1.0) * 100
+                drop = ((t_val / p_val) - 1.0) * 100 if (math.isfinite(p_val) and p_val > 0) else 0.0
                 if drop <= -8.0:
                     dips.append({
                         "peak_date": p_date,
@@ -222,9 +241,9 @@ class QuantMCPBridge:
                     t_val, t_date, t_idx = c, d, i
 
         # Ongoing dip if any
-        drop = ((t_val / p_val) - 1.0) * 100
+        drop = ((t_val / p_val) - 1.0) * 100 if (math.isfinite(p_val) and p_val > 0) else 0.0
         if drop <= -8.0:
-            rebound = ((current_price / t_val) - 1.0) * 100
+            rebound = ((current_price / t_val) - 1.0) * 100 if (math.isfinite(t_val) and t_val > 0) else 0.0
             dips.append({
                 "peak_date": p_date,
                 "peak_price": round(p_val, 2),
@@ -241,8 +260,16 @@ class QuantMCPBridge:
             "symbol": sym,
             "current_price": current_price,
             "as_of_date": current_date,
-            "high_52w": {"price": h52_price, "date": h52_date, "distance_pct": round(((current_price / h52_price) - 1.0) * 100, 2)},
-            "low_52w": {"price": l52_price, "date": l52_date, "distance_pct": round(((current_price / l52_price) - 1.0) * 100, 2)},
+            "high_52w": {
+                "price": h52_price,
+                "date": h52_date,
+                "distance_pct": round(((current_price / h52_price) - 1.0) * 100, 2) if (math.isfinite(h52_price) and h52_price > 0) else 0.0,
+            },
+            "low_52w": {
+                "price": l52_price,
+                "date": l52_date,
+                "distance_pct": round(((current_price / l52_price) - 1.0) * 100, 2) if (math.isfinite(l52_price) and l52_price > 0) else 0.0,
+            },
             "peak_60d": {"price": p60_price, "date": p60_date, "pullback_pct": pullback_60d_pct},
             "last_major_dip": last_major_dip,
             "worst_single_day_drops": worst_3,

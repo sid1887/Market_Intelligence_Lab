@@ -220,37 +220,40 @@ class PITMarketRegimeAnalogEngine:
         if len(cand_df) < 20:
             return self._cold_start_report(as_of_date)
 
-        X_cand = cand_df[feature_cols].values.astype(float)
-        # Normalization scale: standard deviation per column on candidate pool
-        scale = np.nanstd(X_cand, axis=0)
-        scale = np.where(scale < 1e-6, 1.0, scale)
+        # Strictly causal per-date normalization: compute expanding std strictly up to each
+        # candidate date (and use the as-of expanding std for current_vec), so future candidate
+        # dates never alter earlier historical standardization or analog distances.
+        causal_scales = cand_df[feature_cols].expanding(min_periods=20).std().fillna(1.0)
+        scale_df = causal_scales.where(causal_scales >= 1e-6, 1.0)
+        X_cand = cand_df[feature_cols].to_numpy(dtype=float)
+        S_cand = scale_df.to_numpy(dtype=float)
+        as_of_scale = S_cand[-1]
 
-        # Standardized Euclidean distance
-        norm_diff = (X_cand - current_vec) / scale
-        distances = np.sqrt(np.sum(norm_diff ** 2, axis=1))
+        norm_cand = X_cand / S_cand
+        norm_curr = current_vec / as_of_scale
+        distances = np.sqrt(np.sum((norm_cand - norm_curr) ** 2, axis=1))
         cand_df["dist"] = distances
+        cand_df["_session_pos"] = np.arange(len(cand_df), dtype=int)
 
         # Sort by distance
         sorted_cands = cand_df.sort_values("dist").reset_index(drop=True)
 
         matches: List[RegimeAnalogMatch] = []
-        selected_dates: List[pd.Timestamp] = []
+        selected_positions: List[int] = []
 
         for _, row in sorted_cands.iterrows():
             d_str = str(row["trading_date"])
-            d_ts = pd.to_datetime(d_str)
+            sess_pos = int(row["_session_pos"])
 
-            # Enforce separation window
-            is_separated = True
-            for sel_d in selected_dates:
-                if abs((d_ts - sel_d).days) < (self.min_separation_sessions * 1.4):  # approx calendar days
-                    is_separated = False
-                    break
-
+            # Enforce exact trading-session separation window
+            is_separated = all(
+                abs(sess_pos - sel_pos) >= self.min_separation_sessions
+                for sel_pos in selected_positions
+            )
             if not is_separated:
                 continue
 
-            selected_dates.append(d_ts)
+            selected_positions.append(sess_pos)
             dist_val = float(row["dist"])
             sim_score = round(1.0 / (1.0 + dist_val), 4)
             fwd_ret_pct = round(float(row["forward_20d_ret"]) * 100.0, 2)

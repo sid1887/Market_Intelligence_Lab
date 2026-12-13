@@ -249,8 +249,13 @@ NSE_HOLIDAYS: Dict[str, str] = {
 }
 
 # Special exchange trading sessions (Diwali Muhurat Trading, Union Budget & NSE live-DR weekend sessions)
+# Audited 2011-2026 against NSE circulars & exchange notices (e.g. CMTR24773, 23302, CSE Notice200314_4).
 SPECIAL_TRADING_SESSIONS: Dict[str, str] = {
+    "2012-03-03": "Special Weekend Session (NSE/BSE DR Live Trading)",
+    "2012-09-08": "Special Weekend Session (NSE/BSE DR Live Trading)",
+    "2013-05-11": "Special Weekend Session (NSE Circular 23302 - DR Live Trading)",
     "2013-11-03": "Special Session (Diwali Muhurat Trading - NSE Circular CMTR24773)",
+    "2014-03-22": "Special Weekend Session (NSE BCP/DR Live Trading - Exchange Notice 200314)",
     "2015-02-28": "Special Weekend Session (Union Budget)",
     "2016-10-30": "Special Session (Diwali Muhurat Trading)",
     "2019-10-27": "Special Session (Diwali Muhurat Trading)",

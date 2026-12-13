@@ -4304,7 +4304,8 @@ def test_workstream_a10_pre_nov2024_special_sessions_and_garch_ito_drift(tmp_pat
     from src.quant.forecasting import EconometricForecaster
 
     for sp_date in (
-        "2013-11-03", "2015-02-28", "2016-10-30", "2019-10-27",
+        "2012-03-03", "2012-09-08", "2013-05-11", "2013-11-03",
+        "2014-03-22", "2015-02-28", "2016-10-30", "2019-10-27",
         "2020-02-01", "2020-11-14", "2023-11-12", "2024-01-20",
         "2024-03-02", "2024-05-18", "2024-11-01", "2025-02-01",
         "2025-10-21", "2026-02-01", "2026-11-08",
@@ -4312,7 +4313,10 @@ def test_workstream_a10_pre_nov2024_special_sessions_and_garch_ito_drift(tmp_pat
         ok, _ = is_trading_session(sp_date)
         assert ok is True, f"Expected special NSE session {sp_date} to be recognized"
 
-    for closed_wknd in ("2013-11-02", "2020-02-02", "2024-01-21", "2024-03-03"):
+    for closed_wknd in (
+        "2012-03-04", "2012-09-09", "2013-05-12", "2013-11-02",
+        "2014-03-23", "2020-02-02", "2024-01-21", "2024-03-03",
+    ):
         ok_wknd, _ = is_trading_session(closed_wknd)
         assert ok_wknd is False, f"Expected ordinary weekend {closed_wknd} to be closed"
 
@@ -4496,9 +4500,20 @@ def test_workstream_a12_attribution_no_beta_double_count_and_clm_variance(tmp_pa
 
 def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     """
-    Verify A-14: PITMarketRegimeAnalogEngine never fabricates historical analog dates
-    or 100% win rates when insufficient PIT history exists.
+    Verify A-14:
+    1. PITMarketRegimeAnalogEngine never fabricates historical analog dates on cold start,
+       and uses causal expanding standardization + trading-session separation (invariant to future bars).
+    2. MultiAgentDeliberationEngine removes the 500-symbol alias cap and preserves streamed judge
+       `hard_vetoes` and `coaching` keys.
+    3. QuantMCPBridge uses corporate-action-adjusted prices and guards zero peak prices.
+    4. CopilotKnowledgeDistiller trains conviction Ridge only on >= 100 empirical outcomes (WARMING_UP below).
     """
+    import asyncio
+    import numpy as np
+    import pandas as pd
+    from src.copilot.deliberation import MultiAgentDeliberationEngine
+    from src.copilot.distiller import CopilotKnowledgeDistiller, store_teacher_trace
+    from src.copilot.mcp_bridge import QuantMCPBridge
     from src.copilot.regime_analogs import PITMarketRegimeAnalogEngine
 
     db = DatabaseManager(str(tmp_path / "a14_empty.db"))
@@ -4507,3 +4522,121 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     assert report.regime_bias == "INSUFFICIENT_HISTORY"
     assert report.win_rate_20d_pct == 0.0
     assert report.mean_forward_20d_return_pct == 0.0
+
+    # 2. Alias cap > 500 & streamed judge hard_vetoes / coaching preservation
+    with db.write_transaction() as conn:
+        for i in range(515):
+            sym = f"ZZZ{i:03d}"
+            conn.execute(
+                "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+                "VALUES (?, ?, ?, 'IT', 'IT', 'Tech', 1, 'EQ', '2026-01-01')",
+                (sym, f"Zeta Test {i} Ltd", f"INE000Z{i:05d}"),
+            )
+    eng = MultiAgentDeliberationEngine(bridge=QuantMCPBridge(db))
+    alias_map = eng._get_active_alias_map()
+    assert "ZZZ514" in alias_map
+
+    async def _fake_judge(*args, **kwargs):
+        return "Avoid trade.", {
+            "verdict": "ABSTAIN",
+            "conviction_score": 25,
+            "hard_vetoes": ["COOLDOWN_ACTIVE: streak"],
+            "coaching": {"coaching_status": "COOLDOWN_ACTIVE"},
+        }
+
+    eng._stream_llm_judge = _fake_judge  # type: ignore[method-assign]
+    eng._stream_llm_role = lambda *a, **kw: asyncio.sleep(0, result="thesis")  # type: ignore[method-assign]
+    import src.copilot.deliberation as delib_mod
+    orig_live = delib_mod.is_live_llm_configured
+    delib_mod.is_live_llm_configured = lambda: True
+    try:
+        eng._classify_intent = lambda p, s: "DEBATE_THESIS"  # type: ignore[method-assign]
+        eng.bridge.get_stock_telemetry = lambda s: {"symbol": s, "current_price": 100.0, "as_of_date": "2026-01-15", "technicals": {}, "fundamentals": {}}  # type: ignore[method-assign]
+        eng.bridge.get_historical_drawdown_telemetry = lambda s: {}  # type: ignore[method-assign]
+        eng.bridge.get_forecast_bounds = lambda s: {}  # type: ignore[method-assign]
+        out = asyncio.run(eng.deliberate_json(symbol="ZZZ514", user_prompt="Should I buy ZZZ514?"))
+    finally:
+        delib_mod.is_live_llm_configured = orig_live
+    assert out["result"]["can_trade"] is False
+    assert out["result"]["hard_veto_reasons"] == ["COOLDOWN_ACTIVE: streak"]
+    assert out["result"]["trader_dna_eval"]["coaching_status"] == "COOLDOWN_ACTIVE"
+
+    # 3. QuantMCPBridge uses adj_close (no artificial -90% split crash) & guards zero peak
+    dates_mcp = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=20)]
+    with db.write_transaction() as conn:
+        for i, d in enumerate(dates_mcp):
+            raw_c = 1000.0 if i < 10 else 100.0  # 10:1 raw split at i=10
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('SPLITCO', ?, 'EQ', ?, ?, ?, ?, 100.0, 10000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, raw_c, raw_c, raw_c, raw_c),
+            )
+    dd = QuantMCPBridge(db).get_historical_drawdown_telemetry("SPLITCO")
+    assert dd["last_major_dip"] is None
+    assert dd["high_52w"]["price"] == 100.0
+
+    # 4. CopilotKnowledgeDistiller enforces >= 100 empirical outcomes (WARMING_UP below, TRAINED above)
+    dist_db = DatabaseManager(str(tmp_path / "a14_distill.db"))
+    for i in range(5):
+        store_teacher_trace(
+            db_manager=dist_db,
+            symbol="COLPAL",
+            user_prompt=f"Analyze COLPAL {i}",
+            teacher_response="COLPAL is trading at ₹1744.50 with ROE 63.1% and steady operating margins across cycles.",
+            telemetry_features={"current_price": 1744.5, "technicals": {"ret_20d_pct": 2.0}, "fundamentals": {"roe_pct": 63.1}},
+        )
+    dist = CopilotKnowledgeDistiller(
+        dist_db,
+        model_path=str(tmp_path / "distill.joblib"),
+        meta_path=str(tmp_path / "distill_meta.json"),
+    )
+    res_warm = dist.train()
+    assert res_warm["conviction_model_status"] == "WARMING_UP"
+    assert res_warm["conviction_trained"] is False
+
+    for i in range(105):
+        store_teacher_trace(
+            db_manager=dist_db,
+            symbol="INFY",
+            user_prompt=f"Analyze INFY {i}",
+            teacher_response=f"INFY is trading at ₹1500.00 with ROE 25.0% in cycle {i} and solid free cash flow.",
+            telemetry_features={
+                "current_price": 1500.0,
+                "technicals": {"ret_20d_pct": float(i % 7)},
+                "fundamentals": {"roe_pct": 25.0},
+                "empirical_outcome_score": 50.0 + float(i % 7),
+            },
+        )
+    res_trained = dist.train()
+    assert res_trained["conviction_model_status"] == "TRAINED"
+    assert res_trained["conviction_trained"] is True
+    assert res_trained["empirical_episode_count"] >= 100
+    assert res_trained["chronological_val_mae"] is not None
+
+    # 5. Regime analogs causal invariance to future bars
+    ra_db = DatabaseManager(str(tmp_path / "a14_ra.db"))
+    ra_dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=320)]
+    rng = np.random.default_rng(14)
+    ra_px = 20000.0 * np.exp(np.cumsum(rng.normal(0.0004, 0.01, size=len(ra_dates))))
+    with ra_db.write_transaction() as conn:
+        for d, p in zip(ra_dates[:280], ra_px[:280]):
+            conn.execute(
+                "INSERT INTO index_daily (index_name, trading_date, index_type, open, high, low, close, source, retrieval_timestamp) VALUES ('NIFTY 50', ?, 'PRI', ?, ?, ?, ?, 'NSE', '2024-01-01T00:00:00Z')",
+                (d, float(p), float(p), float(p), float(p)),
+            )
+    as_of_d = ra_dates[279]
+    rep_before = PITMarketRegimeAnalogEngine(db=ra_db).find_analogs(as_of_d)
+    with ra_db.write_transaction() as conn:
+        for d in ra_dates[280:]:
+            conn.execute(
+                "INSERT INTO index_daily (index_name, trading_date, index_type, open, high, low, close, source, retrieval_timestamp) VALUES ('NIFTY 50', ?, 'PRI', 5000.0, 5000.0, 5000.0, 5000.0, 'NSE', '2024-01-01T00:00:00Z')",
+                (d,),
+            )
+    rep_after = PITMarketRegimeAnalogEngine(db=ra_db).find_analogs(as_of_d)
+    assert [m.analog_date for m in rep_before.matches] == [m.analog_date for m in rep_after.matches]
+    assert [m.distance for m in rep_before.matches] == [m.distance for m in rep_after.matches]
