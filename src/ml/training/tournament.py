@@ -90,7 +90,7 @@ def _record_trial_attempts(
     """
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
-        with db_manager.get_connection() as conn:
+        with db_manager.write_transaction() as conn:
             _ensure_trial_ledger(conn)
             for cname in candidate_names:
                 conn.execute(
@@ -100,7 +100,6 @@ def _record_trial_attempts(
                     """,
                     (uuid.uuid4().hex, runner, str(cname), int(horizon_days), str(status), now_iso),
                 )
-            conn.commit()
             row_l = conn.execute("SELECT COUNT(*) FROM ml_trial_ledger").fetchone()
             row_r = conn.execute("SELECT COUNT(*) FROM model_registry").fetchone()
             try:

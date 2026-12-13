@@ -3662,3 +3662,35 @@ def test_workstream_c01_ml_trainer_reads_do_not_acquire_write_transaction(tmp_pa
         assert mgr.load_model_by_id("nonexistent_model") == (None, None)
     finally:
         db.write_transaction = orig_write_tx  # type: ignore[method-assign]
+
+
+def test_workstream_c01_tournament_record_trial_attempts_uses_write_transaction(tmp_path, monkeypatch):
+    """Verify tournament._record_trial_attempts serializes via write_transaction(), marks durable state dirty, and honors raise_on_error."""
+    import pytest
+    from src.ml.training.tournament import _record_trial_attempts
+
+    db = DatabaseManager(str(tmp_path / "c01_tourney.db"))
+    write_tx_calls = {"n": 0}
+    orig_write_tx = db.write_transaction
+
+    def _spy_write_tx():
+        write_tx_calls["n"] += 1
+        return orig_write_tx()
+
+    dirty_calls = {"n": 0}
+    monkeypatch.setattr("src.storage.durable_state.mark_state_dirty", lambda: dirty_calls.__setitem__("n", dirty_calls["n"] + 1))
+    db.write_transaction = _spy_write_tx  # type: ignore[method-assign]
+
+    count = _record_trial_attempts(db, "test_runner", ["ridge_v2", "lgbm_v2"], horizon_days=20, status="EVALUATED")
+    assert count >= 2
+    assert write_tx_calls["n"] == 1
+    assert dirty_calls["n"] == 1
+
+    # raise_on_error=True must propagate DB write errors; raise_on_error=False falls back safely
+    def _boom_write_tx():
+        raise RuntimeError("simulated write failure")
+
+    db.write_transaction = _boom_write_tx  # type: ignore[method-assign]
+    assert _record_trial_attempts(db, "test_runner", ["c1"], horizon_days=20, raise_on_error=False) == 1
+    with pytest.raises(RuntimeError, match="simulated write failure"):
+        _record_trial_attempts(db, "test_runner", ["c1"], horizon_days=20, raise_on_error=True)

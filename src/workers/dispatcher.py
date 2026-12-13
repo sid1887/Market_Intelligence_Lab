@@ -90,7 +90,7 @@ class TaskDispatcher:
                     {"current_symbol": sym, "bars_persisted": persisted_bars}
                 )
                 now_iso = datetime.now(timezone.utc).isoformat()
-                with self.db.get_connection() as conn:
+                with self.db.write_transaction() as conn:
                     conn.execute("""
                         INSERT OR REPLACE INTO job_checkpoints (checkpoint_id, job_id, stage, checkpoint_key, cursor_json, created_at)
                         VALUES (?, ?, 'INGESTING_SYMBOLS', 'RESUME_INDEX', ?, ?)
@@ -105,7 +105,6 @@ class TaskDispatcher:
                         }),
                         now_iso
                     ))
-                    conn.commit()
 
         # Factor execution
         self.worker.emit_progress(job_id, "COMPUTING_FACTORS", total_syms, total_syms)
@@ -113,7 +112,7 @@ class TaskDispatcher:
 
         # Final checkpoint update
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.execute("""
                 INSERT OR REPLACE INTO job_checkpoints (checkpoint_id, job_id, stage, checkpoint_key, cursor_json, created_at)
                 VALUES (?, ?, 'COMPLETED', 'SUMMARY', ?, ?)
@@ -128,7 +127,6 @@ class TaskDispatcher:
                 }),
                 now_iso
             ))
-            conn.commit()
 
         return {
             "target_date": target_date,
@@ -200,7 +198,7 @@ class TaskDispatcher:
             results[f"{h}d"] = champion_id
 
             now_iso = datetime.now(timezone.utc).isoformat()
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.execute("""
                     INSERT OR REPLACE INTO job_checkpoints (checkpoint_id, job_id, stage, checkpoint_key, cursor_json, created_at)
                     VALUES (?, ?, 'MULTI_HORIZON', ?, ?, ?)
@@ -211,7 +209,6 @@ class TaskDispatcher:
                     json.dumps({"horizon_days": h, "champion_model_id": champion_id}),
                     now_iso
                 ))
-                conn.commit()
 
         return {
             "status": "COMPLETED",
@@ -287,7 +284,7 @@ class TaskDispatcher:
 
             if job_status in ("CANCELLED", "PAUSED"):
                 now_iso = datetime.now(timezone.utc).isoformat()
-                with self.db.get_connection() as conn:
+                with self.db.write_transaction() as conn:
                     conn.execute("""
                         INSERT OR REPLACE INTO job_checkpoints (
                             checkpoint_id, job_id, stage, checkpoint_key, cursor_json, created_at
@@ -298,7 +295,6 @@ class TaskDispatcher:
                         json.dumps({"status": job_status, "stats": stats}),
                         now_iso
                     ))
-                    conn.commit()
                 return {"status": job_status, "job_id": job_id, "stats": stats}
 
             # Execute batch
@@ -310,7 +306,7 @@ class TaskDispatcher:
 
             # Save progress checkpoint
             now_iso = datetime.now(timezone.utc).isoformat()
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 conn.execute("""
                     INSERT OR REPLACE INTO job_checkpoints (
                         checkpoint_id, job_id, stage, checkpoint_key, cursor_json, created_at
@@ -321,7 +317,6 @@ class TaskDispatcher:
                     json.dumps(stats),
                     now_iso
                 ))
-                conn.commit()
 
             self.worker.emit_progress(
                 job_id,

@@ -122,7 +122,7 @@ def record_llm_usage(
 
     try:
         db_mgr = target_db or DatabaseManager()
-        with db_mgr.get_connection() as conn:
+        with db_mgr.write_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO llm_usage_telemetry (
@@ -155,7 +155,6 @@ def record_llm_usage(
                     now_iso,
                 ),
             )
-            conn.commit()
     except Exception as e:
         logger.debug(f"[LLM-METER] Failed to record token usage in SQLite: {e}")
 

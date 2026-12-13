@@ -178,7 +178,7 @@ def store_teacher_trace(
     created_at = datetime.now(timezone.utc).isoformat()
 
     try:
-        with target_db.get_connection() as conn:
+        with target_db.write_transaction() as conn:
             # Check for existing trace with same intent, abstracted_prompt, and teacher_model
             cur = conn.execute(
                 """
@@ -199,7 +199,6 @@ def store_teacher_trace(
                         """,
                         (teacher_response, abstracted_template, features_json, tokens_total, created_at, existing["id"]),
                     )
-                    conn.commit()
                 return True
 
             conn.execute(
@@ -234,7 +233,6 @@ def store_teacher_trace(
                 )
                 """
             )
-            conn.commit()
             logger.info(f"[DISTILLER] Saved teacher trace for intent '{intent}' ({teacher_model}).")
             return True
     except Exception as e:
@@ -442,7 +440,7 @@ class CopilotKnowledgeDistiller:
         """Returns read-only distillation metrics for the Engine & Quota UI drawer without blocking or recursing."""
         trace_count = 0
         try:
-            with self.db.get_connection() as conn:
+            with self.db.get_readonly_connection() as conn:
                 cur = conn.execute("SELECT COUNT(*) FROM copilot_distillation_corpus")
                 row = cur.fetchone()
                 if row:
@@ -475,7 +473,7 @@ class CopilotKnowledgeDistiller:
         has < 10 traces, and trains the TF-IDF + Ridge artifacts immediately.
         """
         try:
-            with self.db.get_connection() as conn:
+            with self.db.get_readonly_connection() as conn:
                 cur = conn.execute("SELECT COUNT(*) FROM copilot_distillation_corpus")
                 row = cur.fetchone()
                 existing_count = row[0] if row else 0
@@ -654,7 +652,7 @@ class CopilotKnowledgeDistiller:
 
         # Ingest from existing market_catalysts if available
         try:
-            with self.db.get_connection() as conn:
+            with self.db.get_readonly_connection() as conn:
                 cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='market_catalysts'")
                 if cur.fetchone():
                     cats = conn.execute(
@@ -682,7 +680,7 @@ class CopilotKnowledgeDistiller:
 
         now_iso = datetime.now(timezone.utc).isoformat()
         try:
-            with self.db.get_connection() as conn:
+            with self.db.write_transaction() as conn:
                 for t in seed_traces:
                     conn.execute(
                         """
@@ -706,7 +704,6 @@ class CopilotKnowledgeDistiller:
                             t["tokens"],
                         )
                     )
-                conn.commit()
             logger.info(f"[DISTILLER] Bootstrapped {len(seed_traces)} seed traces into copilot_distillation_corpus.")
         except Exception as e:
             logger.warning(f"[DISTILLER] Failed to persist seed traces: {e}")
