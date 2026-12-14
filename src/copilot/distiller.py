@@ -324,7 +324,7 @@ class CopilotKnowledgeDistiller:
             return None
 
         symbol_px_cache: Dict[str, Dict[str, float]] = {}
-        emp_records: List[Tuple[str, int, List[float], float, int]] = []
+        emp_records: List[Tuple[str, str, int, List[float], float, int]] = []
         row_outcomes: List[Optional[float]] = [None] * len(rows)
 
         with self.db.get_connection() as conn:
@@ -382,35 +382,73 @@ class CopilotKnowledgeDistiller:
                     float(feats.get("price_above_sma200", 0.0) or 0.0),
                 ]
                 ep_id = int(r.get("id") or 0)
-                emp_records.append((entry_d, ep_id, vec, realized_20d_ret_pct, idx_r))
+                emp_records.append((entry_d, exit_d, ep_id, vec, realized_20d_ret_pct, idx_r))
                 row_outcomes[idx_r] = round(realized_20d_ret_pct, 4)
 
-        # Sort strictly by canonical decision date (entry_d) and episode id before chronological split
-        emp_records.sort(key=lambda item: (item[0], item[1]))
-        X_emp = [rec[2] for rec in emp_records]
-        y_emp = [rec[3] for rec in emp_records]
+        # Sort strictly by canonical decision date (entry_d), exit_d, and episode id
+        emp_records.sort(key=lambda item: (item[0], item[1], item[2]))
+        X_emp = [rec[3] for rec in emp_records]
+        y_emp = [rec[4] for rec in emp_records]
+        unique_entry_dates = sorted({rec[0] for rec in emp_records})
 
         ridge = None
         conviction_trained = False
         conviction_status = "WARMING_UP"
         val_mae = None
+        fold_metrics: List[Dict[str, Any]] = []
         train_max_date = None
         val_min_date = None
-        if len(X_emp) >= MIN_EMPIRICAL_EPISODES:
-            split_idx = max(1, int(len(X_emp) * 0.8))
+        N_CV_FOLDS = 5
+
+        if len(X_emp) >= MIN_EMPIRICAL_EPISODES and len(unique_entry_dates) >= N_CV_FOLDS + 1:
+            from sklearn.model_selection import TimeSeriesSplit
+
             X_arr = np.asarray(X_emp, dtype=np.float64)
             y_arr = np.asarray(y_emp, dtype=np.float64)
-            ridge_val = Ridge(alpha=1.0)
-            ridge_val.fit(X_arr[:split_idx], y_arr[:split_idx])
-            if split_idx < len(X_arr):
-                preds_val = ridge_val.predict(X_arr[split_idx:])
-                val_mae = round(float(np.mean(np.abs(preds_val - y_arr[split_idx:]))), 4)
-                train_max_date = emp_records[split_idx - 1][0]
-                val_min_date = emp_records[split_idx][0]
-            ridge = Ridge(alpha=1.0)
-            ridge.fit(X_arr, y_arr)
-            conviction_trained = True
-            conviction_status = "TRAINED"
+            tscv = TimeSeriesSplit(n_splits=N_CV_FOLDS)
+
+            for fold_idx, (_, val_date_idx) in enumerate(tscv.split(unique_entry_dates), start=1):
+                val_start_date = unique_entry_dates[int(val_date_idx[0])]
+                val_end_date = unique_entry_dates[int(val_date_idx[-1])]
+                val_date_set = {unique_entry_dates[int(i)] for i in val_date_idx}
+
+                # Purge training episodes whose +20-session label window (exit_d) overlaps val_start_date,
+                # and keep all episodes sharing a decision date in the same fold.
+                tr_indices = [
+                    i for i, rec in enumerate(emp_records)
+                    if rec[0] < val_start_date and rec[1] < val_start_date
+                ]
+                val_indices = [
+                    i for i, rec in enumerate(emp_records)
+                    if rec[0] in val_date_set
+                ]
+                if len(tr_indices) < 5 or len(val_indices) < 1:
+                    fold_metrics = []
+                    break
+
+                ridge_fold = Ridge(alpha=1.0)
+                ridge_fold.fit(X_arr[tr_indices], y_arr[tr_indices])
+                preds_val = ridge_fold.predict(X_arr[val_indices])
+                f_mae = round(float(np.mean(np.abs(preds_val - y_arr[val_indices]))), 4)
+                fold_metrics.append({
+                    "fold": fold_idx,
+                    "train_count": len(tr_indices),
+                    "val_count": len(val_indices),
+                    "train_max_entry_date": max(emp_records[i][0] for i in tr_indices),
+                    "train_max_exit_date": max(emp_records[i][1] for i in tr_indices),
+                    "val_start_date": val_start_date,
+                    "val_end_date": val_end_date,
+                    "val_mae": f_mae,
+                })
+
+            if len(fold_metrics) == N_CV_FOLDS:
+                val_mae = round(float(np.mean([fm["val_mae"] for fm in fold_metrics])), 4)
+                train_max_date = fold_metrics[-1]["train_max_entry_date"]
+                val_min_date = fold_metrics[-1]["val_start_date"]
+                ridge = Ridge(alpha=1.0)
+                ridge.fit(X_arr, y_arr)
+                conviction_trained = True
+                conviction_status = "TRAINED"
 
         os.makedirs(os.path.dirname(os.path.abspath(self.model_path)), exist_ok=True)
         artifact = {
@@ -437,6 +475,8 @@ class CopilotKnowledgeDistiller:
             "empirical_episode_count": len(X_emp),
             "min_empirical_episodes": MIN_EMPIRICAL_EPISODES,
             "chronological_val_mae": val_mae,
+            "cv_folds": N_CV_FOLDS,
+            "fold_metrics": fold_metrics,
             "train_max_date": train_max_date,
             "val_min_date": val_min_date,
             "model_path": self.model_path,

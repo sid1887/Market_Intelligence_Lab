@@ -4615,10 +4615,10 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     dist_db = DatabaseManager(str(tmp_path / "a14_distill.db"))
     dist_dates = [
         d.strftime("%Y-%m-%d")
-        for d in pd.date_range("2024-01-01", periods=280, freq="D")
+        for d in pd.date_range("2024-01-01", periods=340, freq="D")
         if is_trading_session(d.strftime("%Y-%m-%d"))[0]
-    ][:160]
-    for i in range(105):
+    ][:200]
+    for i in range(160):
         store_teacher_trace(
             db_manager=dist_db,
             symbol="INFY",
@@ -4642,8 +4642,8 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     assert res_tampered["conviction_trained"] is False
     assert res_tampered["empirical_episode_count"] == 0
 
-    # Seed verified adjusted OHLCV for INFY so episodes 0..104 mature (+20 sessions -> up to idx 124),
-    # plus 5 immature episodes at dates[150..154] that must be excluded (< 20 sessions remaining).
+    # Seed verified adjusted OHLCV for INFY so episodes 0..159 mature (+20 sessions -> up to idx 179),
+    # plus 5 immature episodes at dates[190..194] that must be excluded (< 20 sessions remaining).
     with dist_db.write_transaction() as conn:
         for idx_d, d in enumerate(dist_dates):
             px_val = 100.0 * (1.003 ** idx_d)
@@ -4664,7 +4664,7 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
             user_prompt=f"Analyze INFY immature {j}",
             teacher_response=f"INFY immature {j} analysis: strong balance sheet with ROE 25.0% and steady cash flow.",
             telemetry_features={
-                "as_of_date": dist_dates[150 + j],
+                "as_of_date": dist_dates[190 + j],
                 "current_price": 150.0,
                 "technicals": {"ret_20d_pct": 1.0},
                 "fundamentals": {"roe_pct": 25.0},
@@ -4674,13 +4674,18 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     res_trained = dist.train()
     assert res_trained["conviction_model_status"] == "TRAINED"
     assert res_trained["conviction_trained"] is True
-    assert res_trained["empirical_episode_count"] == 105  # Immature 5 excluded!
+    assert res_trained["empirical_episode_count"] == 160  # Immature 5 excluded!
     assert res_trained["chronological_val_mae"] is not None
-    assert res_trained["train_max_date"] <= res_trained["val_min_date"]
+    assert res_trained["cv_folds"] == 5
+    assert len(res_trained["fold_metrics"]) == 5
+    for fm in res_trained["fold_metrics"]:
+        assert fm["train_max_entry_date"] < fm["val_start_date"]
+        assert fm["train_max_exit_date"] < fm["val_start_date"]
+    assert res_trained["train_max_date"] < res_trained["val_min_date"]
 
     # Missing symbol bar at exact +20 canonical session (dist_dates[25]) must exclude episode 5
     # (never stretch to dist_dates[26] as 20 symbol bars!), and out-of-order delayed insert at dist_dates[1]
-    # must stay sorted in training (train_max_date <= val_min_date).
+    # (duplicate date with episode 1) must stay in training with zero date/label leakage across all 5 folds.
     with dist_db.write_transaction() as conn:
         conn.execute("DELETE FROM ohlcv_daily WHERE symbol = 'INFY' AND trading_date = ?", (dist_dates[25],))
     store_teacher_trace(
@@ -4696,9 +4701,48 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
         },
     )
     res_gap = dist.train()
-    # Both episode 5 (exit=25) and episode 25 (entry=25) lose their exact canonical bar -> 105 - 2 + 1 = 104
-    assert res_gap["empirical_episode_count"] == 104
-    assert res_gap["train_max_date"] <= res_gap["val_min_date"]
+    # Both episode 5 (exit=25) and episode 25 (entry=25) lose their exact canonical bar -> 160 - 2 + 1 = 159
+    assert res_gap["empirical_episode_count"] == 159
+    assert len(res_gap["fold_metrics"]) == 5
+    for fm in res_gap["fold_metrics"]:
+        assert fm["train_max_exit_date"] < fm["val_start_date"]
+
+    # Too few distinct dates for 5 purged folds (105 episodes on only 3 dates) must fail closed to WARMING_UP
+    few_dates_db = DatabaseManager(str(tmp_path / "a14_few_dates.db"))
+    with few_dates_db.write_transaction() as conn:
+        for idx_d, d in enumerate(dist_dates[:40]):
+            px_val = 100.0 * (1.003 ** idx_d)
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('INFY', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, px_val, px_val, px_val, px_val, px_val),
+            )
+    for k in range(105):
+        store_teacher_trace(
+            db_manager=few_dates_db,
+            symbol="INFY",
+            user_prompt=f"Analyze INFY clustered {k}",
+            teacher_response=f"INFY clustered {k} analysis: strong balance sheet with ROE 25.0% and steady cash flow.",
+            telemetry_features={
+                "as_of_date": dist_dates[k % 3],
+                "current_price": 100.0,
+                "technicals": {"ret_20d_pct": 1.0},
+                "fundamentals": {"roe_pct": 25.0},
+            },
+        )
+    res_few = CopilotKnowledgeDistiller(
+        few_dates_db,
+        model_path=str(tmp_path / "distill_few.joblib"),
+        meta_path=str(tmp_path / "distill_few_meta.json"),
+    ).train()
+    assert res_few["empirical_episode_count"] == 105
+    assert res_few["conviction_model_status"] == "WARMING_UP"
+    assert res_few["conviction_trained"] is False
 
     # Verify retrieve_and_hydrate uses learned Ridge outcome affinity to re-rank equally similar templates
     dist._cached_artifact["row_outcomes"][0] = -25.0
