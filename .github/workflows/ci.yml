@@ -44,10 +44,6 @@ jobs:
               tests/test_log_engine.py
               tests/test_phase5_hardening.py
               tests/test_phase6_ui_endpoints.py
-              tests/test_phase9_spillover_and_policy.py
-              tests/test_phase11_tr_and_nse_quarterly.py
-              tests/test_phase12_dual_cloud_state.py
-              tests/test_a13_harvester_and_index_client.py
           - name: fast-2
             needs_next_build: false
             run_invariants: false
@@ -80,14 +76,29 @@ jobs:
               tests/test_validation.py
               tests/test_vectorized_factor_suite.py
               tests/test_volatility_engine.py
+              tests/test_web_push_sync.py
+              tests/test_tearsheet_coalescing.py
           - name: phase3-validation
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase3_validation.py
-          - name: phase4-recovery
+            files: >-
+              tests/test_phase3_validation.py
+              tests/test_phase9_spillover_and_policy.py
+              tests/test_phase11_tr_and_nse_quarterly.py
+              tests/test_phase12_dual_cloud_state.py
+              tests/test_a13_harvester_and_index_client.py
+          - name: phase4-recovery-a1
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase4_recovery_and_freshness.py
+            files: tests/test_phase4_recovery_and_freshness.py -k "workstream_a or workstream_b or workstream_c01"
+          - name: phase4-recovery-a2
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase4_recovery_and_freshness.py -k "workstream and not (workstream_a or workstream_b or workstream_c01)"
+          - name: phase4-recovery-b
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase4_recovery_and_freshness.py -k "not workstream"
           - name: phase7-flow-pead
             needs_next_build: false
             run_invariants: false
@@ -204,4 +215,4 @@ jobs:
             if curl -s -o /dev/null http://127.0.0.1:3100/; then break; fi
             sleep 0.5
           done
-          BASE_URL=http://127.0.0.1:3100 npx playwright test --project=chromium
+          BASE_URL=http://127.0.0.1:3100 npx playwright test

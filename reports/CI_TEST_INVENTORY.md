@@ -3,8 +3,8 @@
 - **Total `tests/test_*.py` in repository:** `100` (`89` original blueprint files + `10` overhaul files + `1` new A-13 file = `100`)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `11` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 6-shard matrix):** `56` files (`45` blueprint + `11` overhaul/new)
-- **Excluded from `.github/workflows/ci.yml`:** `44` blueprint files (`24` referencing `data/market_lab.db` / live DB, `6` unmocked network/external API hints, `14` legacy API/schema contract or long-running benchmark tests)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 7-shard matrix):** `58` files (`47` blueprint + `11` overhaul/new)
+- **Excluded from `.github/workflows/ci.yml`:** `42` blueprint files
 
 ## Complete File-by-File Disposition
 
@@ -100,7 +100,7 @@
 | 88 | `tests/test_storage.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 89 | `tests/test_symbol_resolver.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 90 | `tests/test_synthetic_data_quarantine.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 91 | `tests/test_tearsheet_coalescing.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 91 | `tests/test_tearsheet_coalescing.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 92 | `tests/test_telegram_bot.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 93 | `tests/test_temporal_guard.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 94 | `tests/test_tradebook_engine.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
@@ -109,4 +109,4 @@
 | 97 | `tests/test_validation.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 98 | `tests/test_vectorized_factor_suite.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 99 | `tests/test_volatility_engine.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 100 | `tests/test_web_push_sync.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 100 | `tests/test_web_push_sync.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
