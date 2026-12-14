@@ -27,6 +27,10 @@ import {
   WatchlistResponse,
   clearMemoryCache,
 } from "@/lib/api";
+import {
+  readOfflineScreenerSnapshot,
+  saveOfflineScreenerSnapshot,
+} from "@/lib/offlineScreenerCache";
 import { milEvents } from "@/lib/store";
 import { registerServiceWorkerSafely } from "@/lib/offlineStore";
 import { usePlatformEvents } from "@/hooks/usePlatformEvents";
@@ -230,6 +234,10 @@ export default function CockpitPage() {
                 returned_count: finalMerged.length,
                 results: finalMerged,
               });
+              void saveOfflineScreenerSnapshot(screenMode, {
+                as_of_date: scrRes.value.as_of_date,
+                results: finalMerged,
+              });
             }
           })();
         } else if (firstChunk.length > 0) {
@@ -240,22 +248,39 @@ export default function CockpitPage() {
             returned_count: firstChunk.length,
             results: firstChunk,
           });
+          void saveOfflineScreenerSnapshot(screenMode, {
+            as_of_date: scrRes.value.as_of_date,
+            results: firstChunk,
+          });
         }
-      } else if (hydrationRetryRef.current < 40) {
-        retryingHydration = true;
-        setIsHydratingBackend(true);
-        hydrationRetryRef.current += 1;
-        setTimeout(async () => {
-          if (streamRunIdRef.current !== runId) return;
-          try {
-            const h = await apiFetch<{ hydration_status?: string }>("/health", false);
-            if (h?.hydration_status === "READY") {
-              void loadPageData(true);
-              return;
-            }
-          } catch {}
-          if (streamRunIdRef.current === runId) void loadPageData(true);
-        }, 3000);
+      } else {
+        const offlineSnap = await readOfflineScreenerSnapshot<ScreenerCandidate>(screenMode);
+        if (offlineSnap && offlineSnap.results.length > 0 && !hasLoadedOnceRef.current) {
+          hasLoadedOnceRef.current = true;
+          setCandidates(offlineSnap.results);
+          setTotalCandidatesCount(offlineSnap.results.length);
+          setIsScreenerStale(true);
+          setCoverageNote(`Offline IndexedDB cache (${offlineSnap.as_of_date || offlineSnap.cached_at.slice(0, 10)})`);
+          if (offlineSnap.as_of_date) setAsOfDate(offlineSnap.as_of_date);
+          setSelectedSymbol((prev) => prev || offlineSnap.results[0].symbol);
+          setPageLoading(false);
+        }
+        if (hydrationRetryRef.current < 40) {
+          retryingHydration = true;
+          setIsHydratingBackend(true);
+          hydrationRetryRef.current += 1;
+          setTimeout(async () => {
+            if (streamRunIdRef.current !== runId) return;
+            try {
+              const h = await apiFetch<{ hydration_status?: string }>("/health", false);
+              if (h?.hydration_status === "READY") {
+                void loadPageData(true);
+                return;
+              }
+            } catch {}
+            if (streamRunIdRef.current === runId) void loadPageData(true);
+          }, 3000);
+        }
       }
     } catch (err) {
       console.error("Cockpit initial load error:", err);
