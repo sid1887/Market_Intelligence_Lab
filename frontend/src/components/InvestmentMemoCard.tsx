@@ -133,7 +133,7 @@ export default function InvestmentMemoCard({ symbol, initialMemo, compact = fals
     );
   }
 
-  if (error || !memo) {
+  if (error || !memo || !memo.verdict || !memo.business_profile) {
     return (
       <div className="bg-[#06090f] border border-white/[0.08] rounded-2xl p-6 text-center font-mono text-xs text-slate-400">
         <p className="text-amber-400 font-bold mb-1.5 flex items-center justify-center gap-1.5">
@@ -172,10 +172,10 @@ export default function InvestmentMemoCard({ symbol, initialMemo, compact = fals
       horizonLabel: "Immediate Capital Protection"
     }
   }[memo.verdict] || {
-    label: memo.verdict.replace(/_/g, " "),
+    label: (memo.verdict || "UNRATED").replace(/_/g, " "),
     bg: "bg-slate-900 border-white/[0.1] text-slate-300",
     glow: "border-white/[0.08]",
-    horizonLabel: memo.target_horizon.replace(/_/g, " ")
+    horizonLabel: (memo.target_horizon || "MEDIUM_TERM").replace(/_/g, " ")
   };
 
   const score = memo.institutional_conviction_score;

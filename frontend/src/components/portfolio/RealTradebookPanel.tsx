@@ -527,7 +527,7 @@ export function RealTradebookPanel() {
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
+            <div tabIndex={0} aria-label="Real tradebook symbol breakdown" className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
               {(summary.monthly_pnl || []).slice().reverse().map((m) => (
                 <div
                   key={m.month}
@@ -652,6 +652,7 @@ export function RealTradebookPanel() {
               ))}
 
               <select
+                aria-label="Sort real tradebook trades"
                 value={tradeSort}
                 onChange={(e) => setTradeSort(e.target.value as "latest" | "net_pnl" | "return_pct" | "hold_days")}
                 className="px-2.5 py-1 rounded-lg bg-[#080d18] border border-white/[0.1] text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-500/50"
@@ -664,7 +665,7 @@ export function RealTradebookPanel() {
             </div>
           </div>
 
-          <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
+          <div tabIndex={0} aria-label="Real tradebook table" className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-white/[0.08] bg-white/[0.02] text-slate-400 font-mono">
@@ -724,7 +725,7 @@ export function RealTradebookPanel() {
                   ))
                 ) : (
                   <tr>
-                    <td colSpan={14} className="py-8 text-center text-slate-500">
+                    <td colSpan={14} className="py-8 text-center text-slate-400">
                       {summary?.closed_trades?.length
                         ? "No closed trades match your current filter."
                         : "No closed trades recorded. Upload an Angel One Tax P&L or Trades History file above."}
@@ -739,7 +740,7 @@ export function RealTradebookPanel() {
 
       {/* TAB 2: OPEN HOLDINGS TABLE */}
       {activeSubTab === "open" && (
-        <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
+        <div tabIndex={0} aria-label="Real tradebook table" className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-white/[0.08] bg-white/[0.02] text-slate-400 font-mono">
@@ -799,7 +800,7 @@ export function RealTradebookPanel() {
 
       {/* TAB 3: SCRIP ATTRIBUTION */}
       {activeSubTab === "attribution" && (
-        <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
+        <div tabIndex={0} aria-label="Real tradebook table" className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-white/[0.08] bg-white/[0.02] text-slate-400 font-mono">
@@ -862,7 +863,7 @@ export function RealTradebookPanel() {
 
       {/* TAB 4: CAPITAL LEDGER */}
       {activeSubTab === "capital" && (
-        <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
+        <div tabIndex={0} aria-label="Real tradebook table" className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#070b14]/80">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-white/[0.08] bg-white/[0.02] text-slate-400 font-mono">

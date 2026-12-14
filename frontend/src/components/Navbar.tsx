@@ -138,7 +138,7 @@ export default function Navbar() {
           >
             <Search className="w-3 h-3 text-cyan-400" />
             <span>Search</span>
-            <kbd className="text-[9px] text-slate-500 bg-black/40 px-1 py-0.2 rounded border border-white/[0.08]">
+            <kbd className="text-[9px] text-slate-400 bg-black/40 px-1 py-0.2 rounded border border-white/[0.08]">
               ⌘K
             </kbd>
           </button>

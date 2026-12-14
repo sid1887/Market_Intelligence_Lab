@@ -938,7 +938,7 @@ function ScreenerWorkspaceComponent({
             <div className="flex items-center p-0.5 rounded-lg bg-[#070b14] border border-white/[0.06] shrink-0">
               <button
                 onClick={() => onViewModeChange("table")}
-                aria-label="Table view mode"
+                aria-label="Screener — Table view mode"
                 className={cn(
                   "px-2 sm:px-2.5 py-1 text-[11px] font-mono transition-colors rounded-md",
                   viewMode === "table"
@@ -1559,7 +1559,8 @@ function ScreenerWorkspaceComponent({
           {/* Desktop Virtual Table View (hidden on mobile, flex on md:) */}
           <div className="hidden md:flex flex-col flex-1 overflow-hidden min-h-0">
             {/* Fixed Sticky Header */}
-            <div className="shrink-0 flex items-center px-3 py-2 border-b border-white/[0.08] bg-[#060a12] sticky top-0 z-20 text-[10px] font-mono font-semibold uppercase tracking-wider text-slate-400">
+            <div role="table" aria-label="Equity Screener Column Headers" className="shrink-0">
+            <div role="row" className="flex items-center px-3 py-2 border-b border-white/[0.08] bg-[#060a12] sticky top-0 z-20 text-[10px] font-mono font-semibold uppercase tracking-wider text-slate-400">
               <div
                 role="columnheader"
                 tabIndex={0}
@@ -1848,9 +1849,10 @@ function ScreenerWorkspaceComponent({
                 </div>
               )}
             </div>
+            </div>
 
             {/* Desktop Virtualized Scroll Area */}
-            <div ref={desktopParentRef} className="flex-1 overflow-y-auto min-h-0 relative">
+            <div ref={desktopParentRef} tabIndex={0} aria-label="Screener results table" className="flex-1 overflow-y-auto min-h-0 relative">
               {loading && candidates.length === 0 ? (
                 <div className="divide-y divide-white/[0.04] animate-pulse">
                   {Array.from({ length: 12 }).map((_, i) => (
@@ -1956,7 +1958,7 @@ function ScreenerWorkspaceComponent({
           </div>
 
           {/* Mobile Card-Row List View (block on mobile, hidden on md:) */}
-          <div ref={mobileParentRef} className="block md:hidden flex-1 overflow-y-auto min-h-0 relative">
+          <div ref={mobileParentRef} tabIndex={0} aria-label="Screener results list" className="block md:hidden flex-1 overflow-y-auto min-h-0 relative">
             {/* Mobile Header Banner */}
             <div className="flex items-center justify-between px-3 py-1.5 text-[10px] font-mono text-slate-400 border-b border-white/[0.06] bg-[#020406] sticky top-0 z-10">
               <span>RANK · INSTRUMENT</span>
@@ -2054,7 +2056,7 @@ function ScreenerWorkspaceComponent({
                 </span>
               )}
             </span>
-            <span className="text-[10px] text-slate-500 hidden sm:inline shrink-0">
+            <span className="text-[10px] text-slate-400 hidden sm:inline shrink-0">
               {coverageNote ? coverageNote : "60 FPS TanStack Virtualization"}
             </span>
           </div>
@@ -2063,7 +2065,7 @@ function ScreenerWorkspaceComponent({
       </AnimatePresence>
 
       {/* Bottom Keyboard Navigation Hint Bar */}
-      <div className="hidden md:flex shrink-0 border-t border-white/[0.04] px-3.5 py-1.5 items-center justify-between text-[10px] font-mono text-slate-500 bg-[#020406]">
+      <div className="hidden md:flex shrink-0 border-t border-white/[0.04] px-3.5 py-1.5 items-center justify-between text-[10px] font-mono text-slate-400 bg-[#020406]">
         <div className="flex items-center gap-3">
           <span>
             <kbd className="px-1 py-0.5 rounded bg-slate-900 border border-white/[0.08] text-slate-400">↑</kbd>

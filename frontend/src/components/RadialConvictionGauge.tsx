@@ -49,7 +49,8 @@ export const RadialConvictionGauge: React.FC<RadialConvictionGaugeProps> = ({
     <div
       role="meter"
       aria-label={label ? `${label}: ${numericScore !== null ? numericScore : "N/A"}` : `Conviction score: ${numericScore !== null ? numericScore : "N/A"} out of 100`}
-      aria-valuenow={numericScore !== null ? numericScore : undefined}
+      aria-valuenow={numericScore !== null ? numericScore : 0}
+      aria-valuetext={numericScore !== null ? `${numericScore} out of 100` : "N/A"}
       aria-valuemin={0}
       aria-valuemax={100}
       className={cn("relative flex items-center justify-center select-none", className)}

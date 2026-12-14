@@ -99,7 +99,7 @@ export const FactorPentagonRadar: React.FC<FactorRadarProps> = ({
   return (
     <div className={cn("relative flex flex-col items-center justify-center select-none w-full", className)}>
       <svg
-        role="img"
+        role="group"
         aria-label="Factor Quality Radar: ROE, Safety, OPM, Momentum, Conviction"
         viewBox={`0 0 ${size} ${size}`}
         className="w-[195px] h-[195px] overflow-visible"

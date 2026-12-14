@@ -541,12 +541,12 @@ export default function CockpitPage() {
 
           <button
             onClick={() => setShowCommandPalette(true)}
-            aria-label="Open Command Palette"
+            aria-label="Search ⌘K — Open Command Palette"
             className="flex items-center gap-1.5 text-xs font-mono text-slate-400 px-2.5 py-1.5 rounded-xl bg-slate-900/60 border border-white/[0.08] hover:border-cyan-500/30 hover:text-slate-200 transition-colors"
           >
             <Command className="w-3.5 h-3.5 text-cyan-400" />
             <span className="hidden md:inline">Search</span>
-            <kbd className="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1 rounded border border-white/[0.04]">⌘K</kbd>
+            <kbd className="text-[10px] font-mono text-slate-400 bg-slate-800/80 px-1 rounded border border-white/[0.04]">⌘K</kbd>
           </button>
 
           <button
@@ -554,7 +554,7 @@ export default function CockpitPage() {
               milEvents.emit("mil:open-copilot", { symbol: selectedSymbol || "RELIANCE" });
             }}
             title="Open Quant Copilot Committee (⌘J)"
-            aria-label="Open Quant Copilot Committee"
+            aria-label="Copilot ⌘J — Open Quant Copilot Committee"
             className="flex items-center gap-1.5 text-xs font-mono text-cyan-300 px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-cyan-950/40 border border-white/[0.08] hover:border-cyan-500/40 transition-all shadow-sm whitespace-nowrap"
           >
             <BrainCircuit className="w-3.5 h-3.5 text-cyan-400" />
@@ -566,7 +566,7 @@ export default function CockpitPage() {
           <button
             onClick={() => setShowShortcutModal(true)}
             title="Terminal Keyboard Shortcuts (?)"
-            aria-label="Terminal keyboard shortcuts"
+            aria-label="? — Terminal keyboard shortcuts"
             className="hidden sm:flex items-center justify-center w-8 h-8 rounded-xl text-slate-400 hover:text-cyan-300 hover:bg-white/[0.04] border border-white/[0.08] transition-colors font-mono text-xs font-bold"
           >
             ?

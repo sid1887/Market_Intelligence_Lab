@@ -239,11 +239,12 @@ export default function BacktestPage() {
 
             {/* Top N Basket Size */}
             <div className="space-y-1.5">
-              <label className="text-slate-400 font-mono flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
+              <label htmlFor="backtest-top-n" className="text-slate-400 font-mono flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
                 <Filter className="w-3.5 h-3.5 text-emerald-400" />
                 <span>Basket Size</span>
               </label>
               <select
+                id="backtest-top-n"
                 value={topN}
                 onChange={(e) => setTopN(Number(e.target.value))}
                 className="w-full bg-[#050810] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-slate-100 font-mono focus:outline-none focus:border-cyan-400 focus:shadow-[0_0_15px_rgba(6,182,212,0.2)]"
@@ -256,11 +257,12 @@ export default function BacktestPage() {
 
             {/* Rebalance Frequency */}
             <div className="space-y-1.5">
-              <label className="text-slate-400 font-mono flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
+              <label htmlFor="backtest-rebalance" className="text-slate-400 font-mono flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
                 <Clock className="w-3.5 h-3.5 text-amber-400" />
                 <span>Rebalance Cadence</span>
               </label>
               <select
+                id="backtest-rebalance"
                 value={rebalanceDays}
                 onChange={(e) => setRebalanceDays(Number(e.target.value))}
                 className="w-full bg-[#050810] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-slate-100 font-mono focus:outline-none focus:border-cyan-400 focus:shadow-[0_0_15px_rgba(6,182,212,0.2)]"
@@ -273,11 +275,12 @@ export default function BacktestPage() {
 
             {/* Initial Capital */}
             <div className="space-y-1.5">
-              <label className="text-slate-400 font-mono flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
+              <label htmlFor="backtest-capital" className="text-slate-400 font-mono flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
                 <DollarSign className="w-3.5 h-3.5 text-blue-400" />
                 <span>Virtual Capital</span>
               </label>
               <input
+                id="backtest-capital"
                 type="number"
                 value={initialCapital}
                 onChange={(e) => setInitialCapital(Number(e.target.value))}

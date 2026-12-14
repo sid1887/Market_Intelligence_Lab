@@ -223,7 +223,7 @@ function MacroRibbonComponent({
                   LIVE NSE
                 </span>
               )}
-              <span className="text-slate-500 font-normal">· {ingestElapsed}</span>
+              <span className="text-slate-400 font-normal">· {ingestElapsed}</span>
             </>
           ) : (
             <span className="text-rose-400 flex items-center gap-1">
@@ -404,7 +404,7 @@ function MacroRibbonComponent({
         <span className={`font-bold ${supervisorInfo.badgeClass} ${supervisorState.includes("QUARANTINE") ? "animate-pulse" : ""}`}>
           {supervisorInfo.label}
         </span>
-        <span className="text-slate-500 hidden xl:inline">· {supervisorInfo.modelText}</span>
+        <span className="text-slate-400 hidden xl:inline">· {supervisorInfo.modelText}</span>
       </button>
     </div>
   );

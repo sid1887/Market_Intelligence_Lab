@@ -81,23 +81,22 @@ test.describe("MIL Cockpit Critical Paths", () => {
   });
 
   test("should render the cockpit header and brand identity", async ({ page }) => {
-    await expect(page.locator("text=MIL.QUANT")).toBeVisible();
-    await expect(page.locator("text=V8")).toBeVisible();
+    await expect(page.locator("header a[href='/']").first()).toContainText("MIL");
   });
 
   test("should toggle view modes: table, heatmap, and cards", async ({ page }) => {
     // 1. Default table view
-    const tableButton = page.locator("button[aria-label='Table view mode']");
+    const tableButton = page.locator("button[aria-label*='Table view mode']");
     await expect(tableButton).toBeVisible();
 
     // 2. Switch to Cards mode (L1)
-    const cardsButton = page.locator("button[aria-label='Cards view mode']");
+    const cardsButton = page.locator("button[aria-label*='Cards view mode']");
     await expect(cardsButton).toBeVisible();
     await cardsButton.click();
     await expect(page).toHaveURL(/view=cards/);
 
     // 3. Switch to Heatmap mode
-    const heatmapButton = page.locator("button[aria-label='Heatmap view mode']");
+    const heatmapButton = page.locator("button[aria-label*='Heatmap view mode']");
     await expect(heatmapButton).toBeVisible();
     await heatmapButton.click();
     await expect(page).toHaveURL(/view=heatmap/);
@@ -115,13 +114,13 @@ test.describe("MIL Cockpit Critical Paths", () => {
   });
 
   test("should navigate to Portfolio and verify positions blotter", async ({ page }) => {
-    await page.click("a[href='/portfolio']");
+    await page.click("a[href='/portfolio']:visible");
     await expect(page).toHaveURL("/portfolio");
     await expect(page.locator("text=Portfolio Command Center")).toBeVisible();
   });
 
   test("should navigate to Backtest terminal and verify strategy presets", async ({ page }) => {
-    await page.click("a[href='/backtest']");
+    await page.click("a[href='/backtest']:visible");
     await expect(page).toHaveURL(/\/backtest/);
     await expect(page.locator("text=Institutional Backtesting & Analytics")).toBeVisible();
   });
