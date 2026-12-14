@@ -1,0 +1,112 @@
+# MIL CI Test File Inventory (Exact Reconciliation)
+
+- **Total `tests/test_*.py` in repository:** `100` (`89` original blueprint files + `10` overhaul files + `1` new A-13 file = `100`)
+- **Original blueprint inventory (`Appendix E`):** `89` files
+- **Post-blueprint additions:** `11` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py`)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 6-shard matrix):** `56` files (`45` blueprint + `11` overhaul/new)
+- **Excluded from `.github/workflows/ci.yml`:** `44` blueprint files (`24` referencing `data/market_lab.db` / live DB, `6` unmocked network/external API hints, `14` legacy API/schema contract or long-running benchmark tests)
+
+## Complete File-by-File Disposition
+
+| # | Test File | Origin | CI Status | Reason / Category |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `tests/test_a13_harvester_and_index_client.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 2 | `tests/test_advanced_backtest_and_comparison.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 3 | `tests/test_api_nan_handling.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 4 | `tests/test_backend_enhancements.py` | Blueprint (89) | Excluded | External network / LLM / provider calls or unmocked live client |
+| 5 | `tests/test_backend_reliability.py` | Blueprint (89) | Excluded | External network / LLM / provider calls or unmocked live client |
+| 6 | `tests/test_cache.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 7 | `tests/test_closed_loop_pipeline.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 8 | `tests/test_composite_screener_pillars.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 9 | `tests/test_copilot_adaptive_live.py` | Blueprint (89) | Excluded | External network / LLM / provider calls or unmocked live client |
+| 10 | `tests/test_copilot_distillation_and_quota.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 11 | `tests/test_copilot_upgraded.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 12 | `tests/test_corporate_disclosure_audit.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 13 | `tests/test_corporate_disclosures_harvester.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 14 | `tests/test_durable_jobs_and_streaming.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 15 | `tests/test_durable_state.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 16 | `tests/test_dynamic_ingestion.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 17 | `tests/test_dynamic_ingestion_api.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 18 | `tests/test_event_study.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 19 | `tests/test_execution_engine.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 20 | `tests/test_external_api_telemetry.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 21 | `tests/test_factor_ohlcv_integrity.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 22 | `tests/test_fee_engine.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 23 | `tests/test_full_spectrum_harvester.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 24 | `tests/test_historical_backfill_and_corporate_actions.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 25 | `tests/test_log_engine.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 26 | `tests/test_maintenance.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 27 | `tests/test_microstructure.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 28 | `tests/test_migration_0005_and_tamper.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 29 | `tests/test_milestone2_1.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 30 | `tests/test_milestone2_2.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 31 | `tests/test_milestone2_4_reports.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 32 | `tests/test_milestone_b3_1.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 33 | `tests/test_milestone_b3_2.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 34 | `tests/test_milestone_b3_3.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 35 | `tests/test_milestone_b4.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 36 | `tests/test_milestone_b4_1.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 37 | `tests/test_milestone_b4_2_screener.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 38 | `tests/test_milestone_b5_attribution.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 39 | `tests/test_milestone_b5_phase1.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 40 | `tests/test_milestone_b5_phase2.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 41 | `tests/test_milestone_b5_phase3.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 42 | `tests/test_milestone_b5_phase4.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 43 | `tests/test_milestone_b5_phase5.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 44 | `tests/test_milestone_b5_phase6.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 45 | `tests/test_milestone_b6_3_api.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 46 | `tests/test_milestone_b7_5_news.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 47 | `tests/test_milestone_b7_forecasting.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 48 | `tests/test_milestone_b8_backtest.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 49 | `tests/test_milestone_b9_compounding.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 50 | `tests/test_milz_compression_and_10y_ml.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 51 | `tests/test_ml_correctness_and_benchmark.py` | Blueprint (89) | Excluded | External network / LLM / provider calls or unmocked live client |
+| 52 | `tests/test_ml_explainability_and_purge.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 53 | `tests/test_ml_lifecycle.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 54 | `tests/test_multi_horizon_engine.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 55 | `tests/test_nse_archive_fetcher.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 56 | `tests/test_nse_mcp_integration.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 57 | `tests/test_offline_governance.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 58 | `tests/test_parallelism_and_ml_sentiment.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 59 | `tests/test_performance_and_portfolio_metrics.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 60 | `tests/test_phase0_security_and_routing.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 61 | `tests/test_phase10_multimodal_alpha.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 62 | `tests/test_phase11_tr_and_nse_quarterly.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 63 | `tests/test_phase12_dual_cloud_state.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 64 | `tests/test_phase1_market_data_truth.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 65 | `tests/test_phase1_storage_compaction.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 66 | `tests/test_phase2_data_truth.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 67 | `tests/test_phase2_executable_validation.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 68 | `tests/test_phase2_truth_and_corp_actions.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 69 | `tests/test_phase3_quant_and_tax.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 70 | `tests/test_phase3_security_boundary.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 71 | `tests/test_phase3_validation.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 72 | `tests/test_phase4_alpha_v3_and_cpcv.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 73 | `tests/test_phase4_execution_and_copilot.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 74 | `tests/test_phase4_recovery_and_freshness.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 75 | `tests/test_phase5_hardening.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 76 | `tests/test_phase6_features.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 77 | `tests/test_phase6_ui_endpoints.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 78 | `tests/test_phase7_flow_and_pead.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 79 | `tests/test_phase8_hmm_and_conformal.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 80 | `tests/test_phase9_spillover_and_policy.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 81 | `tests/test_point_in_time_ttm.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 82 | `tests/test_portfolio_backtester.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 83 | `tests/test_post_phase7_hotfix.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 84 | `tests/test_production_pipeline.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 85 | `tests/test_quant.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 86 | `tests/test_rebalance_and_screener_alignment.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 87 | `tests/test_sse_ingestion_stream.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 88 | `tests/test_storage.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 89 | `tests/test_symbol_resolver.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 90 | `tests/test_synthetic_data_quarantine.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 91 | `tests/test_tearsheet_coalescing.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
+| 92 | `tests/test_telegram_bot.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 93 | `tests/test_temporal_guard.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 94 | `tests/test_tradebook_engine.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 95 | `tests/test_truth_invariants.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 96 | `tests/test_v8_engine_upgrade.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 97 | `tests/test_validation.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 98 | `tests/test_vectorized_factor_suite.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 99 | `tests/test_volatility_engine.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 100 | `tests/test_web_push_sync.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |

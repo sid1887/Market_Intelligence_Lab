@@ -13,9 +13,89 @@ concurrency:
 
 jobs:
   backend-quality:
-    name: Python 3.13 Backend Unit & Integration Tests
+    name: Python 3.13 Hermetic Suite (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: fast-1
+            needs_next_build: true
+            run_invariants: true
+            files: >-
+              tests/test_phase0_security_and_routing.py
+              tests/test_phase1_storage_compaction.py
+              tests/test_phase1_market_data_truth.py
+              tests/test_phase2_truth_and_corp_actions.py
+              tests/test_phase2_executable_validation.py
+              tests/test_phase3_quant_and_tax.py
+              tests/test_phase3_security_boundary.py
+              tests/test_phase4_alpha_v3_and_cpcv.py
+              tests/test_phase6_features.py
+              tests/test_phase2_data_truth.py
+              tests/test_nse_archive_fetcher.py
+              tests/test_synthetic_data_quarantine.py
+              tests/test_factor_ohlcv_integrity.py
+              tests/test_historical_backfill_and_corporate_actions.py
+              tests/test_point_in_time_ttm.py
+              tests/test_fee_engine.py
+              tests/test_portfolio_backtester.py
+              tests/test_log_engine.py
+              tests/test_phase5_hardening.py
+              tests/test_phase6_ui_endpoints.py
+              tests/test_phase9_spillover_and_policy.py
+              tests/test_phase11_tr_and_nse_quarterly.py
+              tests/test_phase12_dual_cloud_state.py
+              tests/test_a13_harvester_and_index_client.py
+          - name: fast-2
+            needs_next_build: false
+            run_invariants: false
+            files: >-
+              tests/test_tradebook_engine.py
+              tests/test_durable_jobs_and_streaming.py
+              tests/test_telegram_bot.py
+              tests/test_copilot_distillation_and_quota.py
+              tests/test_external_api_telemetry.py
+              tests/test_cache.py
+              tests/test_composite_screener_pillars.py
+              tests/test_corporate_disclosure_audit.py
+              tests/test_corporate_disclosures_harvester.py
+              tests/test_durable_state.py
+              tests/test_maintenance.py
+              tests/test_microstructure.py
+              tests/test_milestone2_1.py
+              tests/test_milestone2_2.py
+              tests/test_ml_explainability_and_purge.py
+              tests/test_nse_mcp_integration.py
+              tests/test_performance_and_portfolio_metrics.py
+              tests/test_phase4_execution_and_copilot.py
+              tests/test_phase8_hmm_and_conformal.py
+              tests/test_post_phase7_hotfix.py
+              tests/test_quant.py
+              tests/test_sse_ingestion_stream.py
+              tests/test_storage.py
+              tests/test_symbol_resolver.py
+              tests/test_temporal_guard.py
+              tests/test_validation.py
+              tests/test_vectorized_factor_suite.py
+              tests/test_volatility_engine.py
+          - name: phase3-validation
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase3_validation.py
+          - name: phase4-recovery
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase4_recovery_and_freshness.py
+          - name: phase7-flow-pead
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase7_flow_and_pead.py
+          - name: phase10-multimodal
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase10_multimodal_alpha.py
 
     steps:
       - name: Checkout Repository
@@ -35,6 +115,7 @@ jobs:
           pip install pytest pytest-asyncio httpx
 
       - name: Set up Node.js 20 (for BFF Auth Lifecycle Integration Test)
+        if: matrix.shard.needs_next_build
         uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -42,6 +123,7 @@ jobs:
           cache-dependency-path: "frontend/package.json"
 
       - name: Build Next.js App for BFF Session Lifecycle Test
+        if: matrix.shard.needs_next_build
         working-directory: frontend
         env:
           NEXT_TELEMETRY_DISABLED: "1"
@@ -50,13 +132,14 @@ jobs:
           npm run build
 
       - name: Static AST Code Invariants & Security Check
+        if: matrix.shard.run_invariants
         run: python scripts/check_code_invariants.py
 
-      - name: Run Full Hermetic Test Suites (Zero Real DB Mutation)
+      - name: Run Hermetic Test Shard (Zero Real DB Mutation)
         env:
           MIL_OFFLINE_TEST_MODE: "1"
         run: |
-          PYTHONPATH=. python -m pytest tests/test_phase0_security_and_routing.py tests/test_phase1_storage_compaction.py tests/test_phase1_market_data_truth.py tests/test_phase2_truth_and_corp_actions.py tests/test_phase2_executable_validation.py tests/test_phase3_quant_and_tax.py tests/test_phase3_security_boundary.py tests/test_phase4_alpha_v3_and_cpcv.py tests/test_phase4_recovery_and_freshness.py tests/test_phase6_features.py tests/test_phase2_data_truth.py tests/test_nse_archive_fetcher.py tests/test_synthetic_data_quarantine.py tests/test_factor_ohlcv_integrity.py tests/test_historical_backfill_and_corporate_actions.py tests/test_point_in_time_ttm.py tests/test_fee_engine.py tests/test_portfolio_backtester.py tests/test_log_engine.py tests/test_phase5_hardening.py tests/test_phase6_ui_endpoints.py tests/test_phase7_flow_and_pead.py tests/test_phase9_spillover_and_policy.py tests/test_phase10_multimodal_alpha.py tests/test_phase11_tr_and_nse_quarterly.py tests/test_phase12_dual_cloud_state.py tests/test_tradebook_engine.py tests/test_durable_jobs_and_streaming.py tests/test_telegram_bot.py tests/test_copilot_distillation_and_quota.py tests/test_external_api_telemetry.py tests/test_cache.py tests/test_composite_screener_pillars.py tests/test_corporate_disclosure_audit.py tests/test_corporate_disclosures_harvester.py tests/test_durable_state.py tests/test_maintenance.py tests/test_microstructure.py tests/test_milestone2_1.py tests/test_milestone2_2.py tests/test_ml_explainability_and_purge.py tests/test_nse_mcp_integration.py tests/test_performance_and_portfolio_metrics.py tests/test_phase3_validation.py tests/test_phase4_execution_and_copilot.py tests/test_phase8_hmm_and_conformal.py tests/test_post_phase7_hotfix.py tests/test_quant.py tests/test_sse_ingestion_stream.py tests/test_storage.py tests/test_symbol_resolver.py tests/test_temporal_guard.py tests/test_validation.py tests/test_vectorized_factor_suite.py tests/test_volatility_engine.py --tb=short -q
+          PYTHONPATH=. python -m pytest ${{ matrix.shard.files }} --tb=short -q
 
   frontend-quality:
     name: Next.js 14 Production Build Verification
@@ -85,3 +168,40 @@ jobs:
         run: |
           npx tsc --noEmit
           npm run build
+
+  frontend-e2e:
+    name: Playwright Chromium E2E Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "frontend/package.json"
+
+      - name: Install Frontend Dependencies & Playwright Chromium
+        working-directory: frontend
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+
+      - name: Build & Run Playwright E2E Suite
+        working-directory: frontend
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          npm run build
+          PORT=3100 npm run start >/tmp/next_e2e.log 2>&1 &
+          NPID=$!
+          trap "kill $NPID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null http://127.0.0.1:3100/; then break; fi
+            sleep 0.5
+          done
+          BASE_URL=http://127.0.0.1:3100 npx playwright test --project=chromium
