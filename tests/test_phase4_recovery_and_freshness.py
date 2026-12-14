@@ -4592,6 +4592,21 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     assert dd_clean["last_major_dip"] is None
     assert dd_clean["current_price"] == 100.0
 
+    # QuantMCPBridge.get_stock_fundamentals must bind factors to verified price_date (never future/orphaned)
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, sma_200, roe_pct, is_orphaned) "
+            "VALUES ('SPLITCO', '2025-01-28', 100.0, 95.0, 99.9, 1)"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, sma_200, roe_pct, is_orphaned) "
+            "VALUES ('SPLITCO', '2025-02-20', 100.0, 88.0, 77.7, 0)"
+        )
+    fund_pit = QuantMCPBridge(db).get_stock_fundamentals("SPLITCO")
+    assert fund_pit["current_price"] == 100.0
+    assert fund_pit["fundamentals"]["roe_pct"] is None
+    assert fund_pit["technicals"]["sma_200"] is None
+
     # 4. CopilotKnowledgeDistiller:
     #    - Ignores unverified/tampered empirical_outcome_score in telemetry JSON when no matured OHLCV exists
     #    - Grounds labels in verified adj_close 20-session horizon & canonical calendar
@@ -4600,7 +4615,7 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     dist_db = DatabaseManager(str(tmp_path / "a14_distill.db"))
     dist_dates = [
         d.strftime("%Y-%m-%d")
-        for d in pd.bdate_range("2024-01-01", periods=220)
+        for d in pd.date_range("2024-01-01", periods=280, freq="D")
         if is_trading_session(d.strftime("%Y-%m-%d"))[0]
     ][:160]
     for i in range(105):
@@ -4661,6 +4676,29 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     assert res_trained["conviction_trained"] is True
     assert res_trained["empirical_episode_count"] == 105  # Immature 5 excluded!
     assert res_trained["chronological_val_mae"] is not None
+    assert res_trained["train_max_date"] <= res_trained["val_min_date"]
+
+    # Missing symbol bar at exact +20 canonical session (dist_dates[25]) must exclude episode 5
+    # (never stretch to dist_dates[26] as 20 symbol bars!), and out-of-order delayed insert at dist_dates[1]
+    # must stay sorted in training (train_max_date <= val_min_date).
+    with dist_db.write_transaction() as conn:
+        conn.execute("DELETE FROM ohlcv_daily WHERE symbol = 'INFY' AND trading_date = ?", (dist_dates[25],))
+    store_teacher_trace(
+        db_manager=dist_db,
+        symbol="INFY",
+        user_prompt="Analyze INFY delayed backfill",
+        teacher_response="INFY delayed backfill analysis: strong balance sheet with ROE 25.0% and steady cash flow.",
+        telemetry_features={
+            "as_of_date": dist_dates[1],
+            "current_price": 100.0,
+            "technicals": {"ret_20d_pct": 1.5},
+            "fundamentals": {"roe_pct": 25.0},
+        },
+    )
+    res_gap = dist.train()
+    # Both episode 5 (exit=25) and episode 25 (entry=25) lose their exact canonical bar -> 105 - 2 + 1 = 104
+    assert res_gap["empirical_episode_count"] == 104
+    assert res_gap["train_max_date"] <= res_gap["val_min_date"]
 
     # Verify retrieve_and_hydrate uses learned Ridge outcome affinity to re-rank equally similar templates
     dist._cached_artifact["row_outcomes"][0] = -25.0

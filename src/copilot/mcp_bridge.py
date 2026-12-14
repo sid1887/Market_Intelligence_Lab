@@ -43,32 +43,36 @@ class QuantMCPBridge:
                 LIMIT 1
             """, (sym,)).fetchone()
 
-            # 2. Latest technical factors
-            qf = conn.execute("""
-                SELECT *
-                FROM quant_factors_daily
-                WHERE symbol = ?
-                ORDER BY trading_date DESC
-                LIMIT 1
-            """, (sym,)).fetchone()
+            price_date = str(latest_ohlcv["trading_date"]) if latest_ohlcv else None
 
-            # 3. Latest non-null Fundamental values from quant_factors_daily
-            qf_fund = conn.execute("""
-                SELECT roe_pct, debt_to_equity, opm_pct, ttm_pe, trading_date
-                FROM quant_factors_daily
-                WHERE symbol = ? AND roe_pct IS NOT NULL
-                ORDER BY trading_date DESC
-                LIMIT 1
-            """, (sym,)).fetchone()
+            # 2-4. Bind factor and fundamental queries strictly to the verified price_date (PIT <= price_date)
+            # so a clean price is never paired with stale/future/ineligible factor rows.
+            qf = None
+            qf_fund = None
+            ff_fund = None
+            if price_date is not None:
+                qf = conn.execute("""
+                    SELECT *
+                    FROM quant_factors_daily
+                    WHERE symbol = ? AND trading_date = ? AND COALESCE(is_orphaned, 0) = 0
+                    LIMIT 1
+                """, (sym, price_date)).fetchone()
 
-            # 4. Latest non-null Fundamental Statements from fundamental_factors_daily
-            ff_fund = conn.execute("""
-                SELECT roe_pct, debt_to_equity, pe_ratio as ttm_pe, operating_margin_ttm as opm_pct, trading_date
-                FROM fundamental_factors_daily
-                WHERE symbol = ? AND roe_pct IS NOT NULL
-                ORDER BY trading_date DESC
-                LIMIT 1
-            """, (sym,)).fetchone()
+                qf_fund = conn.execute("""
+                    SELECT roe_pct, debt_to_equity, opm_pct, ttm_pe, trading_date
+                    FROM quant_factors_daily
+                    WHERE symbol = ? AND trading_date <= ? AND roe_pct IS NOT NULL AND COALESCE(is_orphaned, 0) = 0
+                    ORDER BY trading_date DESC
+                    LIMIT 1
+                """, (sym, price_date)).fetchone()
+
+                ff_fund = conn.execute("""
+                    SELECT roe_pct, debt_to_equity, pe_ratio as ttm_pe, operating_margin_ttm as opm_pct, trading_date
+                    FROM fundamental_factors_daily
+                    WHERE symbol = ? AND trading_date <= ? AND roe_pct IS NOT NULL
+                    ORDER BY trading_date DESC
+                    LIMIT 1
+                """, (sym, price_date)).fetchone()
 
             # 5. Security Master metadata
             sm = conn.execute("""
@@ -77,11 +81,11 @@ class QuantMCPBridge:
                 WHERE symbol = ?
             """, (sym,)).fetchone()
 
-        if not qf and not latest_ohlcv and not sm:
-            return {"error": f"Symbol {sym} not found in database."}
+        if not latest_ohlcv:
+            return {"error": f"No verified eligible price history found for symbol {sym}."}
 
-        price = float(latest_ohlcv["close"]) if latest_ohlcv else (float(qf["close"]) if qf and "close" in qf.keys() else None)
-        last_date = str(latest_ohlcv["trading_date"]) if latest_ohlcv else (str(qf["trading_date"]) if qf else None)
+        price = float(latest_ohlcv["close"])
+        last_date = str(latest_ohlcv["trading_date"])
         sma200 = float(qf["sma_200"]) if qf and qf["sma_200"] else None
         price_above_sma200 = (price > sma200) if (price and sma200) else False
 

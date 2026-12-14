@@ -286,8 +286,10 @@ class CopilotKnowledgeDistiller:
         tfidf_matrix = vectorizer.fit_transform(prompts)
 
         # 2. Ground Ridge regression strictly in verified, matured empirical 20-session outcomes
-        # linked via symbol + decision_date -> verified adjusted OHLCV + canonical calendar.
-        # Never trust unverified score fields from telemetry_features_json.
+        # linked via symbol + decision_date -> exact canonical market-session +20 date -> verified adjusted OHLCV.
+        # Never trust unverified score fields from telemetry_features_json, and never stretch 20 symbol bars
+        # across missing market sessions.
+        from datetime import date as dt_date, timedelta
         from src.data.price_policy import sql_verified_live_analytics_filter
         from src.quant.calendar import is_trading_session
 
@@ -295,14 +297,38 @@ class CopilotKnowledgeDistiller:
         HORIZON_SESSIONS = 20
         live_filter = sql_verified_live_analytics_filter()
 
-        symbol_series_cache: Dict[str, Tuple[List[str], List[float]]] = {}
-        X_emp: List[List[float]] = []
-        y_emp: List[float] = []
+        def _advance_canonical_sessions(start_str: str, offset_sessions: int) -> Optional[Tuple[str, str]]:
+            """Returns (entry_session_date, exit_session_date) using ONLY the canonical market calendar."""
+            try:
+                cur_d = dt_date.fromisoformat(start_str)
+            except ValueError:
+                return None
+            # Find first canonical trading session >= start_str
+            for _ in range(15):
+                d_iso = cur_d.isoformat()
+                if is_trading_session(d_iso)[0]:
+                    entry_iso = d_iso
+                    break
+                cur_d += timedelta(days=1)
+            else:
+                return None
+            # Advance exactly `offset_sessions` canonical market sessions
+            remaining = offset_sessions
+            walk_d = cur_d
+            for _ in range(offset_sessions * 4 + 30):
+                if remaining == 0:
+                    return entry_iso, walk_d.isoformat()
+                walk_d += timedelta(days=1)
+                if is_trading_session(walk_d.isoformat())[0]:
+                    remaining -= 1
+            return None
+
+        symbol_px_cache: Dict[str, Dict[str, float]] = {}
+        emp_records: List[Tuple[str, int, List[float], float, int]] = []
         row_outcomes: List[Optional[float]] = [None] * len(rows)
 
         with self.db.get_connection() as conn:
-            for idx_r in range(len(rows) - 1, -1, -1):  # chronological order (oldest -> newest)
-                r = rows[idx_r]
+            for idx_r, r in enumerate(rows):
                 try:
                     feats = json.loads(r.get("telemetry_features_json") or "{}")
                 except Exception:
@@ -316,7 +342,12 @@ class CopilotKnowledgeDistiller:
                 if len(raw_dt) != 10:
                     continue
 
-                if sym not in symbol_series_cache:
+                horizon_pair = _advance_canonical_sessions(raw_dt, HORIZON_SESSIONS)
+                if not horizon_pair:
+                    continue
+                entry_d, exit_d = horizon_pair
+
+                if sym not in symbol_px_cache:
                     px_rows = conn.execute(
                         f"""
                         SELECT trading_date, COALESCE(NULLIF(adj_close, 0), close) AS adj_px
@@ -328,42 +359,18 @@ class CopilotKnowledgeDistiller:
                         """,
                         (sym,),
                     ).fetchall()
-                    dedup_dates: List[str] = []
-                    dedup_px: List[float] = []
-                    seen_d: Dict[str, int] = {}
+                    px_map: Dict[str, float] = {}
                     for pr in px_rows:
-                        d_s = str(pr[0])
                         px_v = float(pr[1]) if pr[1] is not None else float("nan")
-                        if not np.isfinite(px_v) or px_v <= 0:
-                            continue
-                        if d_s in seen_d:
-                            dedup_px[seen_d[d_s]] = px_v
-                        else:
-                            seen_d[d_s] = len(dedup_dates)
-                            dedup_dates.append(d_s)
-                            dedup_px.append(px_v)
-                    symbol_series_cache[sym] = (dedup_dates, dedup_px)
+                        if np.isfinite(px_v) and px_v > 0:
+                            px_map[str(pr[0])] = px_v
+                    symbol_px_cache[sym] = px_map
 
-                s_dates, s_px = symbol_series_cache[sym]
-                if not s_dates:
-                    continue
-
-                # Find entry session >= raw_dt (and verify both entry & exit are canonical sessions)
-                import bisect
-                entry_pos = bisect.bisect_left(s_dates, raw_dt)
-                exit_pos = entry_pos + HORIZON_SESSIONS
-                if entry_pos >= len(s_dates) or exit_pos >= len(s_dates):
-                    continue  # Unresolved or immature (< 20 trading sessions)
-
-                entry_d, exit_d = s_dates[entry_pos], s_dates[exit_pos]
-                ok_in, _ = is_trading_session(entry_d)
-                ok_out, _ = is_trading_session(exit_d)
-                if not (ok_in and ok_out):
-                    continue
-
-                entry_p, exit_p = s_px[entry_pos], s_px[exit_pos]
-                if entry_p <= 0 or exit_p <= 0 or not (np.isfinite(entry_p) and np.isfinite(exit_p)):
-                    continue
+                px_map = symbol_px_cache[sym]
+                entry_p = px_map.get(entry_d)
+                exit_p = px_map.get(exit_d)
+                if entry_p is None or exit_p is None or entry_p <= 0 or exit_p <= 0:
+                    continue  # Missing entry or exact +20 market-session bar -> exclude episode
 
                 realized_20d_ret_pct = ((exit_p / entry_p) - 1.0) * 100.0
                 vec = [
@@ -374,14 +381,21 @@ class CopilotKnowledgeDistiller:
                     float(feats.get("ml_20d_bps", 0.0) or 0.0),
                     float(feats.get("price_above_sma200", 0.0) or 0.0),
                 ]
-                X_emp.append(vec)
-                y_emp.append(realized_20d_ret_pct)
+                ep_id = int(r.get("id") or 0)
+                emp_records.append((entry_d, ep_id, vec, realized_20d_ret_pct, idx_r))
                 row_outcomes[idx_r] = round(realized_20d_ret_pct, 4)
+
+        # Sort strictly by canonical decision date (entry_d) and episode id before chronological split
+        emp_records.sort(key=lambda item: (item[0], item[1]))
+        X_emp = [rec[2] for rec in emp_records]
+        y_emp = [rec[3] for rec in emp_records]
 
         ridge = None
         conviction_trained = False
         conviction_status = "WARMING_UP"
         val_mae = None
+        train_max_date = None
+        val_min_date = None
         if len(X_emp) >= MIN_EMPIRICAL_EPISODES:
             split_idx = max(1, int(len(X_emp) * 0.8))
             X_arr = np.asarray(X_emp, dtype=np.float64)
@@ -391,6 +405,8 @@ class CopilotKnowledgeDistiller:
             if split_idx < len(X_arr):
                 preds_val = ridge_val.predict(X_arr[split_idx:])
                 val_mae = round(float(np.mean(np.abs(preds_val - y_arr[split_idx:]))), 4)
+                train_max_date = emp_records[split_idx - 1][0]
+                val_min_date = emp_records[split_idx][0]
             ridge = Ridge(alpha=1.0)
             ridge.fit(X_arr, y_arr)
             conviction_trained = True
@@ -421,6 +437,8 @@ class CopilotKnowledgeDistiller:
             "empirical_episode_count": len(X_emp),
             "min_empirical_episodes": MIN_EMPIRICAL_EPISODES,
             "chronological_val_mae": val_mae,
+            "train_max_date": train_max_date,
+            "val_min_date": val_min_date,
             "model_path": self.model_path,
         }
         with open(self.meta_path, "w", encoding="utf-8") as f:
