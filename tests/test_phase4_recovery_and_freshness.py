@@ -4804,3 +4804,112 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
     rep_after = PITMarketRegimeAnalogEngine(db=ra_db).find_analogs(as_of_d)
     assert [m.analog_date for m in rep_before.matches] == [m.analog_date for m in rep_after.matches]
     assert [m.distance for m in rep_before.matches] == [m.distance for m in rep_after.matches]
+
+
+def test_workstream_a06_shadow_runner_imputer_parity_and_a13_harvester_preservation(tmp_path):
+    """
+    Verify:
+    1. A-06: ShadowInferenceRunner never fits a fresh SimpleImputer on the inference batch;
+       pipelines with training-fitted SimpleImputer predict deterministically regardless of batch size,
+       while bare estimators without training imputer fail closed on NaN features.
+    2. A-13: Bhavcopy10YHarvester preserves raw exchange OHLC + delivery_qty/delivery_pct while storing
+       corporate-action-adjusted prices in adj_close, and skips NSE holidays via is_trading_session.
+    """
+    import datetime
+    import numpy as np
+    import pandas as pd
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import Ridge
+    from sklearn.pipeline import Pipeline
+    from src.data.bhavcopy_harvester import Bhavcopy10YHarvester
+    from src.ml.features.builder import FEATURE_COLUMNS
+    from src.ml.inference.shadow_runner import ShadowInferenceRunner
+
+    db = DatabaseManager(str(tmp_path / "a06_a13.db"))
+    with db.write_transaction() as conn:
+        for idx_d, d in enumerate(pd.bdate_range("2025-01-01", periods=30)):
+            d_str = d.strftime("%Y-%m-%d")
+            for sym, px in [("INFY", 1500.0 + idx_d), ("TCS", 3500.0 + idx_d)]:
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                        price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                        is_eligible_for_backtest, source, provenance_class, data_status
+                    ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                    """,
+                    (sym, d_str, px, px, px, px, px),
+                )
+
+    runner = ShadowInferenceRunner(db)
+    feat_df = pd.DataFrame({
+        "symbol": ["INFY", "TCS"],
+        "features_hash": ["h1", "h2"],
+        **{c: [0.1, np.nan] if i == 0 else [1.0, 2.0] for i, c in enumerate(FEATURE_COLUMNS)},
+    })
+    runner.feature_extractor.extract_features_for_session = lambda as_of, syms=None: (  # type: ignore[method-assign]
+        feat_df[feat_df["symbol"].isin(syms)].reset_index(drop=True) if syms else feat_df
+    )
+
+    # 1a. Bare estimator without training imputer must fail closed when NaN features exist
+    bare_ridge = Ridge().fit(np.ones((5, len(FEATURE_COLUMNS))), np.zeros(5))
+    runner.registry.load_active_model = lambda: (bare_ridge, {"model_id": "m_bare"})  # type: ignore[method-assign]
+    res_bare = runner.run_shadow_batch("2025-02-10")
+    assert res_bare["status"] == "MISSING_TRAIN_IMPUTER_FOR_NA_FEATURES"
+    assert res_bare["predictions_count"] == 0
+
+    # 1b. Pipeline with training-fitted SimpleImputer produces identical prediction for TCS alone vs batch
+    X_train = np.tile(np.arange(1, len(FEATURE_COLUMNS) + 1, dtype=float), (6, 1))
+    y_train = np.linspace(-0.02, 0.02, 6)
+    pipe = Pipeline([("imputer", SimpleImputer(strategy="median")), ("reg", Ridge())]).fit(X_train, y_train)
+    runner.registry.load_active_model = lambda: (pipe, {"model_id": "m_pipe"})  # type: ignore[method-assign]
+    res_batch = runner.run_shadow_batch("2025-02-10", symbols=["INFY", "TCS"])
+    res_single = runner.run_shadow_batch("2025-02-10", symbols=["TCS"])
+    assert res_batch["status"] == "COMPLETED" and res_single["status"] == "COMPLETED"
+    with db.get_readonly_connection() as conn:
+        preds_tcs = [
+            r[0] for r in conn.execute(
+                "SELECT predicted_excess_return FROM model_predictions_shadow WHERE symbol = 'TCS' ORDER BY id ASC"
+            ).fetchall()
+        ]
+    assert len(preds_tcs) == 2 and preds_tcs[0] == preds_tcs[1]
+
+    # 2. A-13: Bhavcopy10YHarvester preserves raw exchange close + adj_close + delivery_qty/delivery_pct
+    harv_db = DatabaseManager(str(tmp_path / "a13_harv.db"))
+    with harv_db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO corporate_action_adjustments (action_id, symbol, ex_date, action_type, ratio_from, ratio_to, split_multiplier, is_applied, source, created_at) "
+            "VALUES ('spl_harv', 'INFY', '2026-12-10', 'SPLIT', 2.0, 1.0, 0.5, 1, 'NSE', '2026-12-10T00:00:00Z')"
+        )
+    harv = Bhavcopy10YHarvester(db=harv_db, archive_path=tmp_path / "harv.milz", cache_dir=tmp_path / "raw")
+    harv.update_checkpoint(earliest_completed_date="2026-12-09", last_completed_date="2026-12-09", status="IN_PROGRESS")
+
+    def _fake_fetch(s_date, universe_symbols=None):
+        if s_date == datetime.date(2026, 12, 8):
+            return [{
+                "symbol": "INFY",
+                "trading_date": "2026-12-08",
+                "series": "EQ",
+                "open": 2000.0,
+                "high": 2020.0,
+                "low": 1990.0,
+                "close": 2010.0,
+                "volume": 500000,
+                "delivery_qty": 250000,
+                "delivery_pct": 50.0,
+                "source": "NSE_BHAVCOPY_ARCHIVE",
+            }]
+        return []
+
+    harv.fetcher.fetch_and_parse_day = _fake_fetch  # type: ignore[method-assign]
+    harv_res = harv.harvest_next_batch(max_sessions=2, target_start_date="2026-12-07", sync_to_sqlite_hot_tier=True)
+    assert harv_res["status"] == "COMPLETED"
+    with harv_db.get_readonly_connection() as conn:
+        row = conn.execute(
+            "SELECT open, close, adj_close, delivery_qty FROM ohlcv_daily WHERE symbol = 'INFY' AND trading_date = '2026-12-08'"
+        ).fetchone()
+    assert row is not None
+    assert float(row["open"]) == 2000.0
+    assert float(row["close"]) == 2010.0
+    assert float(row["adj_close"]) == 1005.0  # 2010 * 0.5 split factor preserved in adj_close only
+    assert int(row["delivery_qty"]) == 250000

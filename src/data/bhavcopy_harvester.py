@@ -182,8 +182,9 @@ class Bhavcopy10YHarvester:
         check_dt = curr_dt - datetime.timedelta(days=1)
         sessions_to_fetch: List[datetime.date] = []
 
+        from src.quant.calendar import is_trading_session
         while check_dt >= target_dt and len(sessions_to_fetch) < max_sessions:
-            if check_dt.weekday() < 5:  # Skip weekends
+            if is_trading_session(check_dt.isoformat())[0]:
                 sessions_to_fetch.append(check_dt)
             check_dt -= datetime.timedelta(days=1)
 
@@ -209,16 +210,13 @@ class Bhavcopy10YHarvester:
 
                 for rec in day_records:
                     sym = rec["symbol"]
-                    # Apply corporate action continuity adjustments if applicable
+                    # Preserve raw exchange OHLC and store corporate-action continuity in adj_close
+                    cum_factor = 1.0
                     if sym in ca_adjustments:
                         for adj in ca_adjustments[sym]:
                             if s_str < adj["ex_date"]:
-                                factor = adj["factor"]
-                                rec["open"] = round(rec["open"] * factor, 2)
-                                rec["high"] = round(rec["high"] * factor, 2)
-                                rec["low"] = round(rec["low"] * factor, 2)
-                                rec["close"] = round(rec["close"] * factor, 2)
-
+                                cum_factor *= float(adj["factor"])
+                    rec["adj_close"] = round(float(rec["close"]) * cum_factor, 4)
                     harvested_records.append(rec)
             except Exception as day_err:
                 logger.warning(f"Error harvesting session {s_str}: {day_err}")
@@ -258,9 +256,11 @@ class Bhavcopy10YHarvester:
                         "high": r["high"],
                         "low": r["low"],
                         "close": r["close"],
+                        "adj_close": r.get("adj_close", r["close"]),
                         "volume": r.get("volume", 0),
                         "turnover": r.get("turnover"),
                         "delivery_qty": r.get("delivery_qty"),
+                        "delivery_pct": r.get("delivery_pct"),
                         "prev_close": r.get("prev_close"),
                         "source": r.get("source", "NSE_BHAVCOPY_ARCHIVE"),
                         "retrieval_timestamp": now_iso,
@@ -271,6 +271,10 @@ class Bhavcopy10YHarvester:
                 with self.db.write_transaction() as conn:
                     written = upsert_ohlcv_records(
                         conn, bar_dicts, default_source="NSE_BHAVCOPY_ARCHIVE", auto_adjust=False
+                    )
+                    conn.executemany(
+                        "UPDATE ohlcv_daily SET adj_close = ? WHERE symbol = ? AND trading_date = ? AND (series = ? OR series IS NULL)",
+                        [(r["adj_close"], r["symbol"], r["trading_date"], r.get("series", "EQ")) for r in hot_records],
                     )
                 logger.info(f"Upserted {written} hot-tier bars into SQLite ohlcv_daily.")
 
@@ -307,7 +311,9 @@ class Bhavcopy10YHarvester:
         cutoff_date = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        # Query OHLCV from archive or DB
+        # Query verified OHLCV from DB
+        from src.data.price_policy import sql_verified_live_analytics_filter
+        live_filter = sql_verified_live_analytics_filter()
         with self.db.get_connection() as conn:
             sym_filter = ""
             args = [cutoff_date]
@@ -317,9 +323,11 @@ class Bhavcopy10YHarvester:
                 args.extend(symbols)
 
             df = pd.read_sql_query(f"""
-                SELECT symbol, trading_date, open, high, low, close
+                SELECT symbol, trading_date, open, high, low, COALESCE(NULLIF(adj_close, 0), close) AS close
                 FROM ohlcv_daily
                 WHERE trading_date >= ? AND (series = 'EQ' OR series IS NULL)
+                  AND {live_filter}
+                  AND close IS NOT NULL AND close > 0
                 {sym_filter}
                 ORDER BY symbol, trading_date ASC
             """, conn, params=args)

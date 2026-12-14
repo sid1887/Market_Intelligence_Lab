@@ -50,16 +50,28 @@ class ShadowInferenceRunner:
         X_raw = feat_df[FEATURE_COLUMNS].values
         active_model_id = model_rec["model_id"]
 
-        # 2. Predict excess returns
+        # 2. Predict excess returns — never fit a fresh imputer on the inference batch.
+        # Pipelines carrying a training-fitted SimpleImputer handle NaNs inside model_obj.predict(X_raw).
+        # If a bare estimator rejects NaNs, use an attached training imputer/medians or fail closed.
+        has_nans = bool(np.isnan(X_raw).any()) if X_raw.size > 0 else False
         try:
             preds = model_obj.predict(X_raw)
-        except Exception:
-            # Linear model needing imputation fallback
-            from sklearn.impute import SimpleImputer
-            X_imp = SimpleImputer(strategy="median", keep_empty_features=True).fit_transform(X_raw)
-            # If any remaining NaNs exist in completely empty features, fill with 0.0
-            X_imp = np.nan_to_num(X_imp, nan=0.0)
-            preds = model_obj.predict(X_imp)
+        except Exception as pred_err:
+            train_imputer = getattr(model_obj, "_mil_imputer", None)
+            if train_imputer is not None:
+                X_imp = train_imputer.transform(X_raw)
+                X_imp = np.nan_to_num(X_imp, nan=0.0)
+                preds = model_obj.predict(X_imp)
+            elif has_nans:
+                return {
+                    "status": "MISSING_TRAIN_IMPUTER_FOR_NA_FEATURES",
+                    "model_id": active_model_id,
+                    "as_of_date": as_of_date,
+                    "predictions_count": 0,
+                    "reason": f"Bare model cannot impute NaNs without training imputer: {pred_err}",
+                }
+            else:
+                raise
 
         # Compute pseudo probability using logistic sigmoid: 1 / (1 + exp(-50 * ret))
         probs_up = 1.0 / (1.0 + np.exp(-np.clip(preds * 50.0, -20.0, 20.0)))
@@ -87,7 +99,7 @@ class ShadowInferenceRunner:
                 now_iso
             ))
 
-        with self.db.get_connection() as conn:
+        with self.db.write_transaction() as conn:
             conn.executemany(
                 """
                 INSERT INTO model_predictions_shadow (
