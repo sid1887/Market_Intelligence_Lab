@@ -260,7 +260,7 @@ class Bhavcopy10YHarvester:
                         "volume": r.get("volume", 0),
                         "turnover": r.get("turnover"),
                         "delivery_qty": r.get("delivery_qty"),
-                        "delivery_pct": r.get("delivery_pct"),
+                        "trades_count": r.get("trades_count"),
                         "prev_close": r.get("prev_close"),
                         "source": r.get("source", "NSE_BHAVCOPY_ARCHIVE"),
                         "retrieval_timestamp": now_iso,

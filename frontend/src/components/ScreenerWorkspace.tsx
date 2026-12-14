@@ -298,9 +298,9 @@ const DesktopScreenerRow = React.memo(function DesktopScreenerRow({
       {/* 3. Close Price */}
       <div className="w-28 text-right tabular-nums shrink-0">
         <div className="font-semibold text-slate-100">
-          {cand.close !== null ? `₹${cand.close.toFixed(2)}` : "—"}
+          {cand.close != null ? `₹${cand.close.toFixed(2)}` : "—"}
         </div>
-        {cand.sma_200 !== null && (
+        {cand.sma_200 != null && (
           <div className="text-[9px] text-slate-400">
             SMA: ₹{cand.sma_200.toFixed(2)}
           </div>
@@ -354,7 +354,7 @@ const DesktopScreenerRow = React.memo(function DesktopScreenerRow({
       {/* Optional Dynamic Columns */}
       {columns.roe && (
         <div className="hidden lg:block w-20 text-right tabular-nums text-slate-300 shrink-0">
-          {cand.roe_pct !== null ? `${cand.roe_pct.toFixed(1)}%` : "—"}
+          {cand.roe_pct != null ? `${cand.roe_pct.toFixed(1)}%` : "—"}
         </div>
       )}
 
@@ -389,13 +389,13 @@ const DesktopScreenerRow = React.memo(function DesktopScreenerRow({
 
       {columns.opm && (
         <div className="hidden lg:block w-20 text-right tabular-nums text-slate-300 shrink-0">
-          {cand.opm_pct !== null ? `${cand.opm_pct.toFixed(1)}%` : "—"}
+          {cand.opm_pct != null ? `${cand.opm_pct.toFixed(1)}%` : "—"}
         </div>
       )}
 
       {columns.de && (
         <div className="hidden lg:block w-20 text-right tabular-nums text-slate-300 shrink-0">
-          {cand.debt_to_equity !== null ? cand.debt_to_equity.toFixed(2) : "—"}
+          {cand.debt_to_equity != null ? cand.debt_to_equity.toFixed(2) : "—"}
         </div>
       )}
 
@@ -476,7 +476,7 @@ const MobileScreenerRow = React.memo(function MobileScreenerRow({
       {/* Middle - Price & 20D Return, deterministic 88px */}
       <div className="w-[88px] text-right shrink-0 tabular-nums">
         <div className="text-xs sm:text-sm font-mono font-semibold text-slate-100 whitespace-nowrap">
-          ₹{cand.close !== null ? cand.close.toFixed(2) : "—"}
+          ₹{cand.close != null ? cand.close.toFixed(2) : "—"}
         </div>
         <div
           className={cn(

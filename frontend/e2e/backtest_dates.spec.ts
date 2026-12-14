@@ -4,6 +4,14 @@ test.describe("Backtest Date Range Controls (B-06)", () => {
   test("selecting custom Start Date and End Date updates the submitted backtest payload", async ({ page }) => {
     const capturedPayloads: Array<Record<string, unknown>> = [];
 
+    await page.route("**/api/auth/session", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ authenticated: true, configured: true }),
+      });
+    });
+
     await page.route("**/api/v1/backtest/presets", async (route) => {
       await route.fulfill({
         status: 200,

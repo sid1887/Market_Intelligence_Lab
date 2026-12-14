@@ -172,7 +172,7 @@ export default function BacktestPage() {
 
           <div className="flex items-center gap-2 text-xs font-mono text-slate-400 px-3.5 py-1.5 rounded-xl bg-white/[0.03] border border-white/[0.06] tabular-nums">
             <Calendar className="w-4 h-4 text-cyan-400" />
-            <span>Universe: {presets?.date_bounds.start_date || "2020-01-01"} to {presets?.date_bounds.end_date || "2026-11-06"}</span>
+            <span>Universe: {presets?.date_bounds?.start_date || "2020-01-01"} to {presets?.date_bounds?.end_date || "2026-11-06"}</span>
           </div>
         </div>
 

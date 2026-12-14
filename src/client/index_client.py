@@ -105,13 +105,16 @@ class IndexClient:
         records: List[Dict[str, Any]] = []
 
         for item in items:
-            raw_d = item.get("Date", "").strip()
-            tri_val_str = item.get("TotalReturnsIndex", "").strip()
+            raw_d = str(item.get("Date") or "").strip()
+            tri_val_str = str(item.get("TotalReturnsIndex") if item.get("TotalReturnsIndex") is not None else "").strip()
             if not raw_d or not tri_val_str:
                 continue
 
             iso_date = self._parse_api_date(raw_d)
-            tri_close = float(tri_val_str.replace(",", ""))
+            try:
+                tri_close = float(tri_val_str.replace(",", ""))
+            except (ValueError, TypeError):
+                continue
 
             # Validate positive close
             if tri_close <= 0:
@@ -194,16 +197,16 @@ class IndexClient:
         records: List[Dict[str, Any]] = []
 
         for item in items:
-            raw_d = item.get("HistoricalDate", "").strip()
+            raw_d = str(item.get("HistoricalDate") or "").strip()
             if not raw_d:
                 continue
 
             iso_date = self._parse_api_date(raw_d)
             try:
-                op = float(item.get("OPEN", "0").replace(",", ""))
-                hp = float(item.get("HIGH", "0").replace(",", ""))
-                lp = float(item.get("LOW", "0").replace(",", ""))
-                cp = float(item.get("CLOSE", "0").replace(",", ""))
+                op = float(str(item.get("OPEN") if item.get("OPEN") is not None else "0").replace(",", ""))
+                hp = float(str(item.get("HIGH") if item.get("HIGH") is not None else "0").replace(",", ""))
+                lp = float(str(item.get("LOW") if item.get("LOW") is not None else "0").replace(",", ""))
+                cp = float(str(item.get("CLOSE") if item.get("CLOSE") is not None else "0").replace(",", ""))
             except (ValueError, TypeError):
                 continue
 
