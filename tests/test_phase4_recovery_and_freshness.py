@@ -4577,52 +4577,133 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
                 (d, raw_c, raw_c, raw_c, raw_c),
             )
     dd = QuantMCPBridge(db).get_historical_drawdown_telemetry("SPLITCO")
-    assert dd["last_major_dip"] is None
-    assert dd["high_52w"]["price"] == 100.0
+    # Contaminated / ineligible crash row must be excluded by canonical verified-data filter
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                is_eligible_for_backtest, source, provenance_class, data_status
+            ) VALUES ('SPLITCO', '2025-02-15', 'EQ', 5.0, 5.0, 5.0, 5.0, 5.0, 10000, 'RAW_EXCHANGE', 1, 0, 0, 0, 'SYNTHETIC', 'QUARANTINED', 'quarantined')
+            """
+        )
+    dd_clean = QuantMCPBridge(db).get_historical_drawdown_telemetry("SPLITCO")
+    assert dd_clean["last_major_dip"] is None
+    assert dd_clean["current_price"] == 100.0
 
-    # 4. CopilotKnowledgeDistiller enforces >= 100 empirical outcomes (WARMING_UP below, TRAINED above)
+    # 4. CopilotKnowledgeDistiller:
+    #    - Ignores unverified/tampered empirical_outcome_score in telemetry JSON when no matured OHLCV exists
+    #    - Grounds labels in verified adj_close 20-session horizon & canonical calendar
+    #    - Excludes immature (< 20 sessions) episodes and uses trained Ridge in retrieve_and_hydrate
+    from src.quant.calendar import is_trading_session
     dist_db = DatabaseManager(str(tmp_path / "a14_distill.db"))
-    for i in range(5):
+    dist_dates = [
+        d.strftime("%Y-%m-%d")
+        for d in pd.bdate_range("2024-01-01", periods=220)
+        if is_trading_session(d.strftime("%Y-%m-%d"))[0]
+    ][:160]
+    for i in range(105):
         store_teacher_trace(
             db_manager=dist_db,
-            symbol="COLPAL",
-            user_prompt=f"Analyze COLPAL {i}",
-            teacher_response="COLPAL is trading at ₹1744.50 with ROE 63.1% and steady operating margins across cycles.",
-            telemetry_features={"current_price": 1744.5, "technicals": {"ret_20d_pct": 2.0}, "fundamentals": {"roe_pct": 63.1}},
+            symbol="INFY",
+            user_prompt=f"Analyze INFY momentum cycle {i}",
+            teacher_response=f"INFY cycle {i} analysis: strong balance sheet with ROE 25.0% and steady cash flow.",
+            telemetry_features={
+                "as_of_date": dist_dates[i],
+                "current_price": 100.0,
+                "technicals": {"ret_20d_pct": float(i % 7)},
+                "fundamentals": {"roe_pct": 25.0},
+                "empirical_outcome_score": 999.0,  # Tampered JSON score — must be ignored without OHLCV
+            },
         )
     dist = CopilotKnowledgeDistiller(
         dist_db,
         model_path=str(tmp_path / "distill.joblib"),
         meta_path=str(tmp_path / "distill_meta.json"),
     )
-    res_warm = dist.train()
-    assert res_warm["conviction_model_status"] == "WARMING_UP"
-    assert res_warm["conviction_trained"] is False
+    res_tampered = dist.train()
+    assert res_tampered["conviction_model_status"] == "WARMING_UP"
+    assert res_tampered["conviction_trained"] is False
+    assert res_tampered["empirical_episode_count"] == 0
 
-    for i in range(105):
+    # Seed verified adjusted OHLCV for INFY so episodes 0..104 mature (+20 sessions -> up to idx 124),
+    # plus 5 immature episodes at dates[150..154] that must be excluded (< 20 sessions remaining).
+    with dist_db.write_transaction() as conn:
+        for idx_d, d in enumerate(dist_dates):
+            px_val = 100.0 * (1.003 ** idx_d)
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('INFY', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, px_val, px_val, px_val, px_val, px_val),
+            )
+    for j in range(5):
         store_teacher_trace(
             db_manager=dist_db,
             symbol="INFY",
-            user_prompt=f"Analyze INFY {i}",
-            teacher_response=f"INFY is trading at ₹1500.00 with ROE 25.0% in cycle {i} and solid free cash flow.",
+            user_prompt=f"Analyze INFY immature {j}",
+            teacher_response=f"INFY immature {j} analysis: strong balance sheet with ROE 25.0% and steady cash flow.",
             telemetry_features={
-                "current_price": 1500.0,
-                "technicals": {"ret_20d_pct": float(i % 7)},
+                "as_of_date": dist_dates[150 + j],
+                "current_price": 150.0,
+                "technicals": {"ret_20d_pct": 1.0},
                 "fundamentals": {"roe_pct": 25.0},
-                "empirical_outcome_score": 50.0 + float(i % 7),
             },
         )
+
     res_trained = dist.train()
     assert res_trained["conviction_model_status"] == "TRAINED"
     assert res_trained["conviction_trained"] is True
-    assert res_trained["empirical_episode_count"] >= 100
+    assert res_trained["empirical_episode_count"] == 105  # Immature 5 excluded!
     assert res_trained["chronological_val_mae"] is not None
 
-    # 5. Regime analogs causal invariance to future bars
+    # Verify retrieve_and_hydrate uses learned Ridge outcome affinity to re-rank equally similar templates
+    dist._cached_artifact["row_outcomes"][0] = -25.0
+    dist._cached_artifact["row_outcomes"][1] = float(
+        dist._cached_artifact["ridge"].predict([[2.0, 25.0, 25.0, 0.5, 0.0, 0.0]])[0]
+    )
+    dist._cached_artifact["templates"][0] = "LOW_AFFINITY_TEMPLATE {{SYMBOL}}"
+    dist._cached_artifact["templates"][1] = "HIGH_AFFINITY_TEMPLATE {{SYMBOL}}"
+    # Equal TF-IDF prompt similarity across rows 0 and 1 only; rows 2+ do not match
+    prompts_ranked = ["Analyze {{SYMBOL}} momentum cycle 0", "Analyze {{SYMBOL}} momentum cycle 0"] + [
+        "Completely unrelated dividend topic"
+    ] * (len(dist._cached_artifact["rows"]) - 2)
+    dist._cached_artifact["tfidf_matrix"] = dist._cached_artifact["vectorizer"].transform(prompts_ranked)
+    hydrated_ranked = dist.retrieve_and_hydrate(
+        prompt="Analyze TCS momentum cycle 0",
+        intent="DIRECT_QA",
+        symbol="TCS",
+        stock_telemetry={"current_price": 100.0, "technicals": {"ret_20d_pct": 2.0}, "fundamentals": {"roe_pct": 25.0}},
+    )
+    assert hydrated_ranked.startswith("HIGH_AFFINITY_TEMPLATE")
+
+    # 5. Regime analogs: no RELIANCE single-stock fallback when NIFTY missing + causal invariance
     ra_db = DatabaseManager(str(tmp_path / "a14_ra.db"))
     ra_dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=320)]
     rng = np.random.default_rng(14)
     ra_px = 20000.0 * np.exp(np.cumsum(rng.normal(0.0004, 0.01, size=len(ra_dates))))
+    with ra_db.write_transaction() as conn:
+        for d, p in zip(ra_dates[:280], ra_px[:280]):
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, adj_close, volume,
+                    price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training,
+                    is_eligible_for_backtest, source, provenance_class, data_status
+                ) VALUES ('RELIANCE', ?, 'EQ', ?, ?, ?, ?, ?, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')
+                """,
+                (d, float(p), float(p), float(p), float(p), float(p)),
+            )
+    # Must NOT fall back to RELIANCE when NIFTY 50 is absent
+    rep_no_bench = PITMarketRegimeAnalogEngine(db=ra_db).find_analogs(ra_dates[279])
+    assert rep_no_bench.matches == []
+    assert rep_no_bench.regime_bias == "INSUFFICIENT_HISTORY"
+
     with ra_db.write_transaction() as conn:
         for d, p in zip(ra_dates[:280], ra_px[:280]):
             conn.execute(
@@ -4631,6 +4712,7 @@ def test_workstream_a14_regime_analogs_no_fabricated_cold_start(tmp_path):
             )
     as_of_d = ra_dates[279]
     rep_before = PITMarketRegimeAnalogEngine(db=ra_db).find_analogs(as_of_d)
+    assert len(rep_before.matches) > 0
     with ra_db.write_transaction() as conn:
         for d in ra_dates[280:]:
             conn.execute(

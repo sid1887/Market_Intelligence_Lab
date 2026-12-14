@@ -29,12 +29,16 @@ class QuantMCPBridge:
     def get_stock_fundamentals(self, symbol: str) -> Dict[str, Any]:
         """Queries SQLite for live price, technical factors, SMAs, non-null ROE, D/E, OPM, and P/E."""
         sym = symbol.strip().upper()
+        from src.data.price_policy import sql_verified_live_analytics_filter
+        live_filter = sql_verified_live_analytics_filter()
         with self.db.get_connection() as conn:
-            # 1. Absolute latest settled price from ohlcv_daily (truth source)
-            latest_ohlcv = conn.execute("""
-                SELECT close, trading_date
+            # 1. Absolute latest settled price from ohlcv_daily (canonical verified truth source)
+            latest_ohlcv = conn.execute(f"""
+                SELECT COALESCE(NULLIF(adj_close, 0), close) AS close, trading_date
                 FROM ohlcv_daily
                 WHERE symbol = ? AND (series = 'EQ' OR series IS NULL OR series = '')
+                  AND {live_filter}
+                  AND close IS NOT NULL AND close > 0
                 ORDER BY trading_date DESC, retrieval_timestamp DESC
                 LIMIT 1
             """, (sym,)).fetchone()
@@ -138,11 +142,13 @@ class QuantMCPBridge:
         and worst/best single-day moves across last 750 daily bars (~3 years).
         """
         sym = symbol.strip().upper()
+        from src.data.price_policy import sql_verified_live_analytics_filter
+        live_filter = sql_verified_live_analytics_filter()
         with self.db.get_connection() as conn:
             # Query recent 850 bars (~3 years with safety margin for deduplication) to conserve RAM.
-            # Use corporate-action-adjusted prices (COALESCE(adj_close, close)) so splits/bonuses
-            # never fabricate artificial crashes or drawdowns.
-            df = pd.read_sql_query("""
+            # Enforce canonical verified-data filter + corporate-action-adjusted prices so synthetic,
+            # quarantined, or unadjusted split bars never fabricate artificial crashes or drawdowns.
+            df = pd.read_sql_query(f"""
                 SELECT
                     trading_date,
                     CASE WHEN close > 0 AND adj_close IS NOT NULL AND adj_close > 0
@@ -157,7 +163,7 @@ class QuantMCPBridge:
                     SELECT trading_date, open, high, low, close, adj_close, volume, retrieval_timestamp
                     FROM ohlcv_daily
                     WHERE symbol = ? AND (series = 'EQ' OR series IS NULL OR series = '')
-                      AND COALESCE(is_synthetic, 0) = 0
+                      AND {live_filter}
                       AND close IS NOT NULL AND close > 0
                     ORDER BY trading_date DESC, retrieval_timestamp DESC
                     LIMIT 850

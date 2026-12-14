@@ -174,9 +174,8 @@ def store_teacher_trace(
         "ml_20d_bps": float(fc_20.get("expected_excess_bps", 0.0) or 0.0),
         "price_above_sma200": 1.0 if tech.get("price_above_sma200") else 0.0,
     }
-    for ok_key in ("empirical_outcome_score", "realized_20d_return_pct", "outcome_return_pct", "matured_outcome_score"):
-        if data.get(ok_key) is not None:
-            features[ok_key] = float(data[ok_key])
+    if data.get("as_of_date"):
+        features["as_of_date"] = str(data["as_of_date"])[:10]
     features_json = json.dumps(features)
     created_at = datetime.now(timezone.utc).isoformat()
 
@@ -267,7 +266,7 @@ class CopilotKnowledgeDistiller:
         with self.db.get_connection() as conn:
             cur = conn.execute(
                 """
-                SELECT id, intent, abstracted_prompt, abstracted_template,
+                SELECT id, intent, symbol, created_at, abstracted_prompt, abstracted_template,
                        telemetry_features_json, tokens_total
                 FROM copilot_distillation_corpus
                 ORDER BY id DESC LIMIT 2000
@@ -286,21 +285,87 @@ class CopilotKnowledgeDistiller:
         vectorizer = TfidfVectorizer(ngram_range=(1, 2), max_features=2500, min_df=1)
         tfidf_matrix = vectorizer.fit_transform(prompts)
 
-        # 2. Calibrate Ridge regression strictly on resolved, matured empirical outcomes
-        # (never synthetic heuristic targets). Enforce >= 100 empirical episodes + chronological validation.
+        # 2. Ground Ridge regression strictly in verified, matured empirical 20-session outcomes
+        # linked via symbol + decision_date -> verified adjusted OHLCV + canonical calendar.
+        # Never trust unverified score fields from telemetry_features_json.
+        from src.data.price_policy import sql_verified_live_analytics_filter
+        from src.quant.calendar import is_trading_session
+
         MIN_EMPIRICAL_EPISODES = 100
+        HORIZON_SESSIONS = 20
+        live_filter = sql_verified_live_analytics_filter()
+
+        symbol_series_cache: Dict[str, Tuple[List[str], List[float]]] = {}
         X_emp: List[List[float]] = []
         y_emp: List[float] = []
-        for r in reversed(rows):  # chronological order (oldest -> newest)
-            try:
-                feats = json.loads(r.get("telemetry_features_json") or "{}")
-                emp_outcome = None
-                for k in ("empirical_outcome_score", "realized_20d_return_pct", "outcome_return_pct", "matured_outcome_score"):
-                    if feats.get(k) is not None:
-                        emp_outcome = float(feats[k])
-                        break
-                if emp_outcome is None or not np.isfinite(emp_outcome):
+        row_outcomes: List[Optional[float]] = [None] * len(rows)
+
+        with self.db.get_connection() as conn:
+            for idx_r in range(len(rows) - 1, -1, -1):  # chronological order (oldest -> newest)
+                r = rows[idx_r]
+                try:
+                    feats = json.loads(r.get("telemetry_features_json") or "{}")
+                except Exception:
                     continue
+
+                sym = str(r.get("symbol") or feats.get("symbol") or "").strip().upper()
+                if not sym or sym in ("NIFTY 50", "NIFTY50", "NIFTY"):
+                    continue
+
+                raw_dt = str(feats.get("as_of_date") or r.get("created_at") or "")[:10]
+                if len(raw_dt) != 10:
+                    continue
+
+                if sym not in symbol_series_cache:
+                    px_rows = conn.execute(
+                        f"""
+                        SELECT trading_date, COALESCE(NULLIF(adj_close, 0), close) AS adj_px
+                        FROM ohlcv_daily
+                        WHERE symbol = ? AND (series = 'EQ' OR series IS NULL OR series = '')
+                          AND {live_filter}
+                          AND close IS NOT NULL AND close > 0
+                        ORDER BY trading_date ASC, retrieval_timestamp ASC
+                        """,
+                        (sym,),
+                    ).fetchall()
+                    dedup_dates: List[str] = []
+                    dedup_px: List[float] = []
+                    seen_d: Dict[str, int] = {}
+                    for pr in px_rows:
+                        d_s = str(pr[0])
+                        px_v = float(pr[1]) if pr[1] is not None else float("nan")
+                        if not np.isfinite(px_v) or px_v <= 0:
+                            continue
+                        if d_s in seen_d:
+                            dedup_px[seen_d[d_s]] = px_v
+                        else:
+                            seen_d[d_s] = len(dedup_dates)
+                            dedup_dates.append(d_s)
+                            dedup_px.append(px_v)
+                    symbol_series_cache[sym] = (dedup_dates, dedup_px)
+
+                s_dates, s_px = symbol_series_cache[sym]
+                if not s_dates:
+                    continue
+
+                # Find entry session >= raw_dt (and verify both entry & exit are canonical sessions)
+                import bisect
+                entry_pos = bisect.bisect_left(s_dates, raw_dt)
+                exit_pos = entry_pos + HORIZON_SESSIONS
+                if entry_pos >= len(s_dates) or exit_pos >= len(s_dates):
+                    continue  # Unresolved or immature (< 20 trading sessions)
+
+                entry_d, exit_d = s_dates[entry_pos], s_dates[exit_pos]
+                ok_in, _ = is_trading_session(entry_d)
+                ok_out, _ = is_trading_session(exit_d)
+                if not (ok_in and ok_out):
+                    continue
+
+                entry_p, exit_p = s_px[entry_pos], s_px[exit_pos]
+                if entry_p <= 0 or exit_p <= 0 or not (np.isfinite(entry_p) and np.isfinite(exit_p)):
+                    continue
+
+                realized_20d_ret_pct = ((exit_p / entry_p) - 1.0) * 100.0
                 vec = [
                     float(feats.get("ret_20d_pct", 0.0) or 0.0),
                     float(feats.get("roe_pct", 15.0) or 15.0),
@@ -310,9 +375,8 @@ class CopilotKnowledgeDistiller:
                     float(feats.get("price_above_sma200", 0.0) or 0.0),
                 ]
                 X_emp.append(vec)
-                y_emp.append(emp_outcome)
-            except Exception:
-                continue
+                y_emp.append(realized_20d_ret_pct)
+                row_outcomes[idx_r] = round(realized_20d_ret_pct, 4)
 
         ridge = None
         conviction_trained = False
@@ -338,6 +402,7 @@ class CopilotKnowledgeDistiller:
             "tfidf_matrix": tfidf_matrix,
             "templates": templates,
             "rows": rows,
+            "row_outcomes": row_outcomes,
             "ridge": ridge,
             "conviction_model_status": conviction_status,
         }
@@ -411,13 +476,46 @@ class CopilotKnowledgeDistiller:
         if best_score < min_similarity:
             return None
 
-        # Prefer matching intent when possible
-        candidate_template = templates[best_idx]
-        for idx in np.argsort(-sims)[:5]:
-            if rows[idx].get("intent") == intent and sims[idx] >= min_similarity:
-                candidate_template = templates[idx]
-                best_score = float(sims[idx])
-                break
+        # Prefer matching intent when possible, and when the empirical Ridge conviction model
+        # is TRAINED (>= 100 matured episodes), re-rank eligible TF-IDF candidates by
+        # outcome-calibrated affinity so learned empirical outcomes actively guide selection.
+        ridge = artifact.get("ridge")
+        row_outcomes: List[Optional[float]] = artifact.get("row_outcomes") or [None] * len(rows)
+        pred_outcome: Optional[float] = None
+        if ridge is not None and artifact.get("conviction_model_status") == "TRAINED":
+            tech = data.get("technicals", {})
+            fund = data.get("fundamentals", {})
+            fc_20 = (data.get("ml_forecast") or {}).get("forecasts", {}).get("20D", {})
+            live_vec = np.array([[
+                float(tech.get("ret_20d_pct", 0.0) or 0.0),
+                float(fund.get("roe_pct", 15.0) or 15.0),
+                float(fund.get("ttm_pe", 25.0) or 25.0),
+                float(fund.get("debt_to_equity", 0.5) or 0.5),
+                float(fc_20.get("expected_excess_bps", 0.0) or 0.0),
+                1.0 if tech.get("price_above_sma200") else 0.0,
+            ]], dtype=np.float64)
+            try:
+                pred_outcome = float(ridge.predict(live_vec)[0])
+            except Exception:
+                pred_outcome = None
+
+        eligible_indices = [int(i) for i in np.argsort(-sims)[:10] if float(sims[i]) >= min_similarity]
+        if eligible_indices:
+            def _rank_key(idx: int) -> Tuple[int, float]:
+                intent_match = 1 if rows[idx].get("intent") == intent else 0
+                sim_val = float(sims[idx])
+                if pred_outcome is not None and row_outcomes[idx] is not None:
+                    outcome_affinity = float(np.exp(-abs(pred_outcome - float(row_outcomes[idx])) / 10.0))
+                    combined = 0.65 * sim_val + 0.35 * outcome_affinity
+                else:
+                    combined = sim_val
+                return (intent_match, combined)
+
+            chosen_idx = max(eligible_indices, key=_rank_key)
+            candidate_template = templates[chosen_idx]
+            best_score = float(sims[chosen_idx])
+        else:
+            candidate_template = templates[best_idx]
 
         # Hydrate all slots with live target data
         hydrated = self._hydrate_template(candidate_template, symbol, data)

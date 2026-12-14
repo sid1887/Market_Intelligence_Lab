@@ -73,35 +73,38 @@ class PITMarketRegimeAnalogEngine:
         self,
         as_of_date: str
     ) -> pd.DataFrame:
-        """Loads historical daily closes for benchmark symbol strictly <= as_of_date."""
+        """
+        Loads canonical historical daily closes for benchmark symbol strictly <= as_of_date.
+        Never falls back to a single stock (e.g. RELIANCE); returns empty DataFrame when
+        canonical benchmark history is absent so callers fail closed as INSUFFICIENT_HISTORY.
+        """
+        from src.data.price_policy import sql_verified_live_analytics_filter
+
+        live_filter = sql_verified_live_analytics_filter()
         with self.db.get_connection() as conn:
             # 1. Check index_daily first (official NIFTY 50 PRI time-series)
             df = pd.read_sql_query("""
                 SELECT trading_date, open, high, low, close, volume
                 FROM index_daily
-                WHERE index_name IN (?, 'NIFTY 50', 'NIFTY50', 'NIFTY') AND index_type = 'PRI' AND trading_date <= ?
+                WHERE index_name IN (?, 'NIFTY 50', 'NIFTY50', 'NIFTY')
+                  AND index_type = 'PRI'
+                  AND trading_date <= ?
+                  AND close IS NOT NULL AND close > 0
                 ORDER BY trading_date ASC
             """, conn, params=(self.benchmark_symbol, as_of_date))
 
         if df.empty:
             with self.db.get_connection() as conn:
-                # 2. Check ohlcv_daily benchmark symbols
-                df = pd.read_sql_query("""
-                    SELECT trading_date, open, high, low, close, volume
+                # 2. Check verified ohlcv_daily benchmark symbols only (never single-stock fallback)
+                df = pd.read_sql_query(f"""
+                    SELECT trading_date, open, high, low, COALESCE(NULLIF(adj_close, 0), close) AS close, volume
                     FROM ohlcv_daily
-                    WHERE symbol IN (?, 'NIFTY', 'NIFTY50', '^NSEI') AND trading_date <= ?
+                    WHERE symbol IN (?, 'NIFTY', 'NIFTY50', '^NSEI')
+                      AND trading_date <= ?
+                      AND {live_filter}
+                      AND close IS NOT NULL AND close > 0
                     ORDER BY trading_date ASC
                 """, conn, params=(self.benchmark_symbol, as_of_date))
-
-        if df.empty:
-            # 3. Fallback to liquid bellwether proxy without heavy table scans
-            with self.db.get_connection() as conn:
-                df = pd.read_sql_query("""
-                    SELECT trading_date, open, high, low, close, volume
-                    FROM ohlcv_daily
-                    WHERE symbol = 'RELIANCE' AND trading_date <= ?
-                    ORDER BY trading_date ASC
-                """, conn, params=(as_of_date,))
 
         return df
 
@@ -126,7 +129,7 @@ class PITMarketRegimeAnalogEngine:
 
         data = df.sort_values("trading_date").reset_index(drop=True).copy()
         c = data["close"]
-        v = data["volume"] if "volume" in data.columns else pd.Series(1.0, index=data.index)
+        v = pd.to_numeric(data["volume"], errors="coerce").fillna(1.0) if "volume" in data.columns else pd.Series(1.0, index=data.index)
 
         # Returns
         data["ret_1d"] = c.pct_change()
