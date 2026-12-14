@@ -76,7 +76,17 @@ def test_internal_sync_news_field_mapping_and_push(monkeypatch):
     are properly mapped in /api/v1/internal/sync and trigger push alerts for BSE filings and watchlist assets.
     """
     from unittest.mock import patch
+    from src.api.main import db_manager
     monkeypatch.setenv("INTERNAL_SYNC_TOKEN", "test-secret-token")
+
+    with db_manager.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO securities_master (
+                symbol, company_name, isin, industry, sector, macro_sector, is_active, is_nifty50, updated_at
+            ) VALUES ('INFY', 'Infosys Ltd', 'INE009A01021', 'Software', 'Information Technology', 'Technology', 1, 1, '2026-11-18T00:00:00Z')
+            """
+        )
 
     test_payload = {
         "news_articles": [

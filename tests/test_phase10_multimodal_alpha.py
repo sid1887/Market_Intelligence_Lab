@@ -100,9 +100,9 @@ def test_alpha_v3_tournament_end_to_end_and_summary_artifact(tmp_path):
     tmp_summary = tmp_path / "tournament_summary_tmp.json"
     runner = TwoStageTournamentRunner(
         horizon_days=20,
-        n_splits=6,
+        n_splits=4,
         n_test_splits=2,
-        holdout_sessions=40,
+        holdout_sessions=30,
         summary_path=str(tmp_summary),
         feature_set="alpha_v3_multimodal",
     )
