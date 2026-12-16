@@ -284,3 +284,120 @@ def test_c07_stock_history_sparse_and_zero_bar_nonblocking(tmp_path):
             assert r_unk.status_code == 404
     finally:
         app.dependency_overrides.clear()
+
+
+def test_c07_history_and_status_verified_contract(tmp_path):
+    """C-07 integration: /status and /history agree on verified readiness vs quarantined-only, FAILED, and unknown symbols."""
+    import sqlite3
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    import src.api.routes_market as routes_market
+    import src.api.utils as api_utils
+    from src.api.main import app
+    from src.storage.database import DatabaseManager
+
+    db_path = str(tmp_path / "c07_status_contract.db")
+    db = DatabaseManager(db_path)
+    with db.write_transaction() as conn:
+        for sym, isin in (("VERIFCO", "INE073A01014"), ("QUARCO", "INE074A01012")):
+            conn.execute(
+                """
+                INSERT INTO securities_master (
+                    symbol, company_name, isin, industry, sector, macro_sector, is_active, is_nifty50, updated_at
+                ) VALUES (?, ?, ?, 'Software', 'IT', 'Tech', 1, 0, '2026-12-11T00:00:00Z')
+                """,
+                (sym, f"{sym} Ltd", isin),
+            )
+        # VERIFCO has 1 verified bar
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp,
+                data_status, provenance_class, price_basis, is_synthetic, is_eligible_for_live_analytics,
+                is_eligible_for_backtest, is_eligible_for_training
+            ) VALUES ('VERIFCO', '2026-12-11', 'EQ', 100.0, 105.0, 99.0, 104.0, 10000, 'NSE_BHAVCOPY_ARCHIVE',
+                      '2026-12-11T16:00:00Z', 'final_settled', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 0, 1, 1, 1)
+            """
+        )
+        # QUARCO has ONLY synthetic / vendor-adjusted rows
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp,
+                data_status, provenance_class, price_basis, is_synthetic, is_eligible_for_live_analytics,
+                is_eligible_for_backtest, is_eligible_for_training
+            ) VALUES ('QUARCO', '2026-12-11', 'EQ', 500.0, 510.0, 490.0, 505.0, 100, 'yfinance',
+                      '2026-12-11T16:00:00Z', 'provisional', 'VENDOR_SECONDARY', 'VENDOR_ADJUSTED', 1, 0, 0, 0)
+            """
+        )
+
+    def _conn_override():
+        c = sqlite3.connect(db_path, check_same_thread=False)
+        c.row_factory = sqlite3.Row
+        try:
+            yield c
+        finally:
+            c.close()
+
+    saved_jobs = dict(routes_market._INGESTION_STATE)
+    routes_market._INGESTION_STATE.clear()
+    app.dependency_overrides[api_utils.get_db_connection] = _conn_override
+    try:
+        with patch.object(routes_market, "DATABASE_PATH", db_path), \
+             patch.object(routes_market, "sync_yfinance_history_for_symbol", return_value=[]), \
+             patch.object(routes_market, "run_dynamic_ingestion", return_value=None), \
+             patch.object(routes_market.SymbolResolver, "resolve_symbol", side_effect=ValueError("unknown")):
+            client = TestClient(app)
+
+            # 1. Verified history available -> /status READY + verified_history_ready=True, /history 200
+            st_verif = client.get("/api/v1/stocks/VERIFCO/status")
+            assert st_verif.status_code == 200
+            sv = st_verif.json()
+            assert sv["status"] == "READY"
+            assert sv["verified_history_ready"] is True
+            assert sv["verified_ohlcv_count"] == 1
+            assert sv["quarantined_only"] is False
+            r_verif = client.get("/api/v1/stocks/VERIFCO/history")
+            assert r_verif.status_code == 200 and len(r_verif.json()) == 1
+
+            # 2. Ingestion completed (_active_jobs READY) but ONLY quarantined rows exist -> NO_VERIFIED_HISTORY
+            routes_market._INGESTION_STATE["QUARCO"] = {
+                "status": "READY",
+                "symbol": "QUARCO",
+                "progress_pct": 100,
+                "step": "READY",
+            }
+            st_quar = client.get("/api/v1/stocks/QUARCO/status")
+            assert st_quar.status_code == 200
+            sq = st_quar.json()
+            assert sq["status"] == "NO_VERIFIED_HISTORY"
+            assert sq["verified_history_ready"] is False
+            assert sq["quarantined_only"] is True
+            assert sq["ingestion_completed"] is True
+            r_quar = client.get("/api/v1/stocks/QUARCO/history")
+            assert r_quar.status_code == 202
+            assert r_quar.json()["status"] == "INGESTING"
+
+            # 3. Ingestion failed -> /status FAILED
+            routes_market._INGESTION_STATE["FAILCO"] = {
+                "status": "FAILED",
+                "symbol": "FAILCO",
+                "progress_pct": 40,
+                "step": "FAILED",
+                "detail": "Upstream vendor timeout",
+            }
+            st_fail = client.get("/api/v1/stocks/FAILCO/status")
+            assert st_fail.status_code == 200
+            assert st_fail.json()["status"] == "FAILED"
+            assert st_fail.json()["verified_history_ready"] is False
+
+            # 4. Truly unknown symbol -> /status NOT_STARTED, /history 404
+            st_unk = client.get("/api/v1/stocks/NOPE999/status")
+            assert st_unk.status_code == 200
+            assert st_unk.json()["status"] == "NOT_STARTED"
+            assert st_unk.json()["verified_history_ready"] is False
+            assert client.get("/api/v1/stocks/NOPE999/history").status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+        routes_market._INGESTION_STATE.clear()
+        routes_market._INGESTION_STATE.update(saved_jobs)

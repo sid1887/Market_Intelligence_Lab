@@ -813,10 +813,15 @@ export type StockHistoryResult<TCandle = unknown> =
 
 export interface StockIngestionStatus {
   symbol: string;
-  status: "READY" | "INGESTING" | "FAILED" | "NOT_FOUND" | string;
+  status: "READY" | "INGESTING" | "FAILED" | "NO_VERIFIED_HISTORY" | "NOT_STARTED" | "NOT_FOUND" | string;
   progress_pct?: number;
   step?: string;
   detail?: string;
+  verified_history_ready?: boolean;
+  verified_ohlcv_count?: number;
+  raw_ohlcv_count?: number;
+  quarantined_only?: boolean;
+  ingestion_completed?: boolean;
 }
 
 export async function fetchStockHistory<TCandle = unknown>(

@@ -335,4 +335,45 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     expect(statusHits).toBe(0);
     expect(pageErrors).toEqual([]);
   });
+
+  test("stops polling and shows unavailable state when ingestion completes without verified candles (C-07)", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+    let historyCalls = 0;
+    let statusCalls = 0;
+
+    await page.route("**/api/v1/stocks/QUAR202/memo**", (r) =>
+      r.fulfill({ status: 404, json: { detail: "Memo unavailable" } })
+    );
+    await page.route("**/api/v1/stocks/QUAR202/history**", (r) => {
+      historyCalls += 1;
+      return r.fulfill({
+        status: 202,
+        json: { status: "INGESTING", symbol: "QUAR202", message: "Ingesting exchange price history..." },
+      });
+    });
+    await page.route("**/api/v1/stocks/QUAR202/status**", (r) => {
+      statusCalls += 1;
+      return r.fulfill({
+        status: 200,
+        json: {
+          symbol: "QUAR202",
+          status: "NO_VERIFIED_HISTORY",
+          verified_history_ready: false,
+          quarantined_only: true,
+          ingestion_completed: true,
+          detail: "Verified history unavailable (quarantined rows only).",
+        },
+      });
+    });
+
+    await page.goto("/?quickInspect=QUAR202");
+    await expect(page.getByText(/Verified history unavailable/i)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole("button", { name: /Retry History/i })).toBeVisible();
+    expect(statusCalls).toBe(1);
+    expect(historyCalls).toBe(1);
+    expect(pageErrors).toEqual([]);
+  });
 });

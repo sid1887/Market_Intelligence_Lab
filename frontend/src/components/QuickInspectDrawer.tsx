@@ -68,6 +68,7 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
   const [candles, setCandles] = useState<Candle[]>([]);
   const [historyIngesting, setHistoryIngesting] = useState<HistoryIngestionPending | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -77,6 +78,10 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
     let isMounted = true;
     const controller = new AbortController();
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const pollStartedAt = Date.now();
+    const MAX_POLL_ELAPSED_MS = 60_000;
+    const INITIAL_POLL_DELAY_MS = 1_000;
+    const MAX_POLL_DELAY_MS = 4_000;
 
     setLoading(true);
     setError(null);
@@ -85,12 +90,12 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
     setHistoryIngesting(null);
     setHistoryError(null);
 
-    const scheduleStatusPoll = (sym: string, attempt: number, hasMemo: boolean) => {
-      const MAX_POLLS = 12;
-      if (!isMounted || controller.signal.aborted || attempt >= MAX_POLLS) {
-        if (isMounted && attempt >= MAX_POLLS) {
+    const scheduleStatusPoll = (sym: string, delayMs: number, hasMemo: boolean) => {
+      const elapsedMs = Date.now() - pollStartedAt;
+      if (!isMounted || controller.signal.aborted || elapsedMs >= MAX_POLL_ELAPSED_MS) {
+        if (isMounted && elapsedMs >= MAX_POLL_ELAPSED_MS) {
           setHistoryIngesting(null);
-          setHistoryError("Price history ingestion timed out. Please retry.");
+          setHistoryError("Ingestion is taking longer than expected (60s limit reached). Please retry.");
         }
         return;
       }
@@ -100,6 +105,12 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
         try {
           const st = await fetchStockIngestionStatus(sym, controller.signal);
           if (!isMounted || controller.signal.aborted) return;
+
+          if (st.status === "NO_VERIFIED_HISTORY" || (st.status === "READY" && st.verified_history_ready === false)) {
+            setHistoryIngesting(null);
+            setHistoryError(st.detail || "Verified history unavailable for this symbol.");
+            return;
+          }
 
           if (st.status === "READY") {
             const refreshed = await fetchStockHistory<Candle>(sym, 30, {
@@ -124,27 +135,41 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
               }
               return;
             }
-          } else if (st.status === "FAILED" || st.status === "NOT_FOUND") {
+            // Ingestion finished, but /history still returned 202 (no verified candles available)
             setHistoryIngesting(null);
-            setHistoryError(st.detail || `Price history unavailable (${st.status})`);
+            setHistoryError("Verified history unavailable: ingestion completed without eligible exchange candles.");
             return;
-          } else {
-            setHistoryIngesting((prev) => ({
-              status: "INGESTING",
-              symbol: sym,
-              message: st.detail || prev?.message || "Ingesting exchange price history...",
-              progress_pct: st.progress_pct ?? prev?.progress_pct,
-              step: st.step ?? prev?.step,
-            }));
           }
-          scheduleStatusPoll(sym, attempt + 1, hasMemo);
+
+          if (st.status === "FAILED") {
+            setHistoryIngesting(null);
+            setHistoryError(st.detail || "Price history ingestion failed.");
+            return;
+          }
+
+          if (st.status === "NOT_FOUND") {
+            setHistoryIngesting(null);
+            setHistoryError(st.detail || "Symbol not found on NSE cash segment.");
+            return;
+          }
+
+          setHistoryIngesting((prev) => ({
+            status: "INGESTING",
+            symbol: sym,
+            message: st.detail || prev?.message || "Ingesting exchange price history...",
+            progress_pct: st.progress_pct ?? prev?.progress_pct,
+            step: st.step ?? prev?.step,
+          }));
+
+          const nextDelay = Math.min(MAX_POLL_DELAY_MS, Math.round(delayMs * 1.5));
+          scheduleStatusPoll(sym, nextDelay, hasMemo);
         } catch (pollErr: unknown) {
           if (pollErr instanceof Error && pollErr.name === "AbortError") return;
           if (!isMounted) return;
           setHistoryIngesting(null);
           setHistoryError(pollErr instanceof Error ? pollErr.message : "Failed to poll ingestion status");
         }
-      }, 450);
+      }, delayMs);
     };
 
     const fetchData = async () => {
@@ -174,7 +199,7 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
             setCandles([]);
             setHistoryIngesting(histResult.value.info);
             hasData = true;
-            scheduleStatusPoll(symbol, 0, hasMemo);
+            scheduleStatusPoll(symbol, INITIAL_POLL_DELAY_MS, hasMemo);
           }
         }
 
@@ -212,7 +237,7 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
       if (pollTimer) clearTimeout(pollTimer);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [symbol, onClose]);
+  }, [symbol, onClose, retryNonce]);
 
   // SVG Mini Candlestick geometry
   const chartGeometry = useMemo(() => {
@@ -334,7 +359,7 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
               <AlertTriangle className="w-4 h-4 mb-1 text-rose-400" />
               <span>{error}</span>
             </div>
-          ) : (memo || historyIngesting || candles.length > 0) ? (
+          ) : (memo || historyIngesting || historyError || candles.length > 0) ? (
             <>
               {/* Verdict Card & Radial Gauge */}
               {memo && (
@@ -371,13 +396,25 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
                 </div>
 
                 {historyIngesting ? (
-                  <div className="h-28 flex flex-col items-center justify-center space-y-2 text-xs text-cyan-300 font-mono">
+                  <div className="h-28 flex flex-col items-center justify-center space-y-1.5 text-xs text-cyan-300 font-mono text-center px-3">
                     <Loader2 className="w-5 h-5 animate-spin text-cyan-400" />
                     <span>{historyIngesting.message || "Ingesting exchange price history..."}</span>
+                    {(historyIngesting.progress_pct !== undefined || historyIngesting.step) && (
+                      <span className="text-[10px] text-slate-400 tabular-nums">
+                        {historyIngesting.step ?? "INGESTING"} · {historyIngesting.progress_pct ?? 0}%
+                      </span>
+                    )}
                   </div>
                 ) : historyError ? (
-                  <div className="h-28 flex items-center justify-center text-xs text-rose-300 font-mono">
-                    {historyError}
+                  <div className="h-28 flex flex-col items-center justify-center space-y-2 text-xs text-rose-300 font-mono text-center px-3">
+                    <span>{historyError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setRetryNonce((n) => n + 1)}
+                      className="px-2.5 py-1 rounded border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-[11px] text-rose-200 transition-colors"
+                    >
+                      Retry History
+                    </button>
                   </div>
                 ) : chartGeometry ? (
                   <div className="w-full overflow-hidden flex justify-center pt-1">

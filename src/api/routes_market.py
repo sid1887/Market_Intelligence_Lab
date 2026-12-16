@@ -258,41 +258,94 @@ def get_stock_status(
     Never returns 404 for unknown or unseeded stocks.
     """
     sym = symbol.upper().strip()
+    cur = conn.cursor()
+    cur.execute(
+        f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}",
+        (sym,),
+    )
+    verified_ohlcv_count = int(cur.fetchone()[0] or 0)
+    cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ?", (sym,))
+    raw_ohlcv_count = int(cur.fetchone()[0] or 0)
+    quarantined_only = verified_ohlcv_count == 0 and raw_ohlcv_count > 0
 
     # 1. Check if currently in active ingestion jobs
     active_jobs = getattr(DynamicIngestionManager, "_active_jobs", _INGESTION_STATE)
     if sym in active_jobs:
-        job = active_jobs[sym]
+        job = dict(active_jobs[sym])
         status = job.get("status")
-        if status in ("INGESTING", "FAILED"):
-            return sanitize_for_json(job)
-        elif status == "READY":
+        if status == "READY":
+            if verified_ohlcv_count > 0:
+                job.update({
+                    "verified_history_ready": True,
+                    "verified_ohlcv_count": verified_ohlcv_count,
+                    "raw_ohlcv_count": raw_ohlcv_count,
+                    "quarantined_only": False,
+                    "ingestion_completed": True,
+                })
+                return sanitize_for_json(job)
+            return sanitize_for_json({
+                **job,
+                "status": "NO_VERIFIED_HISTORY",
+                "step": "NO_VERIFIED_HISTORY",
+                "progress_pct": 100,
+                "verified_history_ready": False,
+                "verified_ohlcv_count": 0,
+                "raw_ohlcv_count": raw_ohlcv_count,
+                "quarantined_only": quarantined_only,
+                "ingestion_completed": True,
+                "detail": (
+                    f"Ingestion completed, but no verified exchange history is available "
+                    f"({raw_ohlcv_count} quarantined/unverified rows)."
+                    if quarantined_only
+                    else "Ingestion completed, but no verified exchange history was returned."
+                ),
+            })
+        if status in ("INGESTING", "FAILED", "NO_VERIFIED_HISTORY"):
+            job.update({
+                "verified_history_ready": verified_ohlcv_count > 0,
+                "verified_ohlcv_count": verified_ohlcv_count,
+                "raw_ohlcv_count": raw_ohlcv_count,
+                "quarantined_only": quarantined_only,
+                "ingestion_completed": status in ("FAILED", "NO_VERIFIED_HISTORY"),
+            })
             return sanitize_for_json(job)
 
-    # 2. Check if the symbol already exists in securities_master with populated OHLCV
-    cur = conn.cursor()
+    # 2. Check if the symbol already exists in securities_master / watchlists with verified OHLCV
     cur.execute("SELECT 1 FROM securities_master WHERE symbol = ?", (sym,))
     in_sec = cur.fetchone() is not None
     if not in_sec:
         cur.execute("SELECT 1 FROM user_watchlists WHERE symbol = ?", (sym,))
         in_sec = cur.fetchone() is not None
 
-    cur.execute(f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}", (sym,))
-    ohlcv_count = cur.fetchone()[0]
-    if ohlcv_count == 0:
-        cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ?", (sym,))
-        ohlcv_count = cur.fetchone()[0]
-
     cur.execute("SELECT COUNT(*) FROM quant_factors_daily WHERE symbol = ?", (sym,))
-    factor_count = cur.fetchone()[0]
+    factor_count = int(cur.fetchone()[0] or 0)
 
-    if in_sec and ohlcv_count > 0:
+    if in_sec and verified_ohlcv_count > 0:
         return sanitize_for_json({
             "status": "READY",
             "symbol": sym,
             "progress_pct": 100,
             "step": "READY",
-            "detail": f"Data fully populated ({ohlcv_count} bars, {factor_count} factors)."
+            "verified_history_ready": True,
+            "verified_ohlcv_count": verified_ohlcv_count,
+            "raw_ohlcv_count": raw_ohlcv_count,
+            "quarantined_only": False,
+            "ingestion_completed": True,
+            "detail": f"Data fully populated ({verified_ohlcv_count} verified bars, {factor_count} factors)."
+        })
+
+    if in_sec and quarantined_only:
+        return sanitize_for_json({
+            "status": "NO_VERIFIED_HISTORY",
+            "symbol": sym,
+            "progress_pct": 100,
+            "step": "NO_VERIFIED_HISTORY",
+            "verified_history_ready": False,
+            "verified_ohlcv_count": 0,
+            "raw_ohlcv_count": raw_ohlcv_count,
+            "quarantined_only": True,
+            "ingestion_completed": True,
+            "detail": f"Verified history unavailable ({raw_ohlcv_count} quarantined/unverified rows only)."
         })
 
     # 3. If symbol is unknown and not in active ingestion, return NOT_STARTED
@@ -301,6 +354,11 @@ def get_stock_status(
         "symbol": sym,
         "progress_pct": 0,
         "step": "NOT_STARTED",
+        "verified_history_ready": False,
+        "verified_ohlcv_count": verified_ohlcv_count,
+        "raw_ohlcv_count": raw_ohlcv_count,
+        "quarantined_only": False,
+        "ingestion_completed": False,
         "detail": f"Symbol '{sym}' is not queued for ingestion."
     })
 
@@ -337,7 +395,7 @@ async def stream_stock_ingestion_status(
                     last_pct = pct
                     yield f"event: status\ndata: {json.dumps(job)}\n\n"
 
-                if st in ("READY", "FAILED"):
+                if st in ("READY", "FAILED", "NO_VERIFIED_HISTORY"):
                     break
             else:
                 cur = conn.cursor()
