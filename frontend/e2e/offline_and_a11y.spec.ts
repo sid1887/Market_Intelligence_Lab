@@ -402,14 +402,30 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     await page.waitForLoadState("networkidle");
 
     if (isMobile) {
+      const lenBefore = await page.evaluate(() => window.history.length);
+
       // Click INFY row in screener to open Mobile Inspector via UI
       await page.getByText("INFY").first().click();
       await expect(page.getByRole("button", { name: "Back to Screener" })).toBeVisible();
+      const lenAfterOpen = await page.evaluate(() => window.history.length);
+      expect(lenAfterOpen).toBe(lenBefore + 1);
 
       // Browser Back closes Mobile Inspector without leaving cockpit
       await page.goBack();
       await expect(page.getByRole("button", { name: "Back to Screener" })).toBeHidden();
       await expect(page).toHaveURL(/\/(\?.*)?$/);
+      expect(await page.evaluate(() => window.history.length)).toBe(lenAfterOpen);
+
+      // Browser Forward reopens Mobile Inspector for the same symbol without duplicate history entries
+      await page.goForward();
+      await expect(page.getByRole("button", { name: "Back to Screener" })).toBeVisible();
+      await expect(page.getByText("INFY").locator("visible=true").first()).toBeVisible();
+      await expect(page).toHaveURL(/\/(\?.*)?$/);
+      expect(await page.evaluate(() => window.history.length)).toBe(lenAfterOpen);
+
+      // Close via Back before route navigation
+      await page.goBack();
+      await expect(page.getByRole("button", { name: "Back to Screener" })).toBeHidden();
     }
 
     // Client-side <Link> navigation: / -> /portfolio -> /backtest
@@ -430,7 +446,7 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     expect(pageErrors).toEqual([]);
   });
 
-  test("verifies deterministic chart.remove() disposal across client-side route transitions (B-12)", async ({ page }) => {
+  test("verifies deterministic chart.remove() disposal across client-side transitions and no global in normal mode (B-12)", async ({ page, isMobile }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
@@ -439,8 +455,8 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
       r.fulfill({
         status: 200,
         json: {
-          symbol: "RELIANCE",
-          company_name: "Reliance Industries",
+          symbol: r.request().url().includes("/TCS/") ? "TCS" : "RELIANCE",
+          company_name: r.request().url().includes("/TCS/") ? "TCS Ltd" : "Reliance Industries",
           sector: "Energy",
           as_of_date: "2026-12-11",
           latest_ohlcv: { trading_date: "2026-12-11", open: 1295, high: 1310, low: 1290, close: 1300, volume: 1000000 },
@@ -530,9 +546,32 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
       })
     );
 
+    // 0. Normal production mode (without opt-in flag) must NOT allocate window.__milChartLifecycle
+    await page.goto("/stocks/RELIANCE");
+    await expect(page.locator(".tv-lightweight-charts").first()).toBeVisible();
+    const prodGlobal = await page.evaluate(() => (window as any).__milChartLifecycle);
+    expect(prodGlobal).toBeUndefined();
+
+    // Enable test-only chart.remove() spy instrumentation for client-side transition assertions
+    await page.addInitScript(() => {
+      (window as any).__MIL_ENABLE_CHART_LIFECYCLE__ = true;
+    });
+
     // 1. Mount StockChart on /stocks/RELIANCE
     await page.goto("/stocks/RELIANCE");
     await page.waitForFunction(() => (window as any).__milChartLifecycle?.byKind?.StockChart?.active === 1);
+
+    // 1b. Client-side symbol-to-symbol transition on Desktop via Navbar ticker search (/stocks/RELIANCE -> /stocks/TCS)
+    if (!isMobile) {
+      const searchBox = page.locator("input[placeholder*='Search ticker']:visible").first();
+      await searchBox.fill("TCS");
+      await searchBox.press("Enter");
+      await expect(page).toHaveURL(/\/stocks\/TCS/);
+      await page.waitForFunction(() => {
+        const lc = (window as any).__milChartLifecycle;
+        return lc && lc.byKind.StockChart.created >= 2 && lc.byKind.StockChart.removed >= 1 && lc.byKind.StockChart.active === 1;
+      });
+    }
 
     // 2. Client-side transition to /backtest -> StockChart must be disposed via chart.remove()
     await page.locator("a[href='/backtest']:visible").first().click();

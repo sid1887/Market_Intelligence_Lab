@@ -85,7 +85,12 @@ export default function CockpitPage() {
   const [isPushSubscribed, setIsPushSubscribed] = useState(false);
 
   // Intercept Android hardware back / left-swipe gestures to close drawers/modals instead of exiting the PWA
-  useBackButtonClose(isMobileInspectorOpen, () => setIsMobileInspectorOpen(false), "mobileInspector");
+  useBackButtonClose(
+    isMobileInspectorOpen,
+    () => setIsMobileInspectorOpen(false),
+    "mobileInspector",
+    () => setIsMobileInspectorOpen(true)
+  );
   useBackButtonClose(showCommandPalette, () => setShowCommandPalette(false), "commandPalette");
   useBackButtonClose(isPushModalOpen, () => setIsPushModalOpen(false), "pushModal");
 

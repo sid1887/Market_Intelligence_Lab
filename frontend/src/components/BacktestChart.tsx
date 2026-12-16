@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { recordChartCreated, recordChartRemoved } from "@/lib/chartLifecycle";
+import { trackChartInstance } from "@/lib/chartLifecycle";
 import {
   createChart,
   LineSeries,
@@ -55,12 +55,10 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
     // Clean previous instances
     if (equityChartRef.current) {
       equityChartRef.current.remove();
-      recordChartRemoved("BacktestEquity");
       equityChartRef.current = null;
     }
     if (drawdownChartRef.current) {
       drawdownChartRef.current.remove();
-      recordChartRemoved("BacktestDrawdown");
       drawdownChartRef.current = null;
     }
 
@@ -109,8 +107,7 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
         scaleMargins: { top: 0.1, bottom: 0.1 },
       },
     });
-    equityChartRef.current = eqChart;
-    recordChartCreated("BacktestEquity");
+    equityChartRef.current = trackChartInstance("BacktestEquity", eqChart);
 
     const strategySeries = eqChart.addSeries(LineSeries, {
       color: "#10b981",
@@ -136,8 +133,7 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
         scaleMargins: { top: 0.05, bottom: 0.05 },
       },
     });
-    drawdownChartRef.current = ddChart;
-    recordChartCreated("BacktestDrawdown");
+    drawdownChartRef.current = trackChartInstance("BacktestDrawdown", ddChart);
 
     const ddStrategySeries = ddChart.addSeries(AreaSeries, {
       lineColor: "#f43f5e",
@@ -253,12 +249,10 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
       resizeObserver.disconnect();
       if (equityChartRef.current) {
         equityChartRef.current.remove();
-        recordChartRemoved("BacktestEquity");
         equityChartRef.current = null;
       }
       if (drawdownChartRef.current) {
         drawdownChartRef.current.remove();
-        recordChartRemoved("BacktestDrawdown");
         drawdownChartRef.current = null;
       }
     };

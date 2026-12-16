@@ -2,14 +2,37 @@ import { useEffect, useRef } from "react";
 
 const MODAL_STACK: string[] = [];
 
-export function useLifoBackClose(drawerKey: string, isOpen: boolean, onClose: () => void): void {
+export function useLifoBackClose(
+  drawerKey: string,
+  isOpen: boolean,
+  onClose: () => void,
+  onForwardReopen?: () => void
+): void {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onForwardReopenRef = useRef(onForwardReopen);
+  onForwardReopenRef.current = onForwardReopen;
+  const openedByPopRef = useRef(false);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      if (!onForwardReopenRef.current) return;
+      const handleForwardPop = (e: PopStateEvent) => {
+        if (e.state && e.state.milOverlayKey === drawerKey) {
+          openedByPopRef.current = true;
+          onForwardReopenRef.current?.();
+        }
+      };
+      window.addEventListener("popstate", handleForwardPop);
+      return () => window.removeEventListener("popstate", handleForwardPop);
+    }
+
     MODAL_STACK.push(drawerKey);
-    window.history.pushState({ milOverlayKey: drawerKey }, "");
+    if (openedByPopRef.current) {
+      openedByPopRef.current = false;
+    } else {
+      window.history.pushState({ milOverlayKey: drawerKey }, "");
+    }
 
     const handlePop = () => {
       const top = MODAL_STACK[MODAL_STACK.length - 1];

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { recordChartCreated, recordChartRemoved } from "@/lib/chartLifecycle";
+import { trackChartInstance } from "@/lib/chartLifecycle";
 import {
   createChart,
   LineSeries,
@@ -65,7 +65,6 @@ export default function BacktestCompareChart({
     // Clean previous chart instance
     if (chartRef.current) {
       chartRef.current.remove();
-      recordChartRemoved("BacktestCompare");
       chartRef.current = null;
       seriesMapRef.current.clear();
     }
@@ -112,8 +111,7 @@ export default function BacktestCompareChart({
       },
     });
 
-    chartRef.current = chart;
-    recordChartCreated("BacktestCompare");
+    chartRef.current = trackChartInstance("BacktestCompare", chart);
 
     // Add baseline at 100
     // Track series
@@ -260,7 +258,6 @@ export default function BacktestCompareChart({
       resizeObserver.disconnect();
       if (chartRef.current) {
         chartRef.current.remove();
-        recordChartRemoved("BacktestCompare");
         chartRef.current = null;
       }
     };

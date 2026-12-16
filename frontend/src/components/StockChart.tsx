@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { recordChartCreated, recordChartRemoved } from "@/lib/chartLifecycle";
+import { trackChartInstance } from "@/lib/chartLifecycle";
 import {
   createChart,
   CandlestickSeries,
@@ -121,7 +121,6 @@ export default function StockChart({
     // Clean up existing chart instance
     if (chartRef.current) {
       chartRef.current.remove();
-      recordChartRemoved("StockChart");
       chartRef.current = null;
     }
 
@@ -172,8 +171,7 @@ export default function StockChart({
       }
     });
 
-    chartRef.current = chart;
-    recordChartCreated("StockChart");
+    chartRef.current = trackChartInstance("StockChart", chart);
 
     // 1. Candlestick Series
     const candlestickSeries = chart.addSeries(CandlestickSeries, {
@@ -403,7 +401,6 @@ export default function StockChart({
       resizeObserver.disconnect();
       if (chartRef.current) {
         chartRef.current.remove();
-        recordChartRemoved("StockChart");
         chartRef.current = null;
       }
     };

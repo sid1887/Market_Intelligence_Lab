@@ -9,7 +9,8 @@ import { useLifoBackClose } from "./useOverlayNavigation";
 export function useBackButtonClose(
   isOpen: boolean,
   onClose: () => void,
-  key: string
+  key: string,
+  onForwardReopen?: () => void
 ) {
-  useLifoBackClose(key, isOpen, onClose);
+  useLifoBackClose(key, isOpen, onClose, onForwardReopen);
 }
