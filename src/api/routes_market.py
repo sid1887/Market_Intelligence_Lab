@@ -245,19 +245,8 @@ def get_latest_rebalance_proposal(
     })
 
 
-@router.get("/stocks/{symbol}/status")
-@router.get("/api/v1/stocks/{symbol}/status")
-@router.get("/symbol/{symbol}")
-@router.get("/api/v1/symbol/{symbol}")
-def get_stock_status(
-    symbol: str,
-    conn: sqlite3.Connection = Depends(get_db_connection)
-):
-    """
-    Returns real-time data readiness status for frontend polling during dynamic ingestion.
-    Never returns 404 for unknown or unseeded stocks.
-    """
-    sym = symbol.upper().strip()
+def _build_stock_ingestion_status(sym: str, conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Single source of truth for REST `/status` and SSE `/stream` readiness semantics."""
     cur = conn.cursor()
     cur.execute(
         f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}",
@@ -282,8 +271,8 @@ def get_stock_status(
                     "quarantined_only": False,
                     "ingestion_completed": True,
                 })
-                return sanitize_for_json(job)
-            return sanitize_for_json({
+                return job
+            return {
                 **job,
                 "status": "NO_VERIFIED_HISTORY",
                 "step": "NO_VERIFIED_HISTORY",
@@ -299,7 +288,7 @@ def get_stock_status(
                     if quarantined_only
                     else "Ingestion completed, but no verified exchange history was returned."
                 ),
-            })
+            }
         if status in ("INGESTING", "FAILED", "NO_VERIFIED_HISTORY"):
             job.update({
                 "verified_history_ready": verified_ohlcv_count > 0,
@@ -308,7 +297,7 @@ def get_stock_status(
                 "quarantined_only": quarantined_only,
                 "ingestion_completed": status in ("FAILED", "NO_VERIFIED_HISTORY"),
             })
-            return sanitize_for_json(job)
+            return job
 
     # 2. Check if the symbol already exists in securities_master / watchlists with verified OHLCV
     cur.execute("SELECT 1 FROM securities_master WHERE symbol = ?", (sym,))
@@ -321,7 +310,7 @@ def get_stock_status(
     factor_count = int(cur.fetchone()[0] or 0)
 
     if in_sec and verified_ohlcv_count > 0:
-        return sanitize_for_json({
+        return {
             "status": "READY",
             "symbol": sym,
             "progress_pct": 100,
@@ -332,10 +321,10 @@ def get_stock_status(
             "quarantined_only": False,
             "ingestion_completed": True,
             "detail": f"Data fully populated ({verified_ohlcv_count} verified bars, {factor_count} factors)."
-        })
+        }
 
     if in_sec and quarantined_only:
-        return sanitize_for_json({
+        return {
             "status": "NO_VERIFIED_HISTORY",
             "symbol": sym,
             "progress_pct": 100,
@@ -346,10 +335,10 @@ def get_stock_status(
             "quarantined_only": True,
             "ingestion_completed": True,
             "detail": f"Verified history unavailable ({raw_ohlcv_count} quarantined/unverified rows only)."
-        })
+        }
 
     # 3. If symbol is unknown and not in active ingestion, return NOT_STARTED
-    return sanitize_for_json({
+    return {
         "status": "NOT_STARTED",
         "symbol": sym,
         "progress_pct": 0,
@@ -360,7 +349,22 @@ def get_stock_status(
         "quarantined_only": False,
         "ingestion_completed": False,
         "detail": f"Symbol '{sym}' is not queued for ingestion."
-    })
+    }
+
+
+@router.get("/stocks/{symbol}/status")
+@router.get("/api/v1/stocks/{symbol}/status")
+@router.get("/symbol/{symbol}")
+@router.get("/api/v1/symbol/{symbol}")
+def get_stock_status(
+    symbol: str,
+    conn: sqlite3.Connection = Depends(get_db_connection)
+):
+    """
+    Returns real-time data readiness status for frontend polling during dynamic ingestion.
+    Never returns 404 for unknown or unseeded stocks.
+    """
+    return sanitize_for_json(_build_stock_ingestion_status(symbol.upper().strip(), conn))
 
 
 @router.get("/stocks/{symbol}/stream")
@@ -371,7 +375,7 @@ async def stream_stock_ingestion_status(
 ):
     """
     Streams Server-Sent Events (SSE) for on-demand ticker ingestion progress.
-    Allows frontend clients to establish a reactive EventSource stream rather than aggressive polling.
+    Uses the same verified-history readiness contract as `/status`.
     """
     import asyncio
     sym = symbol.upper().strip()
@@ -379,51 +383,21 @@ async def stream_stock_ingestion_status(
     async def event_generator():
         max_duration_sec = 60
         elapsed = 0
-        last_step = None
-        last_pct = -1
+        last_key = None
 
         while elapsed < max_duration_sec:
-            active_jobs = getattr(DynamicIngestionManager, "_active_jobs", _INGESTION_STATE)
-            if sym in active_jobs:
-                job = active_jobs[sym]
-                st = job.get("status")
-                step = job.get("step")
-                pct = job.get("progress_pct", 0)
+            payload = sanitize_for_json(_build_stock_ingestion_status(sym, conn))
+            st = payload.get("status")
+            cur_key = (st, payload.get("step"), payload.get("progress_pct"))
 
-                if step != last_step or pct != last_pct or elapsed % 5 == 0:
-                    last_step = step
-                    last_pct = pct
-                    yield f"event: status\ndata: {json.dumps(job)}\n\n"
+            if cur_key != last_key or elapsed % 5 == 0:
+                last_key = cur_key
+                yield f"event: status\ndata: {json.dumps(payload)}\n\n"
 
-                if st in ("READY", "FAILED", "NO_VERIFIED_HISTORY"):
-                    break
-            else:
-                cur = conn.cursor()
-                cur.execute("SELECT 1 FROM securities_master WHERE symbol = ?", (sym,))
-                in_sec = cur.fetchone() is not None
-                cur.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ?", (sym,))
-                bars = cur.fetchone()[0]
-                if in_sec and bars > 0:
-                    ready_payload = {
-                        "status": "READY",
-                        "symbol": sym,
-                        "progress_pct": 100,
-                        "step": "READY",
-                        "detail": f"Data fully populated ({bars} bars)."
-                    }
-                    yield f"event: status\ndata: {json.dumps(ready_payload)}\n\n"
-                    break
-                else:
-                    idle_payload = {
-                        "status": "NOT_STARTED",
-                        "symbol": sym,
-                        "progress_pct": 0,
-                        "step": "NOT_STARTED",
-                        "detail": "Awaiting ingestion trigger."
-                    }
-                    yield f"event: status\ndata: {json.dumps(idle_payload)}\n\n"
-                    if elapsed >= 3:
-                        break
+            if st in ("READY", "FAILED", "NO_VERIFIED_HISTORY"):
+                break
+            if st == "NOT_STARTED" and elapsed >= 3:
+                break
 
             await asyncio.sleep(1.0)
             elapsed += 1

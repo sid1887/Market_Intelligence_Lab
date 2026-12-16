@@ -401,3 +401,128 @@ def test_c07_history_and_status_verified_contract(tmp_path):
         app.dependency_overrides.clear()
         routes_market._INGESTION_STATE.clear()
         routes_market._INGESTION_STATE.update(saved_jobs)
+
+
+def test_c07_stock_stream_unified_status_contract(tmp_path):
+    """C-07 integration: SSE /stream shares _build_stock_ingestion_status with REST /status and never labels quarantined data READY."""
+    import asyncio
+    import json
+    import sqlite3
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    import src.api.routes_market as routes_market
+    import src.api.utils as api_utils
+    from src.api.main import app
+    from src.storage.database import DatabaseManager
+
+    db_path = str(tmp_path / "c07_stream.db")
+    db = DatabaseManager(db_path)
+    with db.write_transaction() as conn:
+        for sym, isin in (("STRVERIF", "INE075A01019"), ("STRQUAR", "INE076A01017")):
+            conn.execute(
+                """
+                INSERT INTO securities_master (
+                    symbol, company_name, isin, industry, sector, macro_sector, is_active, is_nifty50, updated_at
+                ) VALUES (?, ?, ?, 'Software', 'IT', 'Tech', 1, 0, '2026-12-11T00:00:00Z')
+                """,
+                (sym, f"{sym} Ltd", isin),
+            )
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp,
+                data_status, provenance_class, price_basis, is_synthetic, is_eligible_for_live_analytics,
+                is_eligible_for_backtest, is_eligible_for_training
+            ) VALUES ('STRVERIF', '2026-12-11', 'EQ', 100.0, 105.0, 99.0, 104.0, 10000, 'NSE_BHAVCOPY_ARCHIVE',
+                      '2026-12-11T16:00:00Z', 'final_settled', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 0, 1, 1, 1)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp,
+                data_status, provenance_class, price_basis, is_synthetic, is_eligible_for_live_analytics,
+                is_eligible_for_backtest, is_eligible_for_training
+            ) VALUES ('STRQUAR', '2026-12-11', 'EQ', 500.0, 510.0, 490.0, 505.0, 100, 'yfinance',
+                      '2026-12-11T16:00:00Z', 'provisional', 'VENDOR_SECONDARY', 'VENDOR_ADJUSTED', 1, 0, 0, 0)
+            """
+        )
+
+    def _conn_override():
+        c = sqlite3.connect(db_path, check_same_thread=False)
+        c.row_factory = sqlite3.Row
+        try:
+            yield c
+        finally:
+            c.close()
+
+    def _parse_sse_events(body_text: str):
+        events = []
+        for line in body_text.splitlines():
+            if line.startswith("data: "):
+                obj = json.loads(line[6:])
+                if "status" in obj:
+                    events.append(obj)
+        return events
+
+    saved_jobs = dict(routes_market._INGESTION_STATE)
+    routes_market._INGESTION_STATE.clear()
+    app.dependency_overrides[api_utils.get_db_connection] = _conn_override
+    try:
+        client = TestClient(app)
+
+        # 1. Verified bars transitioning INGESTING -> READY
+        routes_market._INGESTION_STATE["STRVERIF"] = {
+            "status": "INGESTING", "symbol": "STRVERIF", "progress_pct": 50, "step": "OHLCV"
+        }
+
+        async def _advance_to_ready(_sec):
+            routes_market._INGESTION_STATE["STRVERIF"] = {
+                "status": "READY", "symbol": "STRVERIF", "progress_pct": 100, "step": "READY"
+            }
+
+        with patch.object(asyncio, "sleep", side_effect=_advance_to_ready):
+            r_sse = client.get("/api/v1/stocks/STRVERIF/stream")
+        assert r_sse.status_code == 200
+        ev1 = _parse_sse_events(r_sse.text)
+        assert [e["status"] for e in ev1] == ["INGESTING", "READY"]
+        assert ev1[-1]["status"] == client.get("/api/v1/stocks/STRVERIF/status").json()["status"]
+        assert ev1[-1]["verified_history_ready"] is True
+
+        # 2. Active-job completion with ONLY quarantined rows -> terminates NO_VERIFIED_HISTORY (never READY)
+        routes_market._INGESTION_STATE["STRQUAR"] = {
+            "status": "INGESTING", "symbol": "STRQUAR", "progress_pct": 50, "step": "OHLCV"
+        }
+
+        async def _advance_quar(_sec):
+            routes_market._INGESTION_STATE["STRQUAR"] = {
+                "status": "READY", "symbol": "STRQUAR", "progress_pct": 100, "step": "READY"
+            }
+
+        with patch.object(asyncio, "sleep", side_effect=_advance_quar):
+            r_quar_sse = client.get("/api/v1/stocks/STRQUAR/stream")
+        assert r_quar_sse.status_code == 200
+        ev2 = _parse_sse_events(r_quar_sse.text)
+        assert all(e["status"] != "READY" for e in ev2)
+        assert ev2[-1]["status"] == "NO_VERIFIED_HISTORY"
+        assert ev2[-1]["verified_history_ready"] is False
+        assert ev2[-1]["status"] == client.get("/api/v1/stocks/STRQUAR/status").json()["status"]
+
+        # 2b. Idle quarantined-only DB (no active job) also emits NO_VERIFIED_HISTORY (never READY)
+        routes_market._INGESTION_STATE.pop("STRQUAR", None)
+        r_quar_idle = client.get("/api/v1/stocks/STRQUAR/stream")
+        ev2b = _parse_sse_events(r_quar_idle.text)
+        assert len(ev2b) == 1 and ev2b[0]["status"] == "NO_VERIFIED_HISTORY"
+
+        # 3. Failure ending in FAILED
+        routes_market._INGESTION_STATE["STRFAIL"] = {
+            "status": "FAILED", "symbol": "STRFAIL", "progress_pct": 30, "step": "FAILED", "detail": "Timeout"
+        }
+        r_fail_sse = client.get("/api/v1/stocks/STRFAIL/stream")
+        ev3 = _parse_sse_events(r_fail_sse.text)
+        assert len(ev3) == 1 and ev3[0]["status"] == "FAILED"
+        assert ev3[-1]["status"] == client.get("/api/v1/stocks/STRFAIL/status").json()["status"]
+    finally:
+        app.dependency_overrides.clear()
+        routes_market._INGESTION_STATE.clear()
+        routes_market._INGESTION_STATE.update(saved_jobs)
