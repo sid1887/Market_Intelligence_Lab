@@ -215,3 +215,76 @@ def test_shareholding_harvester_worker_dispatcher_path(tmp_path):
         ).fetchone()
     assert row["source"] == "NSE_SHAREHOLDING_OFFICIAL"
     assert row["eligible_from_date"] == "2026-10-18"
+
+
+def test_backfill_pit_warehouse_isolates_custom_db_path(tmp_path):
+    """Regression: run_warehouse_backfill(db_path=custom) must route NSEShareholdingHarvester strictly to custom DB."""
+    from types import SimpleNamespace
+    import sys
+    from scripts.backfill_pit_warehouse import run_warehouse_backfill
+
+    custom_path = tmp_path / "custom_backfill.db"
+    decoy_default_path = tmp_path / "decoy_default.db"
+    custom_db = DatabaseManager(str(custom_path))
+    decoy_db = DatabaseManager(str(decoy_default_path))
+
+    with custom_db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO securities_master (
+                symbol, company_name, isin, industry, sector, macro_sector, is_active, is_nifty50, updated_at
+            ) VALUES ('CUSTCO', 'Custom Corp', 'INE777A01013', 'Tech', 'IT', 'Tech', 1, 1, '2026-12-11T00:00:00Z')
+            """
+        )
+
+    fake_yf = SimpleNamespace(
+        Ticker=lambda _t: SimpleNamespace(
+            quarterly_financials=None,
+            quarterly_balance_sheet=None,
+            dividends=None,
+            splits=None,
+            major_holders=None,
+        )
+    )
+
+    def _fake_fetch(self, symbol: str, client=None, require_publication_date: bool = False):
+        return [
+            {
+                "symbol": symbol,
+                "period_end_date": "2026-09-30",
+                "eligible_from_date": "2026-10-19",
+                "promoter_pct": 55.0,
+                "fii_pct": 18.0,
+                "dii_pct": 12.0,
+                "promoter_pledge_pct": 0.0,
+                "source": "NSE_SHAREHOLDING_OFFICIAL",
+                "retrieval_timestamp": "2026-10-19T00:00:00Z",
+            }
+        ]
+
+    def _forbid_default_db(*_args, **_kwargs):
+        raise AssertionError("NSEShareholdingHarvester must NOT fall back to default get_database_manager()")
+
+    with patch.dict(sys.modules, {"yfinance": fake_yf}), \
+         patch("src.data.shareholding_harvester.DATABASE_PATH", str(decoy_default_path)), \
+         patch("src.data.shareholding_harvester.get_database_manager", side_effect=_forbid_default_db), \
+         patch.object(NSEShareholdingHarvester, "fetch_symbol_shareholding", _fake_fetch):
+        run_warehouse_backfill(
+            db_path=str(custom_path),
+            universe_limit=5,
+            harvest_remote=True,
+            upload_azure=False,
+            dry_run=False,
+        )
+
+    with custom_db.get_readonly_connection() as conn:
+        custom_rows = conn.execute(
+            "SELECT symbol, source, eligible_from_date FROM shareholding_patterns WHERE symbol='CUSTCO'"
+        ).fetchall()
+    with decoy_db.get_readonly_connection() as conn:
+        decoy_cnt = conn.execute("SELECT COUNT(*) FROM shareholding_patterns").fetchone()[0]
+
+    assert len(custom_rows) == 1
+    assert custom_rows[0]["source"] == "NSE_SHAREHOLDING_OFFICIAL"
+    assert custom_rows[0]["eligible_from_date"] == "2026-10-19"
+    assert decoy_cnt == 0

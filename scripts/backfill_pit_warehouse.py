@@ -78,6 +78,7 @@ def backfill_symbol_yfinance(
     conn: sqlite3.Connection,
     symbol: str,
     dry_run: bool = False,
+    db: Optional[DatabaseManager] = None,
 ) -> Dict[str, int]:
     """
     Harvests quarterly financials, dividends/splits, and ownership snapshot for `symbol`
@@ -173,10 +174,17 @@ def backfill_symbol_yfinance(
     nse_persisted = 0
     try:
         from src.data.shareholding_harvester import NSEShareholdingHarvester
-        nse_harvester = NSEShareholdingHarvester()
-        nse_res = nse_harvester.harvest_symbol(symbol)
-        nse_persisted = int(nse_res.get("records_persisted") or 0)
-        counts["shareholding"] += nse_persisted
+        target_db = db
+        if target_db is None:
+            db_row = conn.execute("PRAGMA database_list").fetchone()
+            if db_row and db_row[2]:
+                target_db = DatabaseManager(db_row[2])
+        if target_db is not None:
+            conn.commit()
+            nse_harvester = NSEShareholdingHarvester(db=target_db)
+            nse_res = nse_harvester.harvest_symbol(symbol)
+            nse_persisted = int(nse_res.get("records_persisted") or 0)
+            counts["shareholding"] += nse_persisted
     except Exception as nse_err:
         logger.debug(f"[{symbol}] NSE Shareholding harvest notice: {nse_err}")
 
@@ -243,7 +251,7 @@ def run_warehouse_backfill(
         totals = {"symbols_scanned": len(symbols), "financials": 0, "corporate_actions": 0, "shareholding": 0}
         if harvest_remote and not dry_run:
             for sym in symbols:
-                res = backfill_symbol_yfinance(conn, sym, dry_run=dry_run)
+                res = backfill_symbol_yfinance(conn, sym, dry_run=dry_run, db=db)
                 for k in ("financials", "corporate_actions", "shareholding"):
                     totals[k] += res[k]
 
