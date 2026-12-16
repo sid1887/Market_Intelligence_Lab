@@ -1110,20 +1110,21 @@ def get_stock_quarterly_statements(
 @router.get("/api/v1/stocks/{symbol}/history")
 def get_stock_history(
     symbol: str,
+    background_tasks: BackgroundTasks,
     limit: int = 10000,
     conn: sqlite3.Connection = Depends(get_db_connection)
 ):
     """
-    Returns time series OHLCV records for lightweight-charts candlestick rendering.
+    Returns verified time series OHLCV records for lightweight-charts candlestick rendering.
+    Sparse histories (< 60 verified bars) schedule background backfill without blocking the response;
+    valid zero-bar NSE symbols return 202 Accepted (INGESTING) for client retry.
     """
     sym = symbol.upper().strip()
+    if not re.match(r"^[A-Z0-9&_\-]{1,20}$", sym):
+        raise HTTPException(status_code=400, detail=f"Invalid symbol format: '{sym}'.")
+
     cur = conn.cursor()
-    cur.execute(f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}", (sym,))
-    ohlcv_total_count = cur.fetchone()[0]
-
-    if ohlcv_total_count < 60:
-        sync_yfinance_history_for_symbol(sym)
-
+    effective_limit = max(1, limit)
     cur.execute(
         f"""
         SELECT trading_date as time, open, high, low, close, volume,
@@ -1131,19 +1132,61 @@ def get_stock_history(
                COALESCE(is_synthetic, 0) as is_synthetic
         FROM (
             SELECT trading_date, open, high, low, close, volume, provenance_class, is_synthetic
-            FROM ohlcv_daily 
+            FROM ohlcv_daily
             WHERE symbol = ? AND {sql_verified_live_analytics_filter()}
-            ORDER BY trading_date DESC 
+            ORDER BY trading_date DESC
             LIMIT ?
         )
         ORDER BY trading_date ASC
         """,
-        (sym, max(1, limit))
+        (sym, effective_limit)
     )
     rows = cur.fetchall()
 
     if not rows:
-        raise HTTPException(status_code=404, detail=f"No price history found for symbol '{sym}'.")
+        cur.execute("SELECT 1 FROM securities_master WHERE symbol = ? LIMIT 1", (sym,))
+        known = cur.fetchone() is not None
+        if not known:
+            cur.execute("SELECT 1 FROM user_watchlists WHERE symbol = ? LIMIT 1", (sym,))
+            known = cur.fetchone() is not None
+        if not known:
+            try:
+                SymbolResolver().resolve_symbol(sym)
+            except ValueError:
+                raise HTTPException(status_code=404, detail=f"No price history found for symbol '{sym}'.")
+
+        status_info = DynamicIngestionManager.get_ingestion_status(sym)
+        if status_info.get("status") != "INGESTING":
+            DynamicIngestionManager.update_ingestion_status(
+                sym,
+                status="INGESTING",
+                progress_pct=25,
+                step="QUEUED",
+                detail="Symbol discovered. Ingesting 24-month historical series, fundamentals, and factors...",
+            )
+            background_tasks.add_task(run_dynamic_ingestion, sym)
+        current_status = DynamicIngestionManager.get_ingestion_status(sym)
+        return JSONResponse(
+            status_code=202,
+            content=sanitize_for_json({
+                "status": "INGESTING",
+                "symbol": sym,
+                "message": "Symbol discovered. Ingesting 24-month historical series, fundamentals, and factors...",
+                "progress_pct": current_status.get("progress_pct", 25),
+                "step": current_status.get("step", "QUEUED"),
+            }),
+        )
+
+    if len(rows) < 60:
+        should_backfill = effective_limit >= 60 or len(rows) < effective_limit
+        if not should_backfill:
+            cur.execute(
+                f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}",
+                (sym,),
+            )
+            should_backfill = cur.fetchone()[0] < 60
+        if should_backfill:
+            background_tasks.add_task(sync_yfinance_history_for_symbol, sym)
 
     history = [
         {

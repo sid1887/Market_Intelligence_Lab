@@ -179,3 +179,108 @@ def test_c07_tearsheet_coalescing_query_budget_and_nonblocking_bundle(tmp_path):
     assert qf_fallback_cnt == 1
     assert ff_fallback_cnt == 1
     assert ohlcv_count_cnt == 1
+
+
+def test_c07_stock_history_sparse_and_zero_bar_nonblocking(tmp_path):
+    """C-07 regression: /history schedules background backfill for sparse/zero-bar symbols and never leaks unverified/vendor-adjusted rows."""
+    import sqlite3
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    import src.api.routes_market as routes_market
+    import src.api.utils as api_utils
+    from src.api.main import app
+    from src.storage.database import DatabaseManager
+
+    db_path = str(tmp_path / "c07_history.db")
+    db = DatabaseManager(db_path)
+    with db.write_transaction() as conn:
+        for sym, isin in (("HISTSP", "INE071A01018"), ("HISTZERO", "INE072A01016")):
+            conn.execute(
+                """
+                INSERT INTO securities_master (
+                    symbol, company_name, isin, industry, sector, macro_sector, is_active, is_nifty50, updated_at
+                ) VALUES (?, ?, ?, 'Software', 'IT', 'Tech', 1, 0, '2026-12-11T00:00:00Z')
+                """,
+                (sym, f"{sym} Ltd", isin),
+            )
+        # 5 verified bars for HISTSP
+        for day in range(1, 6):
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp,
+                    data_status, provenance_class, price_basis, is_synthetic, is_eligible_for_live_analytics,
+                    is_eligible_for_backtest, is_eligible_for_training
+                ) VALUES ('HISTSP', ?, 'EQ', 100.0, 102.0, 99.0, 101.0, 10000, 'NSE_BHAVCOPY_ARCHIVE',
+                          '2026-12-11T16:00:00Z', 'final_settled', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 0, 1, 1, 1)
+                """,
+                (f"2026-12-0{day}",),
+            )
+        # Unverified / vendor-adjusted / synthetic rows on both symbols must never be surfaced
+        for sym in ("HISTSP", "HISTZERO"):
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp,
+                    data_status, provenance_class, price_basis, is_synthetic, is_eligible_for_live_analytics,
+                    is_eligible_for_backtest, is_eligible_for_training
+                ) VALUES (?, '2026-12-09', 'EQ', 999.0, 999.0, 999.0, 999.0, 100, 'yfinance',
+                          '2026-12-11T16:00:00Z', 'provisional', 'VENDOR_SECONDARY', 'VENDOR_ADJUSTED', 1, 0, 0, 0)
+                """,
+                (sym,),
+            )
+
+    def _conn_override():
+        c = sqlite3.connect(db_path, check_same_thread=False)
+        c.row_factory = sqlite3.Row
+        try:
+            yield c
+        finally:
+            c.close()
+
+    events = []
+
+    def _fake_sync(sym: str):
+        events.append(("sync_yfinance", sym))
+        return []
+
+    def _fake_dynamic(sym: str):
+        events.append(("dynamic_ingest", sym))
+
+    orig_sanitize = routes_market._sanitize_price_continuity
+
+    def _tracked_sanitize(history):
+        events.append(("response_built", len(history)))
+        return orig_sanitize(history)
+
+    app.dependency_overrides[api_utils.get_db_connection] = _conn_override
+    try:
+        with patch.object(routes_market, "DATABASE_PATH", db_path), \
+             patch.object(routes_market, "sync_yfinance_history_for_symbol", side_effect=_fake_sync), \
+             patch.object(routes_market, "run_dynamic_ingestion", side_effect=_fake_dynamic), \
+             patch.object(routes_market, "_sanitize_price_continuity", side_effect=_tracked_sanitize), \
+             patch.object(routes_market.SymbolResolver, "resolve_symbol", side_effect=ValueError("unknown")):
+            client = TestClient(app)
+
+            # 1. Sparse history (<60 verified bars): returns 200 Candle[] synchronously, schedules backfill AFTER response
+            r_sp = client.get("/api/v1/stocks/HISTSP/history")
+            assert r_sp.status_code == 200
+            candles = r_sp.json()
+            assert isinstance(candles, list) and len(candles) == 5
+            assert all(c["time"] != "2026-12-09" and c["is_synthetic"] is False for c in candles)
+            assert events == [("response_built", 5), ("sync_yfinance", "HISTSP")]
+
+            # 2. Zero verified bars (even with vendor-adjusted/synthetic row present): returns 202 INGESTING, schedules dynamic_ingest
+            events.clear()
+            r_zero = client.get("/api/v1/stocks/HISTZERO/history")
+            assert r_zero.status_code == 202
+            body = r_zero.json()
+            assert body["status"] == "INGESTING"
+            assert body["symbol"] == "HISTZERO"
+            assert events == [("dynamic_ingest", "HISTZERO")]
+
+            # 3. Unknown symbol: returns 404
+            r_unk = client.get("/api/v1/stocks/UNKNOWNXYZ/history")
+            assert r_unk.status_code == 404
+    finally:
+        app.dependency_overrides.clear()
