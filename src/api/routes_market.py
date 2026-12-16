@@ -498,19 +498,9 @@ def get_stock_tearsheet(
     )
     factors_row = cur.fetchone()
 
-    # If history is sparse (< 60 bars), attempt fast on-demand backfill via yfinance (write connection)
-    in_memory_candles: Optional[List[Dict[str, Any]]] = None
-    if ohlcv_count < 60:
-        in_memory_candles = sync_yfinance_history_for_symbol(sym)
-        if in_memory_candles:
-            ohlcv_count = len(in_memory_candles)
-            cur.execute(
-                f"SELECT trading_date, open, high, low, close, volume, turnover, delivery_qty, source, price_basis, provenance_class, data_status FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()} ORDER BY trading_date DESC LIMIT 1",
-                (sym,)
-            )
-            latest_row = cur.fetchone()
-            if latest_row:
-                ohlcv_row = latest_row
+    # If history is sparse (0 < bars < 60), schedule non-blocking background yfinance backfill
+    if 0 < ohlcv_count < 60:
+        background_tasks.add_task(sync_yfinance_history_for_symbol, sym)
 
     # Fallback to factors_daily if quant_factors_daily is missing
     if not factors_row:
@@ -647,22 +637,19 @@ def get_stock_tearsheet(
         logger.debug(f"Quarterly statements fetch non-fatal: {e}")
 
     # Fetch Historical Daily Candlesticks (for lightweight-charts)
-    if in_memory_candles:
-        history = in_memory_candles
-    else:
-        cur.execute(
-            f"""
-            SELECT trading_date as time, open, high, low, close, volume,
-                   COALESCE(provenance_class, 'EXCHANGE_OFFICIAL') as provenance_class,
-                   COALESCE(is_synthetic, 0) as is_synthetic
-            FROM ohlcv_daily 
-            WHERE symbol = ? AND {sql_verified_live_analytics_filter()}
-            ORDER BY trading_date ASC
-            """,
-            (sym,)
-        )
-        chart_rows = cur.fetchall()
-        history = [
+    cur.execute(
+        f"""
+        SELECT trading_date as time, open, high, low, close, volume,
+               COALESCE(provenance_class, 'EXCHANGE_OFFICIAL') as provenance_class,
+               COALESCE(is_synthetic, 0) as is_synthetic
+        FROM ohlcv_daily
+        WHERE symbol = ? AND {sql_verified_live_analytics_filter()}
+        ORDER BY trading_date ASC
+        """,
+        (sym,)
+    )
+    chart_rows = cur.fetchall()
+    history = [
             {
                 "time": r["time"],
                 "open": safe_float(r["open"], 2),
@@ -713,74 +700,61 @@ def get_stock_tearsheet(
     ttm_pe = safe_float(factors_row["ttm_pe"], 2) if factors_row and factors_row["ttm_pe"] is not None else None
     opm_pct = safe_float(factors_row["opm_pct"], 2) if factors_row and factors_row["opm_pct"] is not None else None
 
-    # Coalesce any missing metric independently from historical quant_factors_daily and fundamental_factors_daily
-    if ttm_pe is None or ttm_pe <= 0:
+    # Coalesce any missing metric in at most 2 consolidated queries (quant_factors_daily, then fundamental_factors_daily)
+    need_pe = ttm_pe is None or ttm_pe <= 0
+    need_roe = roe_pct is None
+    need_de = debt_to_equity is None
+    need_opm = opm_pct is None
+    if need_pe or need_roe or need_de or need_opm:
         cur.execute(
-            "SELECT ttm_pe FROM quant_factors_daily WHERE symbol = ? AND ttm_pe IS NOT NULL AND ttm_pe > 0 ORDER BY trading_date DESC LIMIT 1",
-            (sym,)
+            """
+            SELECT
+                (SELECT ttm_pe FROM quant_factors_daily WHERE symbol = ? AND ttm_pe IS NOT NULL AND ttm_pe > 0 ORDER BY trading_date DESC LIMIT 1) AS qf_pe,
+                (SELECT roe_pct FROM quant_factors_daily WHERE symbol = ? AND roe_pct IS NOT NULL ORDER BY trading_date DESC LIMIT 1) AS qf_roe,
+                (SELECT debt_to_equity FROM quant_factors_daily WHERE symbol = ? AND debt_to_equity IS NOT NULL ORDER BY trading_date DESC LIMIT 1) AS qf_de,
+                (SELECT opm_pct FROM quant_factors_daily WHERE symbol = ? AND opm_pct IS NOT NULL ORDER BY trading_date DESC LIMIT 1) AS qf_opm
+            """,
+            (sym, sym, sym, sym),
         )
-        r = cur.fetchone()
-        if r and r[0] is not None:
-            ttm_pe = safe_float(r[0], 2)
-        else:
-            cur.execute(
-                "SELECT pe_ratio FROM fundamental_factors_daily WHERE symbol = ? AND pe_ratio IS NOT NULL AND pe_ratio > 0 ORDER BY trading_date DESC LIMIT 1",
-                (sym,)
-            )
-            r2 = cur.fetchone()
-            if r2 and r2[0] is not None:
-                ttm_pe = safe_float(r2[0], 2)
+        qf_row = cur.fetchone()
+        if qf_row:
+            if need_pe and qf_row[0] is not None:
+                ttm_pe = safe_float(qf_row[0], 2)
+                need_pe = False
+            if need_roe and qf_row[1] is not None:
+                roe_pct = safe_float(qf_row[1], 2)
+                need_roe = False
+            if need_de and qf_row[2] is not None:
+                debt_to_equity = safe_float(qf_row[2], 4)
+                need_de = False
+            if need_opm and qf_row[3] is not None:
+                opm_pct = safe_float(qf_row[3], 2)
+                need_opm = False
 
-    if roe_pct is None:
-        cur.execute(
-            "SELECT roe_pct FROM quant_factors_daily WHERE symbol = ? AND roe_pct IS NOT NULL ORDER BY trading_date DESC LIMIT 1",
-            (sym,)
-        )
-        r = cur.fetchone()
-        if r and r[0] is not None:
-            roe_pct = safe_float(r[0], 2)
-        else:
+    if need_pe or need_roe or need_de or need_opm:
+        try:
             cur.execute(
-                "SELECT roe_pct FROM fundamental_factors_daily WHERE symbol = ? AND roe_pct IS NOT NULL ORDER BY trading_date DESC LIMIT 1",
-                (sym,)
+                """
+                SELECT
+                    (SELECT pe_ratio FROM fundamental_factors_daily WHERE symbol = ? AND pe_ratio IS NOT NULL AND pe_ratio > 0 ORDER BY trading_date DESC LIMIT 1) AS ff_pe,
+                    (SELECT roe_pct FROM fundamental_factors_daily WHERE symbol = ? AND roe_pct IS NOT NULL ORDER BY trading_date DESC LIMIT 1) AS ff_roe,
+                    (SELECT debt_to_equity FROM fundamental_factors_daily WHERE symbol = ? AND debt_to_equity IS NOT NULL ORDER BY trading_date DESC LIMIT 1) AS ff_de,
+                    (SELECT operating_margin_ttm FROM fundamental_factors_daily WHERE symbol = ? AND operating_margin_ttm IS NOT NULL ORDER BY trading_date DESC LIMIT 1) AS ff_opm
+                """,
+                (sym, sym, sym, sym),
             )
-            r2 = cur.fetchone()
-            if r2 and r2[0] is not None:
-                roe_pct = safe_float(r2[0], 2)
-
-    if debt_to_equity is None:
-        cur.execute(
-            "SELECT debt_to_equity FROM quant_factors_daily WHERE symbol = ? AND debt_to_equity IS NOT NULL ORDER BY trading_date DESC LIMIT 1",
-            (sym,)
-        )
-        r = cur.fetchone()
-        if r and r[0] is not None:
-            debt_to_equity = safe_float(r[0], 4)
-        else:
-            cur.execute(
-                "SELECT debt_to_equity FROM fundamental_factors_daily WHERE symbol = ? AND debt_to_equity IS NOT NULL ORDER BY trading_date DESC LIMIT 1",
-                (sym,)
-            )
-            r2 = cur.fetchone()
-            if r2 and r2[0] is not None:
-                debt_to_equity = safe_float(r2[0], 4)
-
-    if opm_pct is None:
-        cur.execute(
-            "SELECT opm_pct FROM quant_factors_daily WHERE symbol = ? AND opm_pct IS NOT NULL ORDER BY trading_date DESC LIMIT 1",
-            (sym,)
-        )
-        r = cur.fetchone()
-        if r and r[0] is not None:
-            opm_pct = safe_float(r[0], 2)
-        else:
-            cur.execute(
-                "SELECT operating_margin_ttm FROM fundamental_factors_daily WHERE symbol = ? AND operating_margin_ttm IS NOT NULL ORDER BY trading_date DESC LIMIT 1",
-                (sym,)
-            )
-            r2 = cur.fetchone()
-            if r2 and r2[0] is not None:
-                opm_pct = safe_float(r2[0], 2)
+            ff_row = cur.fetchone()
+            if ff_row:
+                if need_pe and ff_row[0] is not None:
+                    ttm_pe = safe_float(ff_row[0], 2)
+                if need_roe and ff_row[1] is not None:
+                    roe_pct = safe_float(ff_row[1], 2)
+                if need_de and ff_row[2] is not None:
+                    debt_to_equity = safe_float(ff_row[2], 4)
+                if need_opm and ff_row[3] is not None:
+                    opm_pct = safe_float(ff_row[3], 2)
+        except sqlite3.OperationalError:
+            pass
 
     # Coalesce fundamental ratios from audited financial_statements_annual if still None
     fund_basis = "OBSERVED_FACTORS" if any(v is not None for v in (roe_pct, debt_to_equity, ttm_pe, opm_pct)) else "UNAVAILABLE"
@@ -1954,25 +1928,20 @@ def get_stock_bundle(
     if not re.match(r"^[A-Z0-9&_\-]{1,20}$", sym):
         raise HTTPException(status_code=400, detail=f"Invalid symbol format: '{sym}'.")
 
-    cur = conn.cursor()
-    cur.execute(f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}", (sym,))
-    ohlcv_count = cur.fetchone()[0]
-
-    if ohlcv_count < 60:
-        sync_yfinance_history_for_symbol(sym)
-
-    # 1. Tearsheet
+    # 1. Tearsheet (handles OHLCV lookup + background backfill scheduling if 0 < count < 60)
     tearsheet = get_stock_tearsheet(sym, background_tasks, conn)
     if isinstance(tearsheet, JSONResponse):
         tearsheet_data = json.loads(tearsheet.body.decode("utf-8"))
     else:
         tearsheet_data = tearsheet
 
+    db_mgr = DatabaseManager(DATABASE_PATH)
+
     # 2. Forecast
     forecast_data = None
     try:
         from src.quant.forecasting import EconometricForecaster
-        forecaster = EconometricForecaster(DatabaseManager(DATABASE_PATH))
+        forecaster = EconometricForecaster(db_mgr)
         forecast_data = forecaster.generate_forecast(sym, horizon_days=horizon_days)
     except Exception as e:
         logger.warning(f"Bundle forecast generation non-fatal error for {sym}: {e}")
@@ -1982,7 +1951,7 @@ def get_stock_bundle(
     memo_data = None
     try:
         from src.explanation.decision_engine import InvestmentDecisionEngine
-        engine = InvestmentDecisionEngine(DatabaseManager(DATABASE_PATH))
+        engine = InvestmentDecisionEngine(db_mgr)
         memo_data = engine.generate_memo(sym)
     except Exception as e:
         logger.warning(f"Bundle memo generation non-fatal error for {sym}: {e}")

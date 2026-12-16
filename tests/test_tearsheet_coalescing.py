@@ -78,3 +78,104 @@ def test_bse_tearsheet_fundamentals_coalescing():
     # ML Forecast and Catalyst should be attached
     assert "ml_forecast" in data
     assert "catalyst" in data
+
+
+def test_c07_tearsheet_coalescing_query_budget_and_nonblocking_bundle(tmp_path):
+    """C-07 regression: consolidated factor coalescing + non-blocking yfinance background schedule on sparse bundle."""
+    import sqlite3
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    import src.api.routes_market as routes_market
+    import src.api.utils as api_utils
+    from src.api.main import app
+    from src.storage.database import DatabaseManager
+
+    db_path = str(tmp_path / "c07_test.db")
+    db = DatabaseManager(db_path)
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO securities_master (
+                symbol, company_name, isin, industry, sector, macro_sector, is_active, is_nifty50, updated_at
+            ) VALUES ('C07CO', 'C07 Test Ltd', 'INE070A01010', 'Software', 'IT', 'Tech', 1, 0, '2026-12-11T00:00:00Z')
+            """
+        )
+        # 5 verified bars (<60 -> sparse)
+        for day in range(1, 6):
+            conn.execute(
+                """
+                INSERT INTO ohlcv_daily (
+                    symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp,
+                    data_status, provenance_class, price_basis, is_synthetic, is_eligible_for_live_analytics,
+                    is_eligible_for_backtest, is_eligible_for_training
+                ) VALUES ('C07CO', ?, 'EQ', 100.0, 102.0, 99.0, 101.0, 10000, 'NSE_BHAVCOPY_ARCHIVE',
+                          '2026-12-11T16:00:00Z', 'final_settled', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 0, 1, 1, 1)
+                """,
+                (f"2026-12-0{day}",),
+            )
+        # Latest quant_factors_daily row has NULL ratios; older rows have ttm_pe & roe_pct
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, ret_1d, ttm_pe, roe_pct, debt_to_equity, opm_pct) VALUES ('C07CO', '2026-12-05', 0.01, NULL, NULL, NULL, NULL)"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, ret_1d, ttm_pe, roe_pct, debt_to_equity, opm_pct) VALUES ('C07CO', '2026-12-04', 0.01, 24.5, 19.2, NULL, NULL)"
+        )
+        # fundamental_factors_daily fills remaining debt_to_equity & operating_margin_ttm
+        conn.execute(
+            """
+            INSERT INTO fundamental_factors_daily (
+                symbol, trading_date, close_price, sector, statements_count_ttm,
+                data_quality_flag, metric_applicability_flag, calculated_at,
+                pe_ratio, roe_pct, debt_to_equity, operating_margin_ttm
+            ) VALUES (
+                'C07CO', '2026-12-03', 101.0, 'IT', 4,
+                'VERIFIED', 'APPLICABLE', '2026-12-03T16:00:00Z',
+                30.0, 15.0, 0.35, 22.4
+            )
+            """
+        )
+
+    executed_sql = []
+
+    def _traced_conn():
+        c = sqlite3.connect(db_path, check_same_thread=False)
+        c.row_factory = sqlite3.Row
+        c.set_trace_callback(lambda stmt: executed_sql.append(stmt))
+        try:
+            yield c
+        finally:
+            c.close()
+
+    bg_calls = []
+
+    def _fake_sync(sym: str):
+        bg_calls.append(sym)
+        return []
+
+    app.dependency_overrides[api_utils.get_db_connection] = _traced_conn
+    try:
+        with patch.object(routes_market, "DATABASE_PATH", db_path), \
+             patch.object(routes_market, "sync_yfinance_history_for_symbol", side_effect=_fake_sync):
+            client = TestClient(app)
+            resp = client.get("/api/v1/stocks/C07CO/bundle")
+            assert resp.status_code == 200
+            payload = resp.json()
+    finally:
+        app.dependency_overrides.clear()
+
+    ts = payload["tearsheet"]
+    assert ts["fundamentals"]["ttm_pe"] == 24.5
+    assert ts["fundamentals"]["roe_pct"] == 19.2
+    assert ts["fundamentals"]["debt_to_equity"] == 0.35
+    assert ts["fundamentals"]["opm_pct"] == 22.4
+
+    # Non-blocking background schedule: called at most once via BackgroundTasks, never twice
+    assert bg_calls == ["C07CO"]
+
+    # Consolidated coalescing: only 1 quant_factors_daily fallback query & 1 fundamental_factors_daily fallback query
+    qf_fallback_cnt = sum(1 for s in executed_sql if "qf_pe" in s and "quant_factors_daily" in s)
+    ff_fallback_cnt = sum(1 for s in executed_sql if "ff_pe" in s and "fundamental_factors_daily" in s)
+    ohlcv_count_cnt = sum(1 for s in executed_sql if "SELECT COUNT(*) FROM ohlcv_daily" in s)
+    assert qf_fallback_cnt == 1
+    assert ff_fallback_cnt == 1
+    assert ohlcv_count_cnt == 1
