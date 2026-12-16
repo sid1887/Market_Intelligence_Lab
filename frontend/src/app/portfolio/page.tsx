@@ -186,7 +186,10 @@ function PortfolioContent() {
     }
   }, [urlSymbol]);
 
-  const loadData = useCallback(async (accId: string, invalidateCache: boolean = false) => {
+  const loadSeqRef = React.useRef<number>(0);
+
+  const loadData = useCallback(async (accId: string, invalidateCache: boolean = false, includeSystemTelemetry: boolean = false) => {
+    const seq = ++loadSeqRef.current;
     try {
       setError(null);
       if (invalidateCache) {
@@ -196,38 +199,47 @@ function PortfolioContent() {
         setLoading(false);
         return;
       }
-      const [sumRes, posRes, ordRes, propRes, univRes, mlRes] = await Promise.allSettled([
+      const corePromises = [
         fetchPortfolioSummary(accId),
         fetchPortfolioPositions(accId),
         fetchPortfolioOrders(accId, 100),
         fetchLatestRebalanceProposal(),
-        fetchUniverseStatus(),
-        fetchMLTelemetry(10),
-      ]);
+      ] as const;
+      const [sumRes, posRes, ordRes, propRes] = await Promise.allSettled(corePromises);
+      if (loadSeqRef.current !== seq) return;
 
       if (sumRes.status === "fulfilled") setSummary(sumRes.value);
       if (posRes.status === "fulfilled") setPositions(posRes.value);
       if (ordRes.status === "fulfilled") setOrders(ordRes.value);
       if (propRes.status === "fulfilled") setProposal(propRes.value);
-      if (univRes.status === "fulfilled") setUniverseStatus(univRes.value);
-      if (mlRes.status === "fulfilled") setMLTelemetry(mlRes.value);
+
+      if (includeSystemTelemetry) {
+        const [univRes, mlRes] = await Promise.allSettled([
+          fetchUniverseStatus(),
+          fetchMLTelemetry(10),
+        ]);
+        if (loadSeqRef.current !== seq) return;
+        if (univRes.status === "fulfilled") setUniverseStatus(univRes.value);
+        if (mlRes.status === "fulfilled") setMLTelemetry(mlRes.value);
+      }
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       console.error("Error loading portfolio data:", err);
       setError("Failed to load portfolio telemetry. Verify backend connection.");
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadData(activeAccount);
+    loadData(activeAccount, false, showSystemTelemetry);
 
     // Auto-refresh portfolio telemetry periodically (L4)
     const interval = setInterval(() => {
-      loadData(activeAccount, false);
+      loadData(activeAccount, false, showSystemTelemetry);
     }, 30000);
     return () => clearInterval(interval);
-  }, [activeAccount, loadData]);
+  }, [activeAccount, showSystemTelemetry, loadData]);
 
   // Load manual order preview whenever trade inputs change
   useEffect(() => {
