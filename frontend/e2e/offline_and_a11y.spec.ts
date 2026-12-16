@@ -168,4 +168,54 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     const dialogBlocking = dialogScan.violations.filter((v) => v.impact === "critical" || v.impact === "serious");
     expect(dialogBlocking, `WCAG violations with Copilot dialog: ${JSON.stringify(dialogBlocking.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length })))}`).toEqual([]);
   });
+
+  test("measures portfolio tab switching without eager telemetry waterfall (B-07)", async ({ page }) => {
+    let universeHits = 0;
+    let mlTelemetryHits = 0;
+    await installStandardMocks(page);
+    await page.route("**/api/v1/universe/status**", (r) => {
+      universeHits += 1;
+      return r.fulfill({ status: 200, json: { active_symbols: 1138 } });
+    });
+    await page.route("**/api/v1/ml/telemetry**", (r) => {
+      mlTelemetryHits += 1;
+      return r.fulfill({ status: 200, json: { champions: [] } });
+    });
+
+    await page.goto("/portfolio");
+    await page.waitForLoadState("networkidle");
+    // Initial load & tab switches must NOT eagerly fetch heavy universe/ML telemetry
+    for (const label of ["Transactions", "Orders", "Positions"]) {
+      const btn = page.getByRole("button", { name: new RegExp(label, "i") }).first();
+      if (await btn.isVisible()) {
+        await btn.click();
+      }
+    }
+    expect(universeHits).toBe(0);
+    expect(mlTelemetryHits).toBe(0);
+  });
+
+  test("measures screener sorting latency and chart route-transition lifecycle without errors (B-11, B-12)", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    await installStandardMocks(page);
+
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+
+    const sortStart = await page.evaluate(() => performance.now());
+    const closeHeader = page.locator("th, button").filter({ hasText: /Close|Symbol|Score/i }).first();
+    if (await closeHeader.isVisible()) {
+      await closeHeader.click();
+    }
+    const sortElapsedMs = await page.evaluate((t0) => performance.now() - t0, sortStart);
+    expect(sortElapsedMs).toBeLessThan(500);
+
+    // Traverse chart-bearing routes to verify clean mount/unmount lifecycle
+    for (const routePath of ["/stocks/RELIANCE", "/backtest", "/"]) {
+      await page.goto(routePath);
+      await page.waitForLoadState("domcontentloaded");
+    }
+    expect(pageErrors).toEqual([]);
+  });
 });

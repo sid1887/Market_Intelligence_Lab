@@ -300,3 +300,111 @@ def test_backfill_pit_warehouse_isolates_custom_db_path(tmp_path):
     assert custom_rows[0]["source"] == "NSE_SHAREHOLDING_OFFICIAL"
     assert custom_rows[0]["eligible_from_date"] == "2026-10-19"
     assert decoy_cnt == 0
+
+
+def test_a13_shareholding_enqueue_worker_storage_end_to_end(tmp_path):
+    """A-13 integration: POST /api/v1/jobs -> DurableJobWorker -> TaskDispatcher(SHAREHOLDING_HARVEST) -> shareholding_patterns."""
+    from fastapi.testclient import TestClient
+    import src.api.utils as api_utils
+    from src.api.main import app
+    from src.workers.runner import DurableJobWorker
+
+    db_path = str(tmp_path / "a13_e2e.db")
+    db = DatabaseManager(db_path)
+
+    # Seed legacy yfinance_pit row to verify NSE_SHAREHOLDING_OFFICIAL precedence
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO shareholding_patterns (
+                symbol, period_end_date, eligible_from_date,
+                promoter_pct, fii_pct, dii_pct, promoter_pledge_pct,
+                source, retrieval_timestamp
+            ) VALUES ('INFY', '2026-09-30', '2026-10-21', 14.0, 30.0, 0.0, 0.0, 'yfinance_pit', '2026-10-21T00:00:00Z')
+            """
+        )
+
+    def _mock_transport_handler(request: httpx.Request) -> httpx.Response:
+        if "INFY" in str(request.url):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "date": "30-Sep-2026",
+                        "broadcastDate": "16-Oct-2026",
+                        "pr_and_prgrp": "14.85",
+                        "fii": "33.40",
+                        "dii": "19.10",
+                        "pledged_pr": "0.0",
+                    }
+                ],
+            )
+        return httpx.Response(503, text="NSE temporarily unavailable")
+
+    def _fake_fetch(self, symbol: str, client=None, require_publication_date: bool = False):
+        mock_client = httpx.Client(transport=httpx.MockTransport(_mock_transport_handler))
+        try:
+            return NSEShareholdingHarvester.fetch_symbol_shareholding.__wrapped__(
+                self, symbol, client=mock_client, max_retries=1, require_publication_date=require_publication_date
+            ) if hasattr(NSEShareholdingHarvester.fetch_symbol_shareholding, "__wrapped__") else orig_fetch(
+                self, symbol, client=mock_client, max_retries=1, require_publication_date=require_publication_date
+            )
+        finally:
+            mock_client.close()
+
+    orig_fetch = NSEShareholdingHarvester.fetch_symbol_shareholding
+
+    with patch.dict("os.environ", {"MIL_DATABASE_PATH": db_path}), \
+         patch.object(api_utils, "DATABASE_PATH", db_path), \
+         patch("src.data.shareholding_harvester.is_network_allowed", return_value=True), \
+         patch.object(NSEShareholdingHarvester, "fetch_symbol_shareholding", _fake_fetch):
+        client = TestClient(app)
+        # 1. Enqueue SHAREHOLDING_HARVEST job (includes 1 valid + 1 503-failing symbol)
+        r1 = client.post(
+            "/api/v1/jobs",
+            json={
+                "job_type": "SHAREHOLDING_HARVEST",
+                "idempotency_key": "a13_sh_e2e_1",
+                "payload": {"symbols": ["INFY", "FAILCO"]},
+            },
+        )
+        assert r1.status_code in (200, 201, 202)
+        job_id = r1.json()["job_id"]
+
+        # 2. Duplicate/idempotent POST returns the same job_id without creating a second row
+        r_dup = client.post(
+            "/api/v1/jobs",
+            json={
+                "job_type": "SHAREHOLDING_HARVEST",
+                "idempotency_key": "a13_sh_e2e_1",
+                "payload": {"symbols": ["INFY", "FAILCO"]},
+            },
+        )
+        assert r_dup.status_code in (200, 201, 202)
+        assert r_dup.json()["job_id"] == job_id
+
+        # 3. Worker claims and executes job against disposable DB
+        worker = DurableJobWorker(db, worker_id="a13-e2e-worker")
+        claimed = worker._claim_next_job()
+        assert claimed is not None and claimed["job_id"] == job_id
+        worker._execute_job(claimed)
+
+    with db.get_readonly_connection() as conn:
+        job_row = dict(conn.execute("SELECT * FROM job_runs WHERE job_id = ?", (job_id,)).fetchone())
+        event_rows = [
+            dict(r) for r in conn.execute("SELECT * FROM job_events WHERE job_id = ?", (job_id,)).fetchall()
+        ]
+        sh_row = dict(
+            conn.execute(
+                "SELECT * FROM shareholding_patterns WHERE symbol = 'INFY' AND period_end_date = '2026-09-30'"
+            ).fetchone()
+        )
+        job_cnt = conn.execute("SELECT COUNT(*) FROM job_runs").fetchone()[0]
+
+    assert job_cnt == 1
+    assert job_row["status"] == "SUCCEEDED"
+    events_blob = " ".join(str(ev.get("payload_json") or "") for ev in event_rows)
+    assert "PARTIAL" in events_blob or '"errors": 1' in events_blob
+    assert sh_row["source"] == "NSE_SHAREHOLDING_OFFICIAL"
+    assert sh_row["eligible_from_date"] == "2026-10-16"
+    assert float(sh_row["fii_pct"]) == 33.40
