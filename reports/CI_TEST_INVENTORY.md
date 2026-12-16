@@ -84,11 +84,11 @@
 | 72 | `tests/test_phase3_validation.py` | Blueprint (89) | Included (phase3-validation) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 73 | `tests/test_phase4_alpha_v3_and_cpcv.py` | Overhaul/New (+13) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 74 | `tests/test_phase4_execution_and_copilot.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 75 | `tests/test_phase4_recovery_and_freshness.py` | Overhaul/New (+13) | Included (phase4-recovery-a1, phase4-recovery-a2, phase4-recovery-b) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 75 | `tests/test_phase4_recovery_and_freshness.py` | Overhaul/New (+13) | Included (phase4-recovery-a, phase4-recovery-b) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 76 | `tests/test_phase5_hardening.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 77 | `tests/test_phase6_features.py` | Overhaul/New (+13) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 78 | `tests/test_phase6_ui_endpoints.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 79 | `tests/test_phase7_flow_and_pead.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 79 | `tests/test_phase7_flow_and_pead.py` | Blueprint (89) | Included (phase7-flow-pead, phase7-tournament) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 80 | `tests/test_phase7_soak_and_chaos.py` | Overhaul/New (+13) | Included (phase10-multimodal) | Concurrent read/write SQLite soak, memory-guard eviction, & vendor 429/401 chaos tests |
 | 81 | `tests/test_phase8_hmm_and_conformal.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 82 | `tests/test_phase9_spillover_and_policy.py` | Blueprint (89) | Included (phase3-validation) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |

@@ -87,14 +87,10 @@ jobs:
               tests/test_phase11_tr_and_nse_quarterly.py
               tests/test_phase12_dual_cloud_state.py
               tests/test_a13_harvester_and_index_client.py
-          - name: phase4-recovery-a1
+          - name: phase4-recovery-a
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase4_recovery_and_freshness.py -k "workstream_a or workstream_b or workstream_c01"
-          - name: phase4-recovery-a2
-            needs_next_build: false
-            run_invariants: false
-            files: tests/test_phase4_recovery_and_freshness.py -k "workstream and not (workstream_a or workstream_b or workstream_c01)"
+            files: tests/test_phase4_recovery_and_freshness.py -k "workstream"
           - name: phase4-recovery-b
             needs_next_build: false
             run_invariants: false
@@ -102,7 +98,11 @@ jobs:
           - name: phase7-flow-pead
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase7_flow_and_pead.py
+            files: tests/test_phase7_flow_and_pead.py -k "not test_tournament_runner_with_alpha_v2_features"
+          - name: phase7-tournament
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase7_flow_and_pead.py -k "test_tournament_runner_with_alpha_v2_features"
           - name: phase10-multimodal
             needs_next_build: false
             run_invariants: false
