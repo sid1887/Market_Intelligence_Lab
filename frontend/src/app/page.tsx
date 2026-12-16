@@ -44,6 +44,7 @@ import { useBackButtonClose } from "@/hooks/useBackButtonClose";
 import { cn } from "@/lib/utils";
 
 const StockInspector = dynamic(() => import("@/components/StockInspector"), { ssr: false });
+const QuickInspectDrawer = dynamic(() => import("@/components/QuickInspectDrawer"), { ssr: false });
 const PushNotificationModal = dynamic(() => import("@/components/PushNotificationModal"), { ssr: false });
 const CommandPaletteModal = dynamic(
   () => import("@/components/CommandPaletteModal").then((m) => m.CommandPaletteModal),
@@ -74,6 +75,8 @@ export default function CockpitPage() {
   const streamRunIdRef = useRef<number>(0);
   const [viewMode, setViewMode] = useState<"table" | "watchlist" | "heatmap" | "cards">("table");
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [quickInspectSymbol, setQuickInspectSymbol] = useState<string | null>(null);
+  const handleCloseQuickInspect = useCallback(() => setQuickInspectSymbol(null), []);
   const [isInspectorCollapsed, setIsInspectorCollapsed] = useState<boolean>(false);
   const [isMobileInspectorOpen, setIsMobileInspectorOpen] = useState<boolean>(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
@@ -308,6 +311,10 @@ export default function CockpitPage() {
       const viewParam = params.get("view");
       if (viewParam === "heatmap" || viewParam === "cards" || viewParam === "watchlist") {
         setViewMode(viewParam);
+      }
+      const quickParam = params.get("quickInspect");
+      if (quickParam) {
+        setQuickInspectSymbol(quickParam.toUpperCase());
       }
     }
 
@@ -797,6 +804,12 @@ export default function CockpitPage() {
             setShowCommandPalette(false);
           }}
           onClose={() => setShowCommandPalette(false)}
+        />
+      )}
+      {quickInspectSymbol && (
+        <QuickInspectDrawer
+          symbol={quickInspectSymbol}
+          onClose={handleCloseQuickInspect}
         />
       )}
     </div>

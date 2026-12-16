@@ -16,7 +16,12 @@ import {
 import { RadialConvictionGauge } from "./RadialConvictionGauge";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 
-import { apiFetch } from "@/lib/api";
+import {
+  apiFetch,
+  fetchStockHistory,
+  fetchStockIngestionStatus,
+  HistoryIngestionPending,
+} from "@/lib/api";
 
 interface Candle {
   time: string;
@@ -25,6 +30,8 @@ interface Candle {
   low: number;
   close: number;
   volume: number;
+  provenance_class?: string;
+  is_synthetic?: boolean;
 }
 
 interface DiagnosticItem {
@@ -59,6 +66,8 @@ interface QuickInspectDrawerProps {
 export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDrawerProps) {
   const [memo, setMemo] = useState<MemoData | null>(null);
   const [candles, setCandles] = useState<Candle[]>([]);
+  const [historyIngesting, setHistoryIngesting] = useState<HistoryIngestionPending | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -66,28 +75,107 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
     if (!symbol) return;
 
     let isMounted = true;
+    const controller = new AbortController();
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+
     setLoading(true);
     setError(null);
+    setMemo(null);
+    setCandles([]);
+    setHistoryIngesting(null);
+    setHistoryError(null);
+
+    const scheduleStatusPoll = (sym: string, attempt: number, hasMemo: boolean) => {
+      const MAX_POLLS = 12;
+      if (!isMounted || controller.signal.aborted || attempt >= MAX_POLLS) {
+        if (isMounted && attempt >= MAX_POLLS) {
+          setHistoryIngesting(null);
+          setHistoryError("Price history ingestion timed out. Please retry.");
+        }
+        return;
+      }
+
+      pollTimer = setTimeout(async () => {
+        if (!isMounted || controller.signal.aborted) return;
+        try {
+          const st = await fetchStockIngestionStatus(sym, controller.signal);
+          if (!isMounted || controller.signal.aborted) return;
+
+          if (st.status === "READY") {
+            const refreshed = await fetchStockHistory<Candle>(sym, 30, {
+              forceRefresh: true,
+              signal: controller.signal,
+            });
+            if (!isMounted || controller.signal.aborted) return;
+
+            if (refreshed.kind === "candles") {
+              setCandles(refreshed.candles.filter((c) => !c.is_synthetic));
+              setHistoryIngesting(null);
+              if (!hasMemo) {
+                try {
+                  const memoFresh = await apiFetch<MemoData>(`/stocks/${sym}/memo`, {
+                    forceRefresh: true,
+                    signal: controller.signal,
+                  });
+                  if (isMounted && memoFresh) setMemo(memoFresh);
+                } catch {
+                  // Non-fatal if memo is still unavailable
+                }
+              }
+              return;
+            }
+          } else if (st.status === "FAILED" || st.status === "NOT_FOUND") {
+            setHistoryIngesting(null);
+            setHistoryError(st.detail || `Price history unavailable (${st.status})`);
+            return;
+          } else {
+            setHistoryIngesting((prev) => ({
+              status: "INGESTING",
+              symbol: sym,
+              message: st.detail || prev?.message || "Ingesting exchange price history...",
+              progress_pct: st.progress_pct ?? prev?.progress_pct,
+              step: st.step ?? prev?.step,
+            }));
+          }
+          scheduleStatusPoll(sym, attempt + 1, hasMemo);
+        } catch (pollErr: unknown) {
+          if (pollErr instanceof Error && pollErr.name === "AbortError") return;
+          if (!isMounted) return;
+          setHistoryIngesting(null);
+          setHistoryError(pollErr instanceof Error ? pollErr.message : "Failed to poll ingestion status");
+        }
+      }, 450);
+    };
 
     const fetchData = async () => {
       try {
         // Fetch Memo and 30-day History in parallel with resilient partial failure tolerance (H10)
         const [memoResult, histResult] = await Promise.allSettled([
-          apiFetch<MemoData>(`/stocks/${symbol}/memo`),
-          apiFetch<Candle[]>(`/stocks/${symbol}/history?limit=30`),
+          apiFetch<MemoData>(`/stocks/${symbol}/memo`, { signal: controller.signal }),
+          fetchStockHistory<Candle>(symbol, 30, { signal: controller.signal }),
         ]);
 
-        if (!isMounted) return;
+        if (!isMounted || controller.signal.aborted) return;
 
         let hasData = false;
+        let hasMemo = false;
         if (memoResult.status === "fulfilled" && memoResult.value) {
           setMemo(memoResult.value);
           hasData = true;
+          hasMemo = true;
         }
 
         if (histResult.status === "fulfilled" && histResult.value) {
-          setCandles(histResult.value ?? []);
-          hasData = true;
+          if (histResult.value.kind === "candles") {
+            setCandles(histResult.value.candles.filter((c) => !c.is_synthetic));
+            setHistoryIngesting(null);
+            hasData = true;
+          } else if (histResult.value.kind === "ingesting") {
+            setCandles([]);
+            setHistoryIngesting(histResult.value.info);
+            hasData = true;
+            scheduleStatusPoll(symbol, 0, hasMemo);
+          }
         }
 
         if (!hasData) {
@@ -100,6 +188,7 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
           );
         }
       } catch (err: unknown) {
+        if (err instanceof Error && err.name === "AbortError") return;
         if (isMounted) {
           setError(err instanceof Error ? err.message : "Failed to load stock data");
         }
@@ -119,6 +208,8 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       isMounted = false;
+      controller.abort();
+      if (pollTimer) clearTimeout(pollTimer);
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [symbol, onClose]);
@@ -243,9 +334,10 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
               <AlertTriangle className="w-4 h-4 mb-1 text-rose-400" />
               <span>{error}</span>
             </div>
-          ) : memo ? (
+          ) : (memo || historyIngesting || candles.length > 0) ? (
             <>
               {/* Verdict Card & Radial Gauge */}
+              {memo && (
               <div className="bg-[#080c14]/80 border border-white/[0.08] rounded-2xl p-5 flex items-center justify-between shadow-[0_8px_32px_rgba(0,0,0,0.5)]">
                 <div className="space-y-1.5">
                   <div className="flex items-center space-x-1.5 text-xs font-mono text-cyan-400 font-semibold">
@@ -267,15 +359,27 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
                   <RadialConvictionGauge score={memo.institutional_conviction_score || 0} />
                 </div>
               </div>
+              )}
 
               {/* Mini Candlestick Chart (30 Days) */}
               <div className="bg-[#080c14]/80 border border-white/[0.08] rounded-2xl p-4 space-y-2.5 shadow-[0_8px_32px_rgba(0,0,0,0.5)]">
                 <div className="flex items-center justify-between text-xs font-mono text-slate-400">
                   <span className="font-semibold text-slate-200">30-Session Price Action</span>
-                  <span className="tabular-nums">High: ₹{chartGeometry?.maxPrice.toFixed(2)} | Low: ₹{chartGeometry?.minPrice.toFixed(2)}</span>
+                  <span className="tabular-nums">
+                    High: ₹{chartGeometry ? chartGeometry.maxPrice.toFixed(2) : "—"} | Low: ₹{chartGeometry ? chartGeometry.minPrice.toFixed(2) : "—"}
+                  </span>
                 </div>
 
-                {chartGeometry ? (
+                {historyIngesting ? (
+                  <div className="h-28 flex flex-col items-center justify-center space-y-2 text-xs text-cyan-300 font-mono">
+                    <Loader2 className="w-5 h-5 animate-spin text-cyan-400" />
+                    <span>{historyIngesting.message || "Ingesting exchange price history..."}</span>
+                  </div>
+                ) : historyError ? (
+                  <div className="h-28 flex items-center justify-center text-xs text-rose-300 font-mono">
+                    {historyError}
+                  </div>
+                ) : chartGeometry ? (
                   <div className="w-full overflow-hidden flex justify-center pt-1">
                     <svg
                       width={chartGeometry.width}
@@ -332,6 +436,8 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
                 )}
               </div>
 
+              {memo && (
+                <>
               {/* 4-point Red Flag Health Checklist */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between text-xs font-mono">
@@ -411,6 +517,8 @@ export default function QuickInspectDrawer({ symbol, onClose }: QuickInspectDraw
                   </ul>
                 </div>
               </div>
+                </>
+              )}
             </>
           ) : null}
         </div>

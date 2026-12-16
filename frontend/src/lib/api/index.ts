@@ -285,7 +285,7 @@ async function backgroundRevalidate(url: string, options: ApiFetchOptions) {
       ...options,
       headers,
     }).then(async (res) => {
-      if (res.ok) {
+      if (res.ok && res.status !== 202) {
         const data = await res.json();
         const ts = Date.now();
         setMemoryCache(url, data, ts);
@@ -417,7 +417,7 @@ export async function apiFetch<T>(
         }
 
         const data = (await res.json()) as T;
-        if (useCache) {
+        if (useCache && res.status !== 202) {
           const ts = Date.now();
           setMemoryCache(url, data, ts);
           saveToL2Cache(url, data, ts);
@@ -797,6 +797,57 @@ export async function fetchStockBundle(
 ): Promise<StockBundleResponse> {
   const sym = symbol.toUpperCase().trim();
   return apiFetch<StockBundleResponse>(`/stocks/${sym}/bundle`, options);
+}
+
+export interface HistoryIngestionPending {
+  status: "INGESTING";
+  symbol: string;
+  message?: string;
+  progress_pct?: number;
+  step?: string;
+}
+
+export type StockHistoryResult<TCandle = unknown> =
+  | { kind: "candles"; candles: TCandle[] }
+  | { kind: "ingesting"; info: HistoryIngestionPending };
+
+export interface StockIngestionStatus {
+  symbol: string;
+  status: "READY" | "INGESTING" | "FAILED" | "NOT_FOUND" | string;
+  progress_pct?: number;
+  step?: string;
+  detail?: string;
+}
+
+export async function fetchStockHistory<TCandle = unknown>(
+  symbol: string,
+  limit = 30,
+  options: ApiFetchOptions = {}
+): Promise<StockHistoryResult<TCandle>> {
+  const sym = symbol.toUpperCase().trim();
+  const raw = await apiFetch<TCandle[] | HistoryIngestionPending>(
+    `/stocks/${sym}/history?limit=${limit}`,
+    options
+  );
+  if (Array.isArray(raw)) {
+    return { kind: "candles", candles: raw };
+  }
+  if (raw && typeof raw === "object" && raw.status === "INGESTING") {
+    return { kind: "ingesting", info: raw };
+  }
+  return { kind: "candles", candles: [] };
+}
+
+export async function fetchStockIngestionStatus(
+  symbol: string,
+  signal?: AbortSignal
+): Promise<StockIngestionStatus> {
+  const sym = symbol.toUpperCase().trim();
+  return apiFetch<StockIngestionStatus>(`/stocks/${sym}/status`, {
+    useCache: false,
+    forceRefresh: true,
+    signal,
+  });
 }
 
 export async function fetchScreener(

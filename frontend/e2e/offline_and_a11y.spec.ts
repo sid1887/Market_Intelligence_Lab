@@ -218,4 +218,121 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     }
     expect(pageErrors).toEqual([]);
   });
+
+  test("handles /history 202 INGESTING without caching, polls /status to READY, and renders verified candles (C-07)", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+
+    let historyCalls = 0;
+    let statusCalls = 0;
+
+    await page.route("**/api/v1/stocks/ZERO202/memo**", (r) =>
+      r.fulfill({ status: 404, json: { detail: "Memo pending" } })
+    );
+    await page.route("**/api/v1/stocks/ZERO202/history**", (r) => {
+      historyCalls += 1;
+      if (historyCalls === 1) {
+        return r.fulfill({
+          status: 202,
+          json: {
+            status: "INGESTING",
+            symbol: "ZERO202",
+            message: "Ingesting exchange price history...",
+            progress_pct: 25,
+            step: "QUEUED",
+          },
+        });
+      }
+      return r.fulfill({
+        status: 200,
+        json: [
+          { time: "2026-12-10", open: 100, high: 105, low: 99, close: 104, volume: 1000, provenance_class: "EXCHANGE_OFFICIAL", is_synthetic: false },
+          { time: "2026-12-11", open: 999, high: 999, low: 999, close: 999, volume: 1, provenance_class: "VENDOR_SECONDARY", is_synthetic: true },
+        ],
+      });
+    });
+    await page.route("**/api/v1/stocks/ZERO202/status**", (r) => {
+      statusCalls += 1;
+      if (statusCalls === 1) {
+        return r.fulfill({ status: 200, json: { symbol: "ZERO202", status: "INGESTING", progress_pct: 60 } });
+      }
+      return r.fulfill({ status: 200, json: { symbol: "ZERO202", status: "READY", progress_pct: 100 } });
+    });
+
+    await page.goto("/?quickInspect=ZERO202");
+    await expect(page.getByText(/Ingesting exchange price history/i)).toBeVisible();
+
+    // Verify 202 INGESTING response was NOT cached in sessionStorage L2 cache
+    const cachedIngesting = await page.evaluate(() => {
+      for (let i = 0; i < sessionStorage.length; i += 1) {
+        const k = sessionStorage.key(i);
+        if (k && k.includes("ZERO202/history")) {
+          return sessionStorage.getItem(k);
+        }
+      }
+      return null;
+    });
+    expect(cachedIngesting).toBeNull();
+
+    // Wait for polling to complete and verified candles to render (synthetic 999 bar excluded)
+    await expect(page.getByText("High: ₹105.00 | Low: ₹99.00")).toBeVisible({ timeout: 10000 });
+    expect(statusCalls).toBeGreaterThanOrEqual(2);
+    expect(historyCalls).toBe(2);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("renders sparse 200 Candle[] and unknown 404 in QuickInspectDrawer without polling /status (C-07)", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+    let statusHits = 0;
+    await page.route("**/api/v1/stocks/*/status**", (r) => {
+      statusHits += 1;
+      return r.fulfill({ status: 200, json: { status: "READY" } });
+    });
+    await page.route("**/api/v1/stocks/SPARSE200/memo**", (r) =>
+      r.fulfill({
+        status: 200,
+        json: {
+          symbol: "SPARSE200",
+          company_name: "Sparse Corp",
+          verdict: "HOLD",
+          institutional_conviction_score: 62,
+          health_checklist: [],
+          bull_case: ["Steady margins"],
+          bear_case: ["Thin history"],
+          key_metrics: { current_price: 210 },
+        },
+      })
+    );
+    await page.route("**/api/v1/stocks/SPARSE200/history**", (r) =>
+      r.fulfill({
+        status: 200,
+        json: [
+          { time: "2026-12-10", open: 200, high: 215, low: 198, close: 210, volume: 5000, is_synthetic: false },
+          { time: "2026-12-11", open: 210, high: 218, low: 205, close: 212, volume: 6000, is_synthetic: false },
+        ],
+      })
+    );
+
+    await page.goto("/?quickInspect=SPARSE200");
+    await expect(page.getByText("High: ₹218.00 | Low: ₹198.00")).toBeVisible();
+    expect(statusHits).toBe(0);
+
+    // Unknown symbol 404 case
+    await page.route("**/api/v1/stocks/UNKNOWN404/memo**", (r) =>
+      r.fulfill({ status: 404, json: { detail: "Symbol not found" } })
+    );
+    await page.route("**/api/v1/stocks/UNKNOWN404/history**", (r) =>
+      r.fulfill({ status: 404, json: { detail: "No price history found" } })
+    );
+
+    await page.goto("/?quickInspect=UNKNOWN404");
+    await expect(page.getByText(/Symbol not found|No price history found|Failed to load/i)).toBeVisible();
+    expect(statusHits).toBe(0);
+    expect(pageErrors).toEqual([]);
+  });
 });
