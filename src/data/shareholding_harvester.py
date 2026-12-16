@@ -5,8 +5,9 @@ A-13 Exchange-Official NSE Shareholding Pattern Harvester & PIT Persistence.
 Fetches quarterly shareholding disclosures from NSE India's corporate filings API:
   https://www.nseindia.com/api/corporate-share-holdings-master?index=equities&symbol=<SYM>
 with session-cookie warm-up, exponential backoff, strict offline guard,
-point-in-time `eligible_from_date` derivation (exact broadcast/submission date or
-conservative 21-day SEBI LODR lag), percentage range validation [0, 100], and
+point-in-time `eligible_from_date` derivation (exact NSE `broadcastDate` / submission date,
+or conservative retrieval-date floor when publication date is absent — never fabricating
+a 21-day deadline for late/undated filings), percentage range validation [0, 100], and
 atomic `write_transaction()` persistence into `shareholding_patterns`.
 """
 
@@ -15,7 +16,7 @@ from __future__ import annotations
 import logging
 import random
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -72,16 +73,26 @@ def parse_nse_shareholding_payload(
     symbol: str,
     payload: Any,
     retrieval_timestamp: Optional[str] = None,
+    require_publication_date: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Normalizes NSE `corporate-share-holdings-master` JSON payload into canonical
     `shareholding_patterns` records. Rejects malformed dates or out-of-range percentages.
+
+    PIT Safety Rule:
+    - Uses NSE's explicit `broadcastDate` (or `broadcast_Date` / `submissionDate` /
+      `filing_date` / `creation_Date`) whenever present and >= `period_end_date`.
+    - When publication/broadcast date is missing or earlier than `period_end_date`:
+      * If `require_publication_date=True`, the record is rejected (fail-closed).
+      * Otherwise, `eligible_from_date` is floored at `max(retrieval_date, period_end_date)`
+        so late or undated filings never back-date into historical backtests.
     """
     if not isinstance(payload, list):
         return []
 
     sym = str(symbol).strip().upper()
     now_iso = retrieval_timestamp or datetime.now(timezone.utc).isoformat()
+    retrieval_date = now_iso[:10]
     by_period: Dict[str, Dict[str, Any]] = {}
 
     for item in payload:
@@ -94,17 +105,20 @@ def parse_nse_shareholding_payload(
         if not period_end:
             continue
 
-        # Prefer explicit exchange submission/broadcast date; fall back to SEBI LODR 21-day lag.
-        submission_date = _parse_iso_date(
-            item.get("submissionDate")
+        # Prefer NSE's actual `broadcastDate` field (plus legacy aliases); never fabricate 21d lag.
+        publication_date = _parse_iso_date(
+            item.get("broadcastDate")
             or item.get("broadcast_Date")
+            or item.get("submissionDate")
             or item.get("filing_date")
             or item.get("creation_Date")
         )
-        if submission_date and submission_date >= period_end:
-            eligible_from = submission_date
+        if publication_date and publication_date >= period_end:
+            eligible_from = publication_date
+        elif require_publication_date:
+            continue
         else:
-            eligible_from = (pd.to_datetime(period_end) + timedelta(days=21)).strftime("%Y-%m-%d")
+            eligible_from = max(retrieval_date, period_end)
 
         promoter_pct = _safe_pct(
             item.get("pr_and_prgrp") if item.get("pr_and_prgrp") is not None else item.get("promoter_pct")
@@ -159,6 +173,7 @@ class NSEShareholdingHarvester:
         symbol: str,
         client: Optional[httpx.Client] = None,
         max_retries: int = 3,
+        require_publication_date: bool = False,
     ) -> List[Dict[str, Any]]:
         if not is_network_allowed():
             raise RuntimeError("Network access disabled: offline_mode is enabled in settings.json.")
@@ -182,7 +197,11 @@ class NSEShareholdingHarvester:
                     )
                     if resp.status_code == 200:
                         data = resp.json()
-                        return parse_nse_shareholding_payload(sym, data)
+                        return parse_nse_shareholding_payload(
+                            sym,
+                            data,
+                            require_publication_date=require_publication_date,
+                        )
                     if resp.status_code in (401, 403, 429, 500, 502, 503):
                         last_err = RuntimeError(f"NSE Shareholding HTTP {resp.status_code} for {sym}")
                         if attempt < max_retries - 1:
@@ -233,8 +252,17 @@ class NSEShareholdingHarvester:
             conn.executemany(sql, records)
         return len(records)
 
-    def harvest_symbol(self, symbol: str, client: Optional[httpx.Client] = None) -> Dict[str, Any]:
-        records = self.fetch_symbol_shareholding(symbol, client=client)
+    def harvest_symbol(
+        self,
+        symbol: str,
+        client: Optional[httpx.Client] = None,
+        require_publication_date: bool = False,
+    ) -> Dict[str, Any]:
+        records = self.fetch_symbol_shareholding(
+            symbol,
+            client=client,
+            require_publication_date=require_publication_date,
+        )
         persisted = self.persist_records(records)
         return {
             "symbol": str(symbol).strip().upper(),

@@ -210,11 +210,12 @@ class Bhavcopy10YHarvester:
 
                 for rec in day_records:
                     sym = rec["symbol"]
+                    rec_date = str(rec.get("trading_date") or s_str)
                     # Preserve raw exchange OHLC and store corporate-action continuity in adj_close
                     cum_factor = 1.0
                     if sym in ca_adjustments:
                         for adj in ca_adjustments[sym]:
-                            if s_str < adj["ex_date"]:
+                            if rec_date < adj["ex_date"]:
                                 cum_factor *= float(adj["factor"])
                     rec["adj_close"] = round(float(rec["close"]) * cum_factor, 4)
                     harvested_records.append(rec)

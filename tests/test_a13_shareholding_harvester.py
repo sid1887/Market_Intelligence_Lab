@@ -19,15 +19,16 @@ from src.storage.database import DatabaseManager
 def test_parse_nse_shareholding_payload_pit_and_validation():
     raw_payload = [
         {
-            "date": "30-Sep-2026",
-            "submissionDate": "18-Oct-2026",
+            # Actual NSE `broadcastDate` field for a late filing (>21d after quarter end)
+            "date": "31-Mar-2026",
+            "broadcastDate": "15-May-2026",
             "pr_and_prgrp": "50.25%",
             "fii": "22.10",
             "dii": "15.40",
             "pledged_pr": "0.00",
         },
         {
-            # Missing submissionDate -> conservative 21-day SEBI LODR lag
+            # Missing broadcastDate -> PIT-safe conservative floor at retrieval_date (never 21d lag)
             "date": "30-Jun-2026",
             "pr_and_prgrp": 50.10,
             "fpi": 21.50,
@@ -36,7 +37,7 @@ def test_parse_nse_shareholding_payload_pit_and_validation():
         },
         {
             # Out-of-range percentage (>100) and missing fields -> rejected
-            "date": "31-Mar-2026",
+            "date": "31-Dec-2025",
             "pr_and_prgrp": "145.0",
             "fii": "-5.0",
             "dii": None,
@@ -51,20 +52,30 @@ def test_parse_nse_shareholding_payload_pit_and_validation():
     parsed = parse_nse_shareholding_payload("RELIANCE", raw_payload, retrieval_timestamp="2026-10-20T00:00:00Z")
     assert len(parsed) == 2
 
-    q2 = parsed[0]
+    q1 = parsed[0]
+    assert q1["period_end_date"] == "2026-03-31"
+    assert q1["eligible_from_date"] == "2026-05-15"  # exact late broadcastDate, not Apr 21
+    assert q1["promoter_pct"] == 50.25
+    assert q1["fii_pct"] == 22.10
+    assert q1["dii_pct"] == 15.40
+    assert q1["source"] == "NSE_SHAREHOLDING_OFFICIAL"
+
+    q2 = parsed[1]
     assert q2["period_end_date"] == "2026-06-30"
-    assert q2["eligible_from_date"] == "2026-07-21"
+    assert q2["eligible_from_date"] == "2026-10-20"  # conservative retrieval_date floor, never 2026-07-21
     assert q2["promoter_pct"] == 50.10
     assert q2["fii_pct"] == 21.50
     assert q2["dii_pct"] == 14.90
-    assert q2["source"] == "NSE_SHAREHOLDING_OFFICIAL"
 
-    q3 = parsed[1]
-    assert q3["period_end_date"] == "2026-09-30"
-    assert q3["eligible_from_date"] == "2026-10-18"
-    assert q3["promoter_pct"] == 50.25
-    assert q3["fii_pct"] == 22.10
-    assert q3["dii_pct"] == 15.40
+    # Strict mode rejects undated filings completely
+    strict_parsed = parse_nse_shareholding_payload(
+        "RELIANCE",
+        raw_payload,
+        retrieval_timestamp="2026-10-20T00:00:00Z",
+        require_publication_date=True,
+    )
+    assert len(strict_parsed) == 1
+    assert strict_parsed[0]["period_end_date"] == "2026-03-31"
 
 
 def test_shareholding_harvester_offline_guard_and_official_precedence(tmp_path):
@@ -165,3 +176,42 @@ def test_shareholding_harvester_handles_429_and_malformed_json(tmp_path):
         with pytest.raises(RuntimeError, match="Malformed NSE Shareholding JSON"):
             harvester.fetch_symbol_shareholding("INFY", client=client, max_retries=2)
     assert calls["n"] == 2
+
+
+def test_shareholding_harvester_worker_dispatcher_path(tmp_path):
+    """Verifies TaskDispatcher invokes NSEShareholdingHarvester via SHAREHOLDING_HARVEST job."""
+    from unittest.mock import MagicMock
+    from src.workers.dispatcher import TaskDispatcher
+
+    db = DatabaseManager(str(tmp_path / "sh_dispatch.db"))
+    worker = MagicMock()
+    dispatcher = TaskDispatcher(db=db, worker=worker)
+
+    def _mock_harvest(self, symbol: str, client=None, require_publication_date: bool = False):
+        self.persist_records([
+            {
+                "symbol": symbol,
+                "period_end_date": "2026-09-30",
+                "eligible_from_date": "2026-10-18",
+                "promoter_pct": 50.0,
+                "fii_pct": 20.0,
+                "dii_pct": 15.0,
+                "promoter_pledge_pct": 0.0,
+                "source": "NSE_SHAREHOLDING_OFFICIAL",
+                "retrieval_timestamp": "2026-10-18T12:00:00Z",
+            }
+        ])
+        return {"symbol": symbol, "records_parsed": 1, "records_persisted": 1, "source": "NSE_SHAREHOLDING_OFFICIAL"}
+
+    with patch.object(NSEShareholdingHarvester, "harvest_symbol", _mock_harvest):
+        out = dispatcher.dispatch("job_sh_1", "SHAREHOLDING_HARVEST", {"symbols": ["RELIANCE"]})
+
+    assert out["status"] == "COMPLETED"
+    assert out["records_persisted"] == 1
+    assert worker.emit_progress.called
+    with db.get_readonly_connection() as conn:
+        row = conn.execute(
+            "SELECT source, eligible_from_date FROM shareholding_patterns WHERE symbol='RELIANCE'"
+        ).fetchone()
+    assert row["source"] == "NSE_SHAREHOLDING_OFFICIAL"
+    assert row["eligible_from_date"] == "2026-10-18"

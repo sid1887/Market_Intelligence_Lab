@@ -31,6 +31,8 @@ class TaskDispatcher:
             return self._run_factor_recompute(job_id, payload)
         elif job_type in ("EXECUTE_HISTORICAL_BACKFILL_2020_2024", "HISTORICAL_BACKFILL"):
             return self._run_historical_backfill(job_id, payload)
+        elif job_type == "SHAREHOLDING_HARVEST":
+            return self._run_shareholding_harvest(job_id, payload)
         else:
             raise ValueError(f"Unsupported job_type: {job_type}")
 
@@ -333,5 +335,50 @@ class TaskDispatcher:
             "status": "COMPLETED",
             "job_id": job_id,
             "final_stats": stats
+        }
+
+    def _run_shareholding_harvest(self, job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Scheduled/durable worker path for exchange-official NSE shareholding harvesting."""
+        from src.data.shareholding_harvester import NSEShareholdingHarvester
+
+        symbols = payload.get("symbols")
+        if not symbols:
+            with self.db.get_readonly_connection() as conn:
+                rows = conn.execute(
+                    "SELECT symbol FROM securities_master WHERE is_active = 1 ORDER BY is_nifty50 DESC, symbol ASC"
+                ).fetchall()
+            symbols = [r[0] for r in rows]
+
+        harvester = NSEShareholdingHarvester(self.db)
+        total_syms = len(symbols)
+        persisted_total = 0
+        errors: list[str] = []
+
+        self.worker.emit_progress(job_id, "SHAREHOLDING_HARVEST_STARTED", 0, total_syms, {})
+        for idx, sym in enumerate(symbols):
+            try:
+                res = harvester.harvest_symbol(
+                    sym,
+                    require_publication_date=bool(payload.get("require_publication_date", False)),
+                )
+                persisted_total += int(res.get("records_persisted") or 0)
+            except Exception as exc:
+                logger.warning(f"Shareholding harvest failed for {sym}: {exc}")
+                errors.append(f"{sym}: {exc}")
+            if (idx + 1) % 10 == 0 or (idx + 1) == total_syms:
+                self.worker.emit_progress(
+                    job_id,
+                    "SHAREHOLDING_HARVEST_PROGRESS",
+                    idx + 1,
+                    total_syms,
+                    {"current_symbol": sym, "records_persisted": persisted_total, "errors": len(errors)},
+                )
+
+        return {
+            "status": "COMPLETED" if not errors else "PARTIAL",
+            "job_id": job_id,
+            "symbols_requested": total_syms,
+            "records_persisted": persisted_total,
+            "errors": errors[:25],
         }
 

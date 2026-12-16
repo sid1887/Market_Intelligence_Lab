@@ -169,35 +169,46 @@ def backfill_symbol_yfinance(
     except Exception as e:
         logger.debug(f"[{symbol}] Splits harvest notice: {e}")
 
-    # 3. Institutional Ownership -> shareholding_patterns
+    # 3. Institutional Ownership -> shareholding_patterns (prefer exchange-official NSE harvester)
+    nse_persisted = 0
     try:
-        mh = ticker.major_holders
-        if mh is not None and not mh.empty:
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            # Conservative quarter end & SEBI 21-day submission lag
-            q_end = pd.Timestamp(today_str).to_period("Q").end_time.strftime("%Y-%m-%d")
-            elig = (pd.to_datetime(q_end) + timedelta(days=21)).strftime("%Y-%m-%d")
-            inst_pct = 0.0
-            prom_pct = 0.0
-            for idx_lbl, row_vals in mh.iterrows():
-                lbl = str(idx_lbl).lower()
-                raw_val = float(row_vals.iloc[0]) if pd.notna(row_vals.iloc[0]) else 0.0
-                val = raw_val * 100.0 if 0.0 <= raw_val <= 1.0 else raw_val
-                if "insider" in lbl:
-                    prom_pct = round(val, 2)
-                elif "institution" in lbl:
-                    inst_pct = round(val, 2)
-            if inst_pct > 0 or prom_pct > 0:
-                conn.execute("""
-                    INSERT OR IGNORE INTO shareholding_patterns (
-                        symbol, period_end_date, eligible_from_date,
-                        promoter_pct, fii_pct, dii_pct, promoter_pledge_pct,
-                        source, retrieval_timestamp
-                    ) VALUES (?, ?, ?, ?, ?, 0.0, 0.0, 'yfinance_pit', ?)
-                """, (symbol, q_end, elig, prom_pct, inst_pct, now_iso))
-                counts["shareholding"] += 1
-    except Exception as e:
-        logger.debug(f"[{symbol}] Ownership harvest notice: {e}")
+        from src.data.shareholding_harvester import NSEShareholdingHarvester
+        nse_harvester = NSEShareholdingHarvester()
+        nse_res = nse_harvester.harvest_symbol(symbol)
+        nse_persisted = int(nse_res.get("records_persisted") or 0)
+        counts["shareholding"] += nse_persisted
+    except Exception as nse_err:
+        logger.debug(f"[{symbol}] NSE Shareholding harvest notice: {nse_err}")
+
+    if nse_persisted == 0:
+        try:
+            mh = ticker.major_holders
+            if mh is not None and not mh.empty:
+                today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                # Conservative PIT floor at retrieval date when publication date is unavailable
+                q_end = pd.Timestamp(today_str).to_period("Q").end_time.strftime("%Y-%m-%d")
+                elig = max(today_str, q_end)
+                inst_pct = 0.0
+                prom_pct = 0.0
+                for idx_lbl, row_vals in mh.iterrows():
+                    lbl = str(idx_lbl).lower()
+                    raw_val = float(row_vals.iloc[0]) if pd.notna(row_vals.iloc[0]) else 0.0
+                    val = raw_val * 100.0 if 0.0 <= raw_val <= 1.0 else raw_val
+                    if "insider" in lbl:
+                        prom_pct = round(val, 2)
+                    elif "institution" in lbl:
+                        inst_pct = round(val, 2)
+                if inst_pct > 0 or prom_pct > 0:
+                    conn.execute("""
+                        INSERT OR IGNORE INTO shareholding_patterns (
+                            symbol, period_end_date, eligible_from_date,
+                            promoter_pct, fii_pct, dii_pct, promoter_pledge_pct,
+                            source, retrieval_timestamp
+                        ) VALUES (?, ?, ?, ?, ?, 0.0, 0.0, 'yfinance_pit', ?)
+                    """, (symbol, q_end, elig, prom_pct, inst_pct, now_iso))
+                    counts["shareholding"] += 1
+        except Exception as e:
+            logger.debug(f"[{symbol}] Ownership harvest notice: {e}")
 
     conn.commit()
     return counts
