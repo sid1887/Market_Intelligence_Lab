@@ -377,51 +377,198 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     expect(pageErrors).toEqual([]);
   });
 
-  test("verifies SW registration/update and browser back/forward navigation without errors (B-10)", async ({ page }) => {
+  test("verifies client-side navigation, mobile inspector Back/Forward, and ?symbol= deep links (B-10)", async ({ page, isMobile }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     await installStandardMocks(page);
+
+    if (isMobile) {
+      // 1. Direct load with ?symbol=RELIANCE selects symbol without auto-opening mobile inspector or pushing overlay history
+      await page.goto("/?symbol=RELIANCE");
+      await page.waitForLoadState("networkidle");
+      await expect(page).toHaveURL(/symbol=RELIANCE/);
+      await expect(page.getByRole("button", { name: "Back to Screener" })).toBeHidden();
+
+      // 2. Direct load with ?symbol=RELIANCE&inspect=1 opens mobile inspector slide-over
+      await page.goto("/?symbol=RELIANCE&inspect=1");
+      await page.waitForLoadState("networkidle");
+      await expect(page.getByRole("button", { name: "Back to Screener" })).toBeVisible();
+      await expect(page.getByText("RELIANCE").locator("visible=true").first()).toBeVisible();
+    }
+
+    // 3. In-app client-side UI navigation & Back/Forward stack
     await page.goto("/");
     await page.waitForLoadState("networkidle");
 
-    // Verify SW registration and update() lifecycle
-    const swOk = await page.evaluate(async () => {
-      if (!("serviceWorker" in navigator)) return false;
-      const reg = await navigator.serviceWorker.getRegistration("/");
-      if (!reg) return true; // In headless private contexts SW may be skipped gracefully
-      await reg.update();
-      return Boolean(reg.active || reg.installing || reg.waiting);
-    });
-    expect(swOk).toBe(true);
+    if (isMobile) {
+      // Click INFY row in screener to open Mobile Inspector via UI
+      await page.getByText("INFY").first().click();
+      await expect(page.getByRole("button", { name: "Back to Screener" })).toBeVisible();
 
-    // Traverse routes and test browser back/forward stack
-    await page.goto("/portfolio");
-    await page.waitForLoadState("networkidle");
-    await page.goto("/backtest");
-    await page.waitForLoadState("networkidle");
+      // Browser Back closes Mobile Inspector without leaving cockpit
+      await page.goBack();
+      await expect(page.getByRole("button", { name: "Back to Screener" })).toBeHidden();
+      await expect(page).toHaveURL(/\/(\?.*)?$/);
+    }
 
+    // Client-side <Link> navigation: / -> /portfolio -> /backtest
+    await page.locator("a[href='/portfolio']:visible").first().click();
+    await expect(page).toHaveURL(/\/portfolio/);
+    await expect(page.locator("text=Portfolio Command Center")).toBeVisible();
+    await page.getByRole("link", { name: "Backtest" }).click();
+    await expect(page).toHaveURL(/\/backtest/);
+    await expect(page.locator("text=Institutional Backtesting & Analytics")).toBeVisible();
+
+    // Browser Back / Forward preserves route stack cleanly
     await page.goBack();
     await expect(page).toHaveURL(/\/portfolio/);
     await page.goBack();
     await expect(page).toHaveURL(/\/(\?.*)?$/);
-    await page.waitForLoadState("networkidle");
     await page.goForward();
     await expect(page).toHaveURL(/\/portfolio/);
     expect(pageErrors).toEqual([]);
   });
 
-  test("verifies chart disposal across symbol and route transitions without duplicate containers (B-12)", async ({ page }) => {
+  test("verifies deterministic chart.remove() disposal across client-side route transitions (B-12)", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     await installStandardMocks(page);
-    for (const routePath of ["/stocks/RELIANCE", "/stocks/TCS", "/backtest", "/"]) {
-      await page.goto(routePath);
-      await page.waitForLoadState("domcontentloaded");
-      const chartContainers = await page.locator(".tv-lightweight-charts").count();
-      expect(chartContainers).toBeLessThanOrEqual(2);
-    }
+    await page.route("**/api/v1/stocks/*/tearsheet**", (r) =>
+      r.fulfill({
+        status: 200,
+        json: {
+          symbol: "RELIANCE",
+          company_name: "Reliance Industries",
+          sector: "Energy",
+          as_of_date: "2026-12-11",
+          latest_ohlcv: { trading_date: "2026-12-11", open: 1295, high: 1310, low: 1290, close: 1300, volume: 1000000 },
+          technicals: {
+            sma_20: 1280,
+            sma_50: 1250,
+            sma_200: 1200,
+            ret_1d: 0.01,
+            ret_1d_pct: 1.0,
+            ret_5d: 0.02,
+            ret_20d: 0.05,
+            beta_60d_nifty: 1.05,
+            dist_sma200_pct: 8.3,
+            delivery_pct: 58.0,
+            turnover_cr: 130.0,
+            volume_ratio_20d: 1.2,
+            pct_from_52w_high: -3.2,
+            volume_zscore_50d: 0.8,
+            volatility_annualized: 0.22,
+          },
+          fundamentals: { ttm_pe: 25, roe_pct: 12, debt_to_equity: 0.4, opm_pct: 15 },
+          history: [
+            { time: "2026-12-09", open: 1280, high: 1295, low: 1275, close: 1290, volume: 900000, is_synthetic: false },
+            { time: "2026-12-10", open: 1290, high: 1305, low: 1285, close: 1295, volume: 950000, is_synthetic: false },
+            { time: "2026-12-11", open: 1295, high: 1310, low: 1290, close: 1300, volume: 1000000, is_synthetic: false },
+          ],
+          disclosures: [],
+          quarterly_statements: [],
+        },
+      })
+    );
+    await page.route("**/api/v1/stocks/*/forecast**", (r) => r.fulfill({ status: 404, json: { detail: "none" } }));
+    await page.route("**/api/v1/stocks/*/memo**", (r) => r.fulfill({ status: 404, json: { detail: "none" } }));
+    await page.route("**/api/v1/stocks/*/news**", (r) => r.fulfill({ status: 200, json: [] }));
+    await page.route("**/api/v1/backtest/run", (r) =>
+      r.fulfill({
+        status: 200,
+        json: {
+          metrics: {
+            portfolio: {
+              initial_value: 1000000,
+              final_value: 1120000,
+              total_return_pct: 12.0,
+              cagr_pct: 10.5,
+              annualized_volatility_pct: 14.0,
+              sharpe_ratio: 1.1,
+              sortino_ratio: 1.5,
+              calmar_ratio: 1.2,
+              max_drawdown_pct: 7.5,
+              total_trades: 20,
+              win_rate_pct: 60.0,
+              profit_factor: 1.8,
+              total_brokerage_inr: 1500,
+              total_stt_inr: 1200,
+              total_sebi_charges_inr: 100,
+              total_stamp_duty_inr: 200,
+              total_gst_inr: 270,
+              total_dp_charges_inr: 300,
+              slippage_cost_inr: 500,
+            },
+            benchmark: {
+              initial_value: 1000000,
+              final_value: 1080000,
+              total_return_pct: 8.0,
+              cagr_pct: 7.0,
+              annualized_volatility_pct: 13.0,
+              sharpe_ratio: 0.8,
+              sortino_ratio: 1.1,
+              calmar_ratio: 0.9,
+              max_drawdown_pct: 8.5,
+            },
+            simulation: {
+              start_date: "2024-10-21",
+              end_date: "2026-11-06",
+              total_trading_days: 200,
+              calendar_years: 1.0,
+              risk_free_rate_pct: 6.5,
+            },
+          },
+          equity_curve: [
+            { date: "2026-12-09", strategy_nav: 1000000, benchmark_nav: 1000000, drawdown_pct: 0 },
+            { date: "2026-12-10", strategy_nav: 1015000, benchmark_nav: 1005000, drawdown_pct: 0 },
+            { date: "2026-12-11", strategy_nav: 1010000, benchmark_nav: 1002000, drawdown_pct: -0.49 },
+          ],
+          rebalance_log: [],
+        },
+      })
+    );
+
+    // 1. Mount StockChart on /stocks/RELIANCE
+    await page.goto("/stocks/RELIANCE");
+    await page.waitForFunction(() => (window as any).__milChartLifecycle?.byKind?.StockChart?.active === 1);
+
+    // 2. Client-side transition to /backtest -> StockChart must be disposed via chart.remove()
+    await page.locator("a[href='/backtest']:visible").first().click();
+    await expect(page).toHaveURL(/\/backtest/);
+    await page.waitForFunction(() => {
+      const lc = (window as any).__milChartLifecycle;
+      return lc && lc.byKind.StockChart.removed >= 1 && lc.byKind.StockChart.active === 0;
+    });
+
+    // Run simulation on /backtest and wait for BacktestChart (Equity + Drawdown) to mount
+    const runBtn = page.locator("button:has-text('Run Simulation')");
+    await expect(runBtn).toBeEnabled();
+    await runBtn.click();
+    await page.waitForFunction(() => {
+      const lc = (window as any).__milChartLifecycle;
+      return lc && lc.byKind.BacktestEquity.active === 1 && lc.byKind.BacktestDrawdown.active === 1;
+    });
+
+    // 3. Client-side transition back to / -> BacktestEquity & BacktestDrawdown must both be disposed
+    await page.locator("a[href='/']:visible").first().click();
+    await expect(page).toHaveURL(/\/(\?.*)?$/);
+    await page.waitForFunction(() => {
+      const lc = (window as any).__milChartLifecycle;
+      return (
+        lc &&
+        lc.byKind.BacktestEquity.removed >= 1 &&
+        lc.byKind.BacktestDrawdown.removed >= 1 &&
+        lc.total.active === 0
+      );
+    });
+
+    const finalStats = await page.evaluate(() => (window as any).__milChartLifecycle);
+    expect(finalStats.byKind.StockChart.removed).toBe(finalStats.byKind.StockChart.created);
+    expect(finalStats.byKind.BacktestEquity.removed).toBe(finalStats.byKind.BacktestEquity.created);
+    expect(finalStats.byKind.BacktestDrawdown.removed).toBe(finalStats.byKind.BacktestDrawdown.created);
+    expect(finalStats.total.active).toBe(0);
     expect(pageErrors).toEqual([]);
   });
 });

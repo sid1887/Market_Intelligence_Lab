@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import { recordChartCreated, recordChartRemoved } from "@/lib/chartLifecycle";
 import {
   createChart,
   LineSeries,
@@ -54,10 +55,12 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
     // Clean previous instances
     if (equityChartRef.current) {
       equityChartRef.current.remove();
+      recordChartRemoved("BacktestEquity");
       equityChartRef.current = null;
     }
     if (drawdownChartRef.current) {
       drawdownChartRef.current.remove();
+      recordChartRemoved("BacktestDrawdown");
       drawdownChartRef.current = null;
     }
 
@@ -107,6 +110,7 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
       },
     });
     equityChartRef.current = eqChart;
+    recordChartCreated("BacktestEquity");
 
     const strategySeries = eqChart.addSeries(LineSeries, {
       color: "#10b981",
@@ -133,6 +137,7 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
       },
     });
     drawdownChartRef.current = ddChart;
+    recordChartCreated("BacktestDrawdown");
 
     const ddStrategySeries = ddChart.addSeries(AreaSeries, {
       lineColor: "#f43f5e",
@@ -248,10 +253,12 @@ export default function BacktestChart({ data, initialCapital = 500000, benchmark
       resizeObserver.disconnect();
       if (equityChartRef.current) {
         equityChartRef.current.remove();
+        recordChartRemoved("BacktestEquity");
         equityChartRef.current = null;
       }
       if (drawdownChartRef.current) {
         drawdownChartRef.current.remove();
+        recordChartRemoved("BacktestDrawdown");
         drawdownChartRef.current = null;
       }
     };
