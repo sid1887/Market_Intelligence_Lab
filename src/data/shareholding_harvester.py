@@ -1,0 +1,244 @@
+"""
+src/data/shareholding_harvester.py
+A-13 Exchange-Official NSE Shareholding Pattern Harvester & PIT Persistence.
+
+Fetches quarterly shareholding disclosures from NSE India's corporate filings API:
+  https://www.nseindia.com/api/corporate-share-holdings-master?index=equities&symbol=<SYM>
+with session-cookie warm-up, exponential backoff, strict offline guard,
+point-in-time `eligible_from_date` derivation (exact broadcast/submission date or
+conservative 21-day SEBI LODR lag), percentage range validation [0, 100], and
+atomic `write_transaction()` persistence into `shareholding_patterns`.
+"""
+
+from __future__ import annotations
+
+import logging
+import random
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+import httpx
+import pandas as pd
+
+from src.api.utils import DATABASE_PATH, get_database_manager
+from src.config import is_network_allowed
+from src.storage.database import DatabaseManager
+
+logger = logging.getLogger("MIL.ShareholdingHarvester")
+
+NSE_HOME_URL = "https://www.nseindia.com"
+NSE_SHAREHOLDING_URL = "https://www.nseindia.com/api/corporate-share-holdings-master"
+
+NSE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-shareholding-pattern",
+}
+
+
+def _safe_pct(val: Any) -> Optional[float]:
+    """Parses percentage string/float and validates [0.0, 100.0]."""
+    if val is None or val == "" or str(val).strip() in ("-", "NA", "null", "None"):
+        return None
+    try:
+        num = float(str(val).replace("%", "").replace(",", "").strip())
+    except (ValueError, TypeError):
+        return None
+    if not (0.0 <= num <= 100.0):
+        return None
+    return round(num, 2)
+
+
+def _parse_iso_date(raw_dt: Any) -> Optional[str]:
+    if not raw_dt or str(raw_dt).strip() in ("-", "", "null", "None"):
+        return None
+    try:
+        dt = pd.to_datetime(str(raw_dt).strip(), dayfirst=True, errors="coerce")
+        if pd.isna(dt):
+            dt = pd.to_datetime(str(raw_dt).strip(), errors="coerce")
+        if pd.isna(dt):
+            return None
+        return dt.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def parse_nse_shareholding_payload(
+    symbol: str,
+    payload: Any,
+    retrieval_timestamp: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Normalizes NSE `corporate-share-holdings-master` JSON payload into canonical
+    `shareholding_patterns` records. Rejects malformed dates or out-of-range percentages.
+    """
+    if not isinstance(payload, list):
+        return []
+
+    sym = str(symbol).strip().upper()
+    now_iso = retrieval_timestamp or datetime.now(timezone.utc).isoformat()
+    by_period: Dict[str, Dict[str, Any]] = {}
+
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+
+        period_end = _parse_iso_date(
+            item.get("date") or item.get("period_end_date") or item.get("toDate")
+        )
+        if not period_end:
+            continue
+
+        # Prefer explicit exchange submission/broadcast date; fall back to SEBI LODR 21-day lag.
+        submission_date = _parse_iso_date(
+            item.get("submissionDate")
+            or item.get("broadcast_Date")
+            or item.get("filing_date")
+            or item.get("creation_Date")
+        )
+        if submission_date and submission_date >= period_end:
+            eligible_from = submission_date
+        else:
+            eligible_from = (pd.to_datetime(period_end) + timedelta(days=21)).strftime("%Y-%m-%d")
+
+        promoter_pct = _safe_pct(
+            item.get("pr_and_prgrp") if item.get("pr_and_prgrp") is not None else item.get("promoter_pct")
+        )
+        fii_pct = _safe_pct(
+            item.get("fii")
+            if item.get("fii") is not None
+            else (item.get("fpi") if item.get("fpi") is not None else item.get("fii_pct"))
+        )
+        dii_pct = _safe_pct(
+            item.get("dii")
+            if item.get("dii") is not None
+            else (item.get("mf") if item.get("mf") is not None else item.get("dii_pct"))
+        )
+        pledge_pct = _safe_pct(
+            item.get("pledged_pr")
+            if item.get("pledged_pr") is not None
+            else (item.get("encum_per") if item.get("encum_per") is not None else item.get("promoter_pledge_pct"))
+        )
+
+        # At least promoter or institutional ownership must be validly reported
+        if promoter_pct is None and fii_pct is None and dii_pct is None:
+            continue
+
+        by_period[period_end] = {
+            "symbol": sym,
+            "period_end_date": period_end,
+            "eligible_from_date": eligible_from,
+            "promoter_pct": promoter_pct if promoter_pct is not None else 0.0,
+            "fii_pct": fii_pct if fii_pct is not None else 0.0,
+            "dii_pct": dii_pct if dii_pct is not None else 0.0,
+            "promoter_pledge_pct": pledge_pct if pledge_pct is not None else 0.0,
+            "source": "NSE_SHAREHOLDING_OFFICIAL",
+            "retrieval_timestamp": now_iso,
+        }
+
+    return [by_period[k] for k in sorted(by_period.keys())]
+
+
+class NSEShareholdingHarvester:
+    """
+    Exchange-official NSE Shareholding Pattern harvester with session cookie warm-up,
+    exponential backoff, offline fail-closed guard, and atomic SQLite persistence.
+    """
+
+    def __init__(self, db: Optional[DatabaseManager] = None, timeout: float = 15.0):
+        self.db = db or get_database_manager(DATABASE_PATH)
+        self.timeout = timeout
+
+    def fetch_symbol_shareholding(
+        self,
+        symbol: str,
+        client: Optional[httpx.Client] = None,
+        max_retries: int = 3,
+    ) -> List[Dict[str, Any]]:
+        if not is_network_allowed():
+            raise RuntimeError("Network access disabled: offline_mode is enabled in settings.json.")
+
+        sym = str(symbol).strip().upper()
+        owns_client = client is None
+        http = client or httpx.Client(headers=NSE_HEADERS, timeout=self.timeout, follow_redirects=True)
+        try:
+            if owns_client:
+                try:
+                    http.get(NSE_HOME_URL)
+                except Exception as warm_err:
+                    logger.debug(f"[{sym}] NSE warm-up notice: {warm_err}")
+
+            last_err: Optional[Exception] = None
+            for attempt in range(max_retries):
+                try:
+                    resp = http.get(
+                        NSE_SHAREHOLDING_URL,
+                        params={"index": "equities", "symbol": sym},
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        return parse_nse_shareholding_payload(sym, data)
+                    if resp.status_code in (401, 403, 429, 500, 502, 503):
+                        last_err = RuntimeError(f"NSE Shareholding HTTP {resp.status_code} for {sym}")
+                        if attempt < max_retries - 1:
+                            time.sleep(0.5 * (2 ** attempt) + random.uniform(0.0, 0.2))
+                            continue
+                    else:
+                        raise RuntimeError(f"Unexpected HTTP {resp.status_code} for {sym}")
+                except ValueError as json_err:
+                    raise RuntimeError(f"Malformed NSE Shareholding JSON for {sym}: {json_err}") from json_err
+                except httpx.HTTPError as net_err:
+                    last_err = net_err
+                    if attempt < max_retries - 1:
+                        time.sleep(0.5 * (2 ** attempt))
+                        continue
+            if last_err is not None:
+                raise RuntimeError(str(last_err))
+            return []
+        finally:
+            if owns_client:
+                http.close()
+
+    def persist_records(self, records: List[Dict[str, Any]]) -> int:
+        """Atomically upserts canonical shareholding records into `shareholding_patterns`."""
+        if not records:
+            return 0
+        sql = """
+            INSERT INTO shareholding_patterns (
+                symbol, period_end_date, eligible_from_date,
+                promoter_pct, fii_pct, dii_pct, promoter_pledge_pct,
+                source, retrieval_timestamp
+            ) VALUES (
+                :symbol, :period_end_date, :eligible_from_date,
+                :promoter_pct, :fii_pct, :dii_pct, :promoter_pledge_pct,
+                :source, :retrieval_timestamp
+            )
+            ON CONFLICT(symbol, period_end_date) DO UPDATE SET
+                eligible_from_date = excluded.eligible_from_date,
+                promoter_pct = excluded.promoter_pct,
+                fii_pct = excluded.fii_pct,
+                dii_pct = excluded.dii_pct,
+                promoter_pledge_pct = excluded.promoter_pledge_pct,
+                source = excluded.source,
+                retrieval_timestamp = excluded.retrieval_timestamp
+            WHERE COALESCE(shareholding_patterns.source, '') != 'NSE_SHAREHOLDING_OFFICIAL'
+               OR excluded.source = 'NSE_SHAREHOLDING_OFFICIAL';
+        """
+        with self.db.write_transaction() as conn:
+            conn.executemany(sql, records)
+        return len(records)
+
+    def harvest_symbol(self, symbol: str, client: Optional[httpx.Client] = None) -> Dict[str, Any]:
+        records = self.fetch_symbol_shareholding(symbol, client=client)
+        persisted = self.persist_records(records)
+        return {
+            "symbol": str(symbol).strip().upper(),
+            "records_parsed": len(records),
+            "records_persisted": persisted,
+            "source": "NSE_SHAREHOLDING_OFFICIAL",
+        }
