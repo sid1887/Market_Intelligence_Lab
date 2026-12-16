@@ -106,7 +106,7 @@ jobs:
           - name: phase10-multimodal
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase10_multimodal_alpha.py
+            files: tests/test_phase10_multimodal_alpha.py tests/test_a13_shareholding_harvester.py tests/test_phase7_soak_and_chaos.py
 
     steps:
       - name: Checkout Repository

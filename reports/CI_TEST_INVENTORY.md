@@ -1,16 +1,17 @@
 # MIL CI Test File Inventory (Exact Reconciliation)
 
-- **Total `tests/test_*.py` in repository:** `100` (`89` original blueprint files + `10` overhaul files + `1` new A-13 file = `100`)
+- **Total `tests/test_*.py` in repository:** `102` (`89` original blueprint files + `10` overhaul files + `3` new A-13/Phase 7 files = `102`)
 - **Original blueprint inventory (`Appendix E`):** `89` files
-- **Post-blueprint additions:** `11` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 7-shard matrix):** `58` files (`47` blueprint + `11` overhaul/new)
+- **Post-blueprint additions:** `13` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py`)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 8-shard matrix):** `60` files (`47` blueprint + `13` overhaul/new)
 - **Excluded from `.github/workflows/ci.yml`:** `42` blueprint files
 
 ## Complete File-by-File Disposition
 
 | # | Test File | Origin | CI Status | Reason / Category |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `tests/test_a13_harvester_and_index_client.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 1 | `tests/test_a13_harvester_and_index_client.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 2 | `tests/test_a13_shareholding_harvester.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency (mocked NSE JSON payload) |
 | 2 | `tests/test_advanced_backtest_and_comparison.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
 | 3 | `tests/test_api_nan_handling.py` | Blueprint (89) | Excluded | Legacy API/schema contract or long-running pipeline/benchmark test outside hermetic PR gate |
 | 4 | `tests/test_backend_enhancements.py` | Blueprint (89) | Excluded | External network / LLM / provider calls or unmocked live client |
@@ -69,25 +70,26 @@
 | 57 | `tests/test_offline_governance.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
 | 58 | `tests/test_parallelism_and_ml_sentiment.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
 | 59 | `tests/test_performance_and_portfolio_metrics.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 60 | `tests/test_phase0_security_and_routing.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 60 | `tests/test_phase0_security_and_routing.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 61 | `tests/test_phase10_multimodal_alpha.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 62 | `tests/test_phase11_tr_and_nse_quarterly.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 63 | `tests/test_phase12_dual_cloud_state.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 64 | `tests/test_phase1_market_data_truth.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 65 | `tests/test_phase1_storage_compaction.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 64 | `tests/test_phase1_market_data_truth.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 65 | `tests/test_phase1_storage_compaction.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 66 | `tests/test_phase2_data_truth.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 67 | `tests/test_phase2_executable_validation.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 68 | `tests/test_phase2_truth_and_corp_actions.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 69 | `tests/test_phase3_quant_and_tax.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 70 | `tests/test_phase3_security_boundary.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 67 | `tests/test_phase2_executable_validation.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 68 | `tests/test_phase2_truth_and_corp_actions.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 69 | `tests/test_phase3_quant_and_tax.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 70 | `tests/test_phase3_security_boundary.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 71 | `tests/test_phase3_validation.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 72 | `tests/test_phase4_alpha_v3_and_cpcv.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 72 | `tests/test_phase4_alpha_v3_and_cpcv.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 73 | `tests/test_phase4_execution_and_copilot.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 74 | `tests/test_phase4_recovery_and_freshness.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 74 | `tests/test_phase4_recovery_and_freshness.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 75 | `tests/test_phase5_hardening.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 76 | `tests/test_phase6_features.py` | Overhaul/New (+11) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 76 | `tests/test_phase6_features.py` | Overhaul/New (+13) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 77 | `tests/test_phase6_ui_endpoints.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 78 | `tests/test_phase7_flow_and_pead.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 79 | `tests/test_phase7_soak_and_chaos.py` | Overhaul/New (+13) | Included (Hermetic) | Concurrent read/write SQLite soak, memory-guard eviction, & vendor 429/401 chaos tests |
 | 79 | `tests/test_phase8_hmm_and_conformal.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 80 | `tests/test_phase9_spillover_and_policy.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 81 | `tests/test_point_in_time_ttm.py` | Blueprint (89) | Included (Hermetic) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
