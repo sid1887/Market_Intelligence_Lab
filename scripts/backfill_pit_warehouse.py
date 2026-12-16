@@ -228,6 +228,7 @@ def run_warehouse_backfill(
     harvest_remote: bool = False,
     upload_azure: bool = False,
     dry_run: bool = False,
+    manifest_output_path: str = "data/pit_warehouse_manifest.json",
 ) -> Dict[str, Any]:
     """
     Executes idempotent PIT warehouse normalization, carry-forward duplicate flagging,
@@ -292,7 +293,7 @@ def run_warehouse_backfill(
         "adjustment_stats": adj_stats,
     }
 
-    manifest_path = Path("data/pit_warehouse_manifest.json")
+    manifest_path = Path(manifest_output_path)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, default=str)

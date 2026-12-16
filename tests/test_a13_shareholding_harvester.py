@@ -219,9 +219,14 @@ def test_shareholding_harvester_worker_dispatcher_path(tmp_path):
 
 def test_backfill_pit_warehouse_isolates_custom_db_path(tmp_path):
     """Regression: run_warehouse_backfill(db_path=custom) must route NSEShareholdingHarvester strictly to custom DB."""
+    from pathlib import Path
     from types import SimpleNamespace
     import sys
     from scripts.backfill_pit_warehouse import run_warehouse_backfill
+
+    repo_manifest_path = Path("data/pit_warehouse_manifest.json")
+    manifest_before = repo_manifest_path.read_bytes() if repo_manifest_path.exists() else None
+    custom_manifest_path = tmp_path / "pit_warehouse_manifest.json"
 
     custom_path = tmp_path / "custom_backfill.db"
     decoy_default_path = tmp_path / "decoy_default.db"
@@ -275,7 +280,14 @@ def test_backfill_pit_warehouse_isolates_custom_db_path(tmp_path):
             harvest_remote=True,
             upload_azure=False,
             dry_run=False,
+            manifest_output_path=str(custom_manifest_path),
         )
+
+    assert custom_manifest_path.exists()
+    if manifest_before is not None:
+        assert repo_manifest_path.read_bytes() == manifest_before
+    else:
+        assert not repo_manifest_path.exists()
 
     with custom_db.get_readonly_connection() as conn:
         custom_rows = conn.execute(
