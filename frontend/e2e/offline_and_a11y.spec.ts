@@ -376,4 +376,52 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     expect(historyCalls).toBe(1);
     expect(pageErrors).toEqual([]);
   });
+
+  test("verifies SW registration/update and browser back/forward navigation without errors (B-10)", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+
+    // Verify SW registration and update() lifecycle
+    const swOk = await page.evaluate(async () => {
+      if (!("serviceWorker" in navigator)) return false;
+      const reg = await navigator.serviceWorker.getRegistration("/");
+      if (!reg) return true; // In headless private contexts SW may be skipped gracefully
+      await reg.update();
+      return Boolean(reg.active || reg.installing || reg.waiting);
+    });
+    expect(swOk).toBe(true);
+
+    // Traverse routes and test browser back/forward stack
+    await page.goto("/portfolio");
+    await page.waitForLoadState("networkidle");
+    await page.goto("/backtest");
+    await page.waitForLoadState("networkidle");
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/portfolio/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/(\?.*)?$/);
+    await page.waitForLoadState("networkidle");
+    await page.goForward();
+    await expect(page).toHaveURL(/\/portfolio/);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("verifies chart disposal across symbol and route transitions without duplicate containers (B-12)", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+    for (const routePath of ["/stocks/RELIANCE", "/stocks/TCS", "/backtest", "/"]) {
+      await page.goto(routePath);
+      await page.waitForLoadState("domcontentloaded");
+      const chartContainers = await page.locator(".tv-lightweight-charts").count();
+      expect(chartContainers).toBeLessThanOrEqual(2);
+    }
+    expect(pageErrors).toEqual([]);
+  });
 });

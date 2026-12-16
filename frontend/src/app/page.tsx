@@ -304,7 +304,7 @@ export default function CockpitPage() {
       if (symParam) {
         urlSym = symParam.toUpperCase();
         setSelectedSymbol(urlSym);
-        if (window.innerWidth < 1024) {
+        if (window.innerWidth < 1024 && params.get("inspect") === "1") {
           setIsMobileInspectorOpen(true);
         }
       }

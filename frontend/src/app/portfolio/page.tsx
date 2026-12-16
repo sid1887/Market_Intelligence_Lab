@@ -8,7 +8,24 @@ import { motion, AnimatePresence } from "framer-motion";
 import Navbar from "@/components/Navbar";
 import { BentoCard } from "@/components/ui/BentoCard";
 import { AnimatedTabs } from "@/components/ui/AnimatedTabs";
-import { PositionsTable, OrdersBlotter, CapitalSeedModal, CapitalUtilizationGauge, RealTradebookPanel, TraderDNAPanel } from "@/components/portfolio";
+import { PositionsTable, CapitalUtilizationGauge } from "@/components/portfolio";
+
+const OrdersBlotter = dynamic(
+  () => import("@/components/portfolio/OrdersBlotter").then((m) => m.OrdersBlotter),
+  { ssr: false }
+);
+const CapitalSeedModal = dynamic(
+  () => import("@/components/portfolio/CapitalSeedModal").then((m) => m.CapitalSeedModal),
+  { ssr: false }
+);
+const RealTradebookPanel = dynamic(
+  () => import("@/components/portfolio/RealTradebookPanel").then((m) => m.RealTradebookPanel),
+  { ssr: false }
+);
+const TraderDNAPanel = dynamic(
+  () => import("@/components/portfolio/TraderDNAPanel").then((m) => m.TraderDNAPanel),
+  { ssr: false }
+);
 import {
   fetchPortfolioSummary,
   fetchPortfolioPositions,

@@ -32,7 +32,7 @@ import {
   Filter,
   BarChart2
 } from "lucide-react";
-import CompareTerminal from "@/components/CompareTerminal";
+const CompareTerminal = dynamic(() => import("@/components/CompareTerminal"), { ssr: false });
 
 // SSR-Isolated lightweight-charts visualizer
 const BacktestChart = dynamic(() => import("@/components/BacktestChart"), {

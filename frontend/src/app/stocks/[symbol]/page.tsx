@@ -19,8 +19,10 @@ const StockChart = dynamic(withRetry(() => import("@/components/StockChart")), {
 });
 
 import InvestmentMemoCard, { InvestmentMemo } from "@/components/InvestmentMemoCard";
-import UnifiedIntelligenceHub, { Disclosure } from "@/components/UnifiedIntelligenceHub";
-import QuarterlyFinancialsCard, { QuarterlyStatement } from "@/components/QuarterlyFinancialsCard";
+import type { Disclosure } from "@/components/UnifiedIntelligenceHub";
+import type { QuarterlyStatement } from "@/components/QuarterlyFinancialsCard";
+const UnifiedIntelligenceHub = dynamic(() => import("@/components/UnifiedIntelligenceHub"), { ssr: false });
+const QuarterlyFinancialsCard = dynamic(() => import("@/components/QuarterlyFinancialsCard"), { ssr: false });
 const StockQuantilesAndShapPanel = dynamic(() => import("@/components/StockQuantilesAndShapPanel"), { ssr: false });
 import { NewsArticle } from "@/components/NewsImpactCard";
 import { FactorPentagonRadar } from "@/components/FactorPentagonRadar";

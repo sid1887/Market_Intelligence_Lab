@@ -1,11 +1,13 @@
 import React, { Suspense } from "react";
 import type { Metadata, Viewport } from "next";
+import dynamic from "next/dynamic";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import TopographicBackground from "@/components/TopographicBackground";
-import GlobalCopilotHost from "@/components/GlobalCopilotHost";
-import SystemLogsDrawer from "@/components/SystemLogsDrawer";
 import SessionUnlockGate from "@/components/SessionUnlockGate";
 import "./globals.css";
+
+const GlobalCopilotHost = dynamic(() => import("@/components/GlobalCopilotHost"), { ssr: false });
+const SystemLogsDrawer = dynamic(() => import("@/components/SystemLogsDrawer"), { ssr: false });
 
 const inter = Inter({
   subsets: ["latin"],

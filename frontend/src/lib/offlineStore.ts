@@ -68,9 +68,22 @@ export function registerServiceWorkerSafely(): void {
   window.addEventListener(
     "load",
     () => {
-      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {
-        // Non-fatal in private browsing / localhost self-signed setups
-      });
+      navigator.serviceWorker
+        .register("/sw.js", { scope: "/" })
+        .then((reg) => {
+          reg.addEventListener("updatefound", () => {
+            const installing = reg.installing;
+            if (!installing) return;
+            installing.addEventListener("statechange", () => {
+              if (installing.state === "installed" && navigator.serviceWorker.controller) {
+                window.dispatchEvent(new CustomEvent("mil:sw-updated"));
+              }
+            });
+          });
+        })
+        .catch(() => {
+          // Non-fatal in private browsing / localhost self-signed setups
+        });
     },
     { once: true }
   );
