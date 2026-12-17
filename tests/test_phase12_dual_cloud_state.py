@@ -149,3 +149,40 @@ def test_health_endpoint_reports_durable_state_modes(tmp_path, monkeypatch):
         data = resp.json()
         assert data["durable_state_status"] == expected_status
         assert data["durable_backends_active"] == expected_backends
+
+
+def test_c09_lifespan_shutdown_calls_flush_sync_and_handles_failure(tmp_path, monkeypatch):
+    """C-09: FastAPI lifespan shutdown invokes flush_sync() and handles failure without masking shutdown."""
+    db = _make_seeded_db(tmp_path)
+    monkeypatch.setenv("MIL_DISABLE_JOB_WORKER", "1")
+    monkeypatch.setenv("CLOUD_LIGHTWEIGHT_MODE", "true")
+
+    mgr = DurableStateManager(db=db, client=MagicMock(spec=AzureBlobClient), github_client=MagicMock(spec=GitHubRepoStateClient))
+    flush_calls = []
+
+    def _ok_flush():
+        flush_calls.append("ok")
+        return True
+
+    monkeypatch.setattr(mgr, "flush_sync", _ok_flush)
+    monkeypatch.setattr(DurableStateManager, "get_instance", classmethod(lambda cls, db=None, m=mgr: m))
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+    assert flush_calls == ["ok"]
+
+    def _failing_flush():
+        flush_calls.append("fail")
+        raise RuntimeError("simulated cloud flush failure")
+
+    monkeypatch.setattr(mgr, "flush_sync", _failing_flush)
+
+    # Shutdown must complete cleanly even when flush_sync raises
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+    assert flush_calls == ["ok", "fail"]
+
+    with db.get_connection() as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        wl_count = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
+        assert wl_count >= 1

@@ -491,6 +491,72 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     await page.route("**/api/v1/stocks/*/forecast**", (r) => r.fulfill({ status: 404, json: { detail: "none" } }));
     await page.route("**/api/v1/stocks/*/memo**", (r) => r.fulfill({ status: 404, json: { detail: "none" } }));
     await page.route("**/api/v1/stocks/*/news**", (r) => r.fulfill({ status: 200, json: [] }));
+    await page.route("**/api/v1/backtest/compare", (r) =>
+      r.fulfill({
+        status: 200,
+        json: {
+          start_date: "2024-10-21",
+          end_date: "2026-12-11",
+          benchmark_symbol: "BENCHMARK",
+          symbols: ["TCS", "INFY", "HCLTECH"],
+          normalized_series: [
+            { date: "2026-12-09", TCS: 100, INFY: 100, HCLTECH: 100, BENCHMARK: 100, EW_BASKET: 100 },
+            { date: "2026-12-10", TCS: 102, INFY: 101, HCLTECH: 101.5, BENCHMARK: 100.5, EW_BASKET: 101.5 },
+            { date: "2026-12-11", TCS: 103, INFY: 101.5, HCLTECH: 102, BENCHMARK: 101, EW_BASKET: 102.1 },
+          ],
+          drawdown_series: [
+            { date: "2026-12-09", TCS: 0, INFY: 0, HCLTECH: 0, BENCHMARK: 0, EW_BASKET: 0 },
+            { date: "2026-12-10", TCS: 0, INFY: 0, HCLTECH: 0, BENCHMARK: 0, EW_BASKET: 0 },
+            { date: "2026-12-11", TCS: 0, INFY: 0, HCLTECH: 0, BENCHMARK: 0, EW_BASKET: 0 },
+          ],
+          comparison_metrics: {
+            TCS: {
+              symbol: "TCS",
+              company_name: "TCS",
+              sector: "IT",
+              total_return_pct: 3.0,
+              cagr_pct: 12.0,
+              annualized_volatility_pct: 14.0,
+              sharpe_ratio: 1.1,
+              max_drawdown_pct: 4.0,
+              beta_to_bench: 0.9,
+            },
+            INFY: {
+              symbol: "INFY",
+              company_name: "INFY",
+              sector: "IT",
+              total_return_pct: 1.5,
+              cagr_pct: 8.0,
+              annualized_volatility_pct: 15.0,
+              sharpe_ratio: 0.8,
+              max_drawdown_pct: 5.0,
+              beta_to_bench: 1.0,
+            },
+            HCLTECH: {
+              symbol: "HCLTECH",
+              company_name: "HCLTECH",
+              sector: "IT",
+              total_return_pct: 2.0,
+              cagr_pct: 9.0,
+              annualized_volatility_pct: 14.5,
+              sharpe_ratio: 0.9,
+              max_drawdown_pct: 4.5,
+              beta_to_bench: 0.95,
+            },
+          },
+          correlation_matrix: {
+            TCS: { TCS: 1, INFY: 0.7, HCLTECH: 0.65 },
+            INFY: { TCS: 0.7, INFY: 1, HCLTECH: 0.68 },
+            HCLTECH: { TCS: 0.65, INFY: 0.68, HCLTECH: 1 },
+          },
+          radar_scores: {
+            TCS: { quality: 80, momentum: 75, trend: 70, volatility: 65 },
+            INFY: { quality: 78, momentum: 68, trend: 65, volatility: 60 },
+            HCLTECH: { quality: 76, momentum: 70, trend: 68, volatility: 62 },
+          },
+        },
+      })
+    );
     await page.route("**/api/v1/backtest/run", (r) =>
       r.fulfill({
         status: 200,
@@ -590,7 +656,14 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
       return lc && lc.byKind.BacktestEquity.active === 1 && lc.byKind.BacktestDrawdown.active === 1;
     });
 
-    // 3. Client-side transition back to / -> BacktestEquity & BacktestDrawdown must both be disposed
+    // 2b. Switch to Multi-Asset Cross-Sectional Comparison tab -> BacktestCompareChart must mount
+    await page.locator("button:has-text('Multi-Asset Cross-Sectional Comparison')").click();
+    await page.waitForFunction(() => {
+      const lc = (window as any).__milChartLifecycle;
+      return lc && lc.byKind.BacktestCompare.created >= 1 && lc.byKind.BacktestCompare.active === 1;
+    });
+
+    // 3. Client-side transition back to / -> BacktestEquity, BacktestDrawdown, & BacktestCompare must all be disposed
     await page.locator("a[href='/']:visible").first().click();
     await expect(page).toHaveURL(/\/(\?.*)?$/);
     await page.waitForFunction(() => {
@@ -599,6 +672,7 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
         lc &&
         lc.byKind.BacktestEquity.removed >= 1 &&
         lc.byKind.BacktestDrawdown.removed >= 1 &&
+        lc.byKind.BacktestCompare.removed >= 1 &&
         lc.total.active === 0
       );
     });
@@ -607,7 +681,70 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     expect(finalStats.byKind.StockChart.removed).toBe(finalStats.byKind.StockChart.created);
     expect(finalStats.byKind.BacktestEquity.removed).toBe(finalStats.byKind.BacktestEquity.created);
     expect(finalStats.byKind.BacktestDrawdown.removed).toBe(finalStats.byKind.BacktestDrawdown.created);
+    expect(finalStats.byKind.BacktestCompare.removed).toBe(finalStats.byKind.BacktestCompare.created);
+    expect(finalStats.byKind.BacktestCompare.created).toBeGreaterThanOrEqual(1);
     expect(finalStats.total.active).toBe(0);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("B-09/C-04: usePlatformEvents handles normal SSE events, malformed payloads, EOF reconnect with Last-Event-ID, and unmount abort", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+
+    const streamRequests: Array<{ url: string; lastEventId: string | null }> = [];
+    await page.route("**/api/v1/events/stream**", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const lastEventId = req.headers()["last-event-id"] || url.searchParams.get("Last-Event-ID");
+      streamRequests.push({ url: req.url(), lastEventId });
+
+      if (streamRequests.length === 1) {
+        const body = [
+          "id: evt-1",
+          "event: TELEMETRY_TICK",
+          `data: ${JSON.stringify({ macro: { regime: "BULL", nifty_level: 24500, nifty_change_pct: 0.8 } })}`,
+          "",
+          "id: evt-2",
+          "event: PROGRESS",
+          `data: ${JSON.stringify({ job_id: "job-sse-1", stage: "INGEST", payload: { progress_pct: 45, message: "Fetching bhavcopy" } })}`,
+          "",
+          "event: PROGRESS",
+          "data: {malformed-json",
+          "",
+        ].join("\n");
+        await route.fulfill({
+          status: 200,
+          headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+          body,
+        });
+        return;
+      }
+
+      const body = [
+        "id: evt-3",
+        "event: TERMINAL",
+        `data: ${JSON.stringify({ job_id: "job-sse-1", stage: "SUCCEEDED", payload: { status: "SUCCEEDED", message: "SSE Sync Complete" } })}`,
+        "",
+      ].join("\n");
+      await route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+        body,
+      });
+    });
+
+    await page.goto("/");
+    await expect.poll(() => streamRequests.length, { timeout: 6000 }).toBeGreaterThanOrEqual(2);
+    expect(streamRequests[1].lastEventId).toBe("evt-2");
+    await expect(page.getByText("SSE Sync Complete")).toBeVisible({ timeout: 5000 });
+
+    const countBeforeNav = streamRequests.length;
+    await page.locator("a[href='/backtest']:visible").first().click();
+    await expect(page).toHaveURL(/\/backtest/);
+    await page.waitForTimeout(1500);
+    expect(streamRequests.length).toBe(countBeforeNav);
     expect(pageErrors).toEqual([]);
   });
 });

@@ -179,6 +179,14 @@ export function usePlatformEvents() {
             const chunk = decoder.decode(value, { stream: true });
             parser.feed(chunk, handleEvent);
           }
+
+          if (!isDisposed && !controller.signal.aborted) {
+            setIsConnected(false);
+            reconnectTimeoutRef.current = setTimeout(() => {
+              reconnectDelayRef.current = Math.min(reconnectDelayRef.current * 2, 10000);
+              connectStream();
+            }, reconnectDelayRef.current);
+          }
         })
         .catch((err) => {
           if (controller.signal.aborted || isDisposed) return;

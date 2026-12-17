@@ -293,6 +293,13 @@ async def lifespan(app: FastAPI):
                 await daemon_task
             except asyncio.CancelledError:
                 pass
+        try:
+            from src.storage.durable_state import DurableStateManager
+            flushed = DurableStateManager.get_instance().flush_sync()
+            if not flushed:
+                logger.info("Shutdown durable state flush_sync() returned False (clean or no cloud backend).")
+        except Exception as flush_err:
+            logger.warning(f"Shutdown durable state flush_sync() failed non-fatally: {flush_err}")
 
 app = FastAPI(
     title="Market Intelligence Lab API",
