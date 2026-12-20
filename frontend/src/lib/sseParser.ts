@@ -11,6 +11,51 @@ export interface ServerSentEvent {
 
 export type EventCallback = (event: ServerSentEvent) => void;
 
+export const SSE_INITIAL_BACKOFF_MS = 1000;
+export const SSE_MAX_BACKOFF_MS = 10000;
+export const SSE_STABLE_CONNECTION_MS = 15000;
+
+/**
+ * Bounded exponential backoff for SSE reconnections.
+ * Reset policy: delay is NOT reset on HTTP 200 headers alone; it resets to
+ * SSE_INITIAL_BACKOFF_MS only after the stream remains open for at least
+ * SSE_STABLE_CONNECTION_MS (15s), so repeated immediate clean EOFs or errors
+ * back off 1s -> 2s -> 4s -> 8s -> 10s.
+ */
+export class SseBackoffController {
+  private delayMs = SSE_INITIAL_BACKOFF_MS;
+  private connectedAtMs: number | null = null;
+
+  public get currentDelayMs(): number {
+    return this.delayMs;
+  }
+
+  public markConnected(nowMs: number = Date.now()): void {
+    this.connectedAtMs = nowMs;
+  }
+
+  public markStable(nowMs: number = Date.now()): boolean {
+    if (this.connectedAtMs !== null && nowMs - this.connectedAtMs >= SSE_STABLE_CONNECTION_MS) {
+      this.delayMs = SSE_INITIAL_BACKOFF_MS;
+      return true;
+    }
+    return false;
+  }
+
+  public consumeReconnectDelay(nowMs: number = Date.now()): number {
+    this.markStable(nowMs);
+    const delay = this.delayMs;
+    this.delayMs = Math.min(this.delayMs * 2, SSE_MAX_BACKOFF_MS);
+    this.connectedAtMs = null;
+    return delay;
+  }
+
+  public reset(): void {
+    this.delayMs = SSE_INITIAL_BACKOFF_MS;
+    this.connectedAtMs = null;
+  }
+}
+
 export class RobustSSEParser {
   private buffer = "";
 

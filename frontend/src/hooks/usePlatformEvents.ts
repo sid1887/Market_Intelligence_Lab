@@ -8,7 +8,12 @@ import {
   MacroResponse,
   SupervisorStatus,
 } from "@/lib/api";
-import { RobustSSEParser, ServerSentEvent } from "@/lib/sseParser";
+import {
+  RobustSSEParser,
+  ServerSentEvent,
+  SseBackoffController,
+  SSE_STABLE_CONNECTION_MS,
+} from "@/lib/sseParser";
 
 export interface ActivePlatformJob {
   job_id: string;
@@ -44,8 +49,11 @@ export function usePlatformEvents() {
 
   const lastEventIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const activeReaderRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const reconnectDelayRef = useRef<number>(1000);
+  const stableTimerRef = useRef<NodeJS.Timeout | null>(null);
+  // Reset backoff only after SSE_STABLE_CONNECTION_MS (15s) of open stream, never on HTTP 200 alone.
+  const backoffRef = useRef<SseBackoffController>(new SseBackoffController());
 
   const dismissActiveJob = useCallback(() => {
     setActiveJob(null);
@@ -147,6 +155,17 @@ export function usePlatformEvents() {
 
       const parser = new RobustSSEParser();
 
+      const scheduleReconnect = () => {
+        if (stableTimerRef.current) {
+          clearTimeout(stableTimerRef.current);
+          stableTimerRef.current = null;
+        }
+        const delay = backoffRef.current.consumeReconnectDelay(Date.now());
+        reconnectTimeoutRef.current = setTimeout(() => {
+          connectStream();
+        }, delay);
+      };
+
       fetch(url.toString(), {
         method: "GET",
         headers: {
@@ -165,27 +184,37 @@ export function usePlatformEvents() {
 
           setIsConnected(true);
           setError(null);
-          reconnectDelayRef.current = 1000; // Reset backoff on successful connect
+          backoffRef.current.markConnected(Date.now());
+          if (stableTimerRef.current) {
+            clearTimeout(stableTimerRef.current);
+          }
+          stableTimerRef.current = setTimeout(() => {
+            backoffRef.current.markStable(Date.now());
+          }, SSE_STABLE_CONNECTION_MS);
 
           const reader = response.body.getReader();
+          activeReaderRef.current = reader;
           const decoder = new TextDecoder();
 
-          while (!isDisposed) {
-            const { done, value } = await reader.read();
-            if (done) {
-              parser.flush(handleEvent);
-              break;
+          try {
+            while (!isDisposed && !controller.signal.aborted) {
+              const { done, value } = await reader.read();
+              if (done) {
+                parser.flush(handleEvent);
+                break;
+              }
+              const chunk = decoder.decode(value, { stream: true });
+              parser.feed(chunk, handleEvent);
             }
-            const chunk = decoder.decode(value, { stream: true });
-            parser.feed(chunk, handleEvent);
+          } finally {
+            if (activeReaderRef.current === reader) {
+              activeReaderRef.current = null;
+            }
           }
 
           if (!isDisposed && !controller.signal.aborted) {
             setIsConnected(false);
-            reconnectTimeoutRef.current = setTimeout(() => {
-              reconnectDelayRef.current = Math.min(reconnectDelayRef.current * 2, 10000);
-              connectStream();
-            }, reconnectDelayRef.current);
+            scheduleReconnect();
           }
         })
         .catch((err) => {
@@ -193,12 +222,7 @@ export function usePlatformEvents() {
           console.warn("Platform SSE Stream error:", err.message);
           setIsConnected(false);
           setError(err.message || "Disconnected");
-
-          // Schedule reconnection with backoff
-          reconnectTimeoutRef.current = setTimeout(() => {
-            reconnectDelayRef.current = Math.min(reconnectDelayRef.current * 2, 10000);
-            connectStream();
-          }, reconnectDelayRef.current);
+          scheduleReconnect();
         });
     };
 
@@ -281,7 +305,14 @@ export function usePlatformEvents() {
       isDisposed = true;
       if (reconnectTimeoutRef.current) {
         clearTimeout(reconnectTimeoutRef.current);
+        reconnectTimeoutRef.current = null;
       }
+      if (stableTimerRef.current) {
+        clearTimeout(stableTimerRef.current);
+        stableTimerRef.current = null;
+      }
+      activeReaderRef.current?.cancel("unmount").catch(() => {});
+      activeReaderRef.current = null;
       abortControllerRef.current?.abort();
       setIsConnected(false);
     };

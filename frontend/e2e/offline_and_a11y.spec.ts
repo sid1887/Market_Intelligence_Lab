@@ -747,4 +747,82 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     expect(streamRequests.length).toBe(countBeforeNav);
     expect(pageErrors).toEqual([]);
   });
+
+  test("B-09/C-04: usePlatformEvents aborts active open fetch/reader stream on client-side unmount without scheduling reconnect", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const state = {
+        opened: 0,
+        aborted: false,
+        readerCancelled: false,
+        abortedAfterUnmount: false,
+      };
+      (window as any).__sseActiveStreamState = state;
+
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/v1/events/stream")) {
+          return origFetch(input, init);
+        }
+
+        state.opened += 1;
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const firstEvent =
+              "id: live-1\nevent: TELEMETRY_TICK\ndata: " +
+              JSON.stringify({ macro: { regime: "BULL", nifty_level: 24500, nifty_change_pct: 0.5 } }) +
+              "\n\n";
+            controller.enqueue(encoder.encode(firstEvent));
+          },
+          cancel() {
+            state.readerCancelled = true;
+          },
+        });
+
+        if (init?.signal) {
+          init.signal.addEventListener(
+            "abort",
+            () => {
+              state.aborted = true;
+            },
+            { once: true }
+          );
+        }
+
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+          })
+        );
+      };
+    });
+
+    await page.goto("/");
+    await page.waitForFunction(() => {
+      const st = (window as any).__sseActiveStreamState;
+      return st && st.opened === 1 && !st.aborted && !st.readerCancelled;
+    });
+
+    await page.locator("a[href='/backtest']:visible").first().click();
+    await expect(page).toHaveURL(/\/backtest/);
+
+    await page.waitForFunction(() => {
+      const st = (window as any).__sseActiveStreamState;
+      return st && st.aborted === true && st.readerCancelled === true;
+    });
+
+    await page.waitForTimeout(1500);
+    const finalState = await page.evaluate(() => (window as any).__sseActiveStreamState);
+    expect(finalState.opened).toBe(1);
+    expect(finalState.aborted).toBe(true);
+    expect(finalState.readerCancelled).toBe(true);
+    expect(pageErrors).toEqual([]);
+  });
 });
