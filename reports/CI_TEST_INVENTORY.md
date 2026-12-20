@@ -3,10 +3,10 @@
 - **Total `tests/test_*.py` in repository:** `105` (`89` original blueprint files + `16` post-blueprint overhaul/new files)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `16` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py` + `test_phase1_milz_prototype.py` + `test_study_disposable_compaction.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 10-shard matrix):** `65` files (`49` blueprint + `16` overhaul/new; `408` collected test IDs, `0` duplicates, `0` omissions)
-- **Excluded from `.github/workflows/ci.yml`:** `40` blueprint files (`24` reference `data/market_lab.db` directly; `16` offline timeout/legacy/external-provider)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 10-shard matrix):** `68` files (`52` blueprint + `16` overhaul/new; `427` collected test IDs, `0` duplicates, `0` omissions)
+- **Excluded from `.github/workflows/ci.yml`:** `37` blueprint files (`24` reference `data/market_lab.db` directly; `13` offline timeout/legacy/external-provider)
 
-> **10-Shard Rebalance Summary (2026-12-20):** Rebalanced `.github/workflows/ci.yml` from `8` to `10` shards (`phase3-tournament` split from `phase3-validation`; `phase4-recovery-a` split into `phase4-recovery-a1` and `phase4-recovery-a2`; `tests/test_phase1_market_data_truth.py` moved from `fast-1` to `phase7-flow-pead`) without weakening, skipping, or omitting any test (`408/408` exact partition verified via `--collect-only`).
+> **Exclusion-Reduction Batch Summary (2026-12-20):** Audited the `16` non-DB/timeout/legacy excluded candidates and isolated **`3` more blueprint files** (`test_milestone_b3_3.py`, `test_ml_correctness_and_benchmark.py`, `test_multi_horizon_engine.py`) into `phase3-validation` (`65 -> 68` included, `40 -> 37` excluded; `408 -> 427` collected test IDs, `0` dupes/omissions). No assertions weakened, no tests skipped, no production DB accessed.
 
 ## Complete File-by-File Disposition
 
@@ -46,7 +46,7 @@
 | 32 | `tests/test_milestone2_4_reports.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
 | 33 | `tests/test_milestone_b3_1.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
 | 34 | `tests/test_milestone_b3_2.py` | Blueprint (89) | Excluded | References live data/market_lab.db and external network/provider client |
-| 35 | `tests/test_milestone_b3_3.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
+| 35 | `tests/test_milestone_b3_3.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: asserts UNIQUE (symbol, period_end_date) autoindex + migration 0017 dropped redundant indexes |
 | 36 | `tests/test_milestone_b4.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
 | 37 | `tests/test_milestone_b4_1.py` | Blueprint (89) | Included (phase3-validation) | Isolated in Batch 1: fixture updated with migration 0018 NOT NULL is_volume_spike_* defaults |
 | 38 | `tests/test_milestone_b4_2_screener.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
@@ -63,10 +63,10 @@
 | 49 | `tests/test_milestone_b8_backtest.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
 | 50 | `tests/test_milestone_b9_compounding.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
 | 51 | `tests/test_milz_compression_and_10y_ml.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
-| 52 | `tests/test_ml_correctness_and_benchmark.py` | Blueprint (89) | Excluded | External network/provider client references & benchmark; fails under hermetic offline mode |
+| 52 | `tests/test_ml_correctness_and_benchmark.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: TRI/PRI mixing fixture updated to canonical EXCHANGE_OFFICIAL/final_settled rows |
 | 53 | `tests/test_ml_explainability_and_purge.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 54 | `tests/test_ml_lifecycle.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 55 | `tests/test_multi_horizon_engine.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
+| 55 | `tests/test_multi_horizon_engine.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: multi_horizon_db fixture updated to canonical EXCHANGE_OFFICIAL/final_settled rows |
 | 56 | `tests/test_nse_archive_fetcher.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 57 | `tests/test_nse_mcp_integration.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 58 | `tests/test_offline_governance.py` | Blueprint (89) | Excluded | References live data/market_lab.db and external network/provider client |

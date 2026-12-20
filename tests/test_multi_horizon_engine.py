@@ -54,8 +54,8 @@ def multi_horizon_db(tmp_path):
                 conn.execute("""
                     INSERT INTO ohlcv_daily (
                         symbol, trading_date, series, open, high, low, close, volume,
-                        is_synthetic, is_eligible_for_training, data_status, source, retrieval_timestamp
-                    ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, 50000, 0, 1, 'CONFIRMED', 'nse_bhavcopy', '2026-01-01T00:00:00Z')
+                        is_synthetic, is_eligible_for_training, data_status, provenance_class, source, retrieval_timestamp
+                    ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, 50000, 0, 1, 'final_settled', 'EXCHANGE_OFFICIAL', 'nse_bhavcopy', '2026-01-01T00:00:00Z')
                 """, (sym, d, p, p + 2, p - 2, p))
 
                 conn.execute("""

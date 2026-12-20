@@ -90,6 +90,9 @@ jobs:
               tests/test_copilot_adaptive_live.py
               tests/test_milestone_b4_1.py
               tests/test_phase1_milz_prototype.py
+              tests/test_milestone_b3_3.py
+              tests/test_ml_correctness_and_benchmark.py
+              tests/test_multi_horizon_engine.py
               -k "not test_full_synthetic_tournament_execution"
           - name: phase3-tournament
             needs_next_build: false

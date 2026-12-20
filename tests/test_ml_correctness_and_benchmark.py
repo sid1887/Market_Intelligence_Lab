@@ -162,9 +162,9 @@ def test_tri_and_pri_endpoints_are_never_mixed(tmp_path):
         """)
         # Day 1: stock = 100, Day 6: stock = 110
         conn.execute("""
-            INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp, provenance_class, is_synthetic)
-            VALUES ('BETA', '2026-02-01', 'EQ', 100, 101, 99, 100, 1000, 'yfinance', '2026-11-06', 'VENDOR_OBSERVED', 0),
-                   ('BETA', '2026-02-06', 'EQ', 110, 111, 109, 110, 1000, 'yfinance', '2026-11-06', 'VENDOR_OBSERVED', 0);
+            INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, volume, source, retrieval_timestamp, provenance_class, data_status, is_eligible_for_training, is_synthetic)
+            VALUES ('BETA', '2026-02-01', 'EQ', 100, 101, 99, 100, 1000, 'nse_bhavcopy', '2026-11-06', 'EXCHANGE_OFFICIAL', 'final_settled', 1, 0),
+                   ('BETA', '2026-02-06', 'EQ', 110, 111, 109, 110, 1000, 'nse_bhavcopy', '2026-11-06', 'EXCHANGE_OFFICIAL', 'final_settled', 1, 0);
         """)
         # Day 1 has TRI only; Day 6 has PRI only
         conn.execute("""

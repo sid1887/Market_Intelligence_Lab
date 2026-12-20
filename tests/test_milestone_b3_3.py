@@ -225,11 +225,22 @@ class TestMilestoneB33FundamentalsAndRatios(unittest.TestCase):
                 if expected_col in ("revenue", "ebitda", "net_profit", "eps", "total_debt", "total_equity"):
                     self.assertEqual(cols_a[expected_col], "REAL")
 
-            # Check indexes
-            cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_fsq_symbol_period';")
-            self.assertIsNotNone(cursor.fetchone())
-            cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_fsa_symbol_period';")
-            self.assertIsNotNone(cursor.fetchone())
+            # Check unique indexes cover (symbol, period_end_date); migration 0017 dropped redundant secondary indexes
+            for tbl, dropped_idx in (
+                ("financial_statements_quarterly", "idx_fsq_symbol_period"),
+                ("financial_statements_annual", "idx_fsa_symbol_period"),
+            ):
+                idx_rows = conn.execute(f"PRAGMA index_list({tbl});").fetchall()
+                has_sym_period_unique = False
+                for ir in idx_rows:
+                    if int(ir["unique"]) == 1:
+                        icols = [c["name"] for c in conn.execute(f"PRAGMA index_info('{ir['name']}');").fetchall()]
+                        if icols[:2] == ["symbol", "period_end_date"]:
+                            has_sym_period_unique = True
+                            break
+                self.assertTrue(has_sym_period_unique, f"Missing UNIQUE (symbol, period_end_date) index on {tbl}")
+                cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name=?;", (dropped_idx,))
+                self.assertIsNone(cursor.fetchone(), f"Redundant index {dropped_idx} should be dropped by migration 0017")
 
 
 if __name__ == "__main__":
