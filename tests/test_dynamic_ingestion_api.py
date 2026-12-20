@@ -8,17 +8,66 @@ Verifies Phase 1 to Phase 4 endpoints:
 """
 
 import pytest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
+
+import src.api.utils as api_utils
+import src.api.routes_market as routes_market
+import src.api.main as api_main
 from src.api.main import app
+from src.client.news_client import NewsClient
 from src.copilot.deliberation import MultiAgentDeliberationEngine
+from src.storage.database import DatabaseManager
 
 client = TestClient(app)
 
+SAMPLE_NEWS_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Google News</title>
+    <item>
+      <title>Suzlon Energy Secures 300 MW Wind Project - The Economic Times</title>
+      <link>https://news.google.com/articles/CAIiEO12345</link>
+      <pubDate>Sun, 01 Nov 2026 15:21:00 GMT</pubDate>
+      <description>Suzlon Energy Secures 300 MW Wind Project</description>
+      <source url="https://economictimes.indiatimes.com">The Economic Times</source>
+    </item>
+  </channel>
+</rss>
+"""
 
-def test_system_ingest_endpoint():
+
+@pytest.fixture(autouse=True)
+def isolated_ingestion_db(tmp_path):
+    db_file = str(tmp_path / "dynamic_ingestion_api.db")
+    db = DatabaseManager(db_file)
+    db.init_schema()
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO securities_master (
+                symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at
+            ) VALUES ('SUZLON', 'Suzlon Energy Ltd', 'INE040H01021', 'Power', 'Energy', 'Utilities', 1, '2026-11-06T00:00:00Z')
+            """
+        )
+    news_client = NewsClient(db)
+    with patch.object(news_client.session, "get") as mock_get:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.content = SAMPLE_NEWS_RSS.encode("utf-8")
+        mock_get.return_value = mock_resp
+        news_client.fetch_latest_news("SUZLON", limit=5, force_refresh=True)
+
+    with patch.object(api_utils, "DATABASE_PATH", db_file), \
+         patch.object(routes_market, "DATABASE_PATH", db_file), \
+         patch.object(api_main, "DATABASE_PATH", db_file, create=True):
+        yield db_file
+
+
+def test_system_ingest_endpoint(isolated_ingestion_db):
     """Verify POST /api/v1/system/ingest returns success status and updates settled date without test DB contamination."""
-    with patch("src.pipeline.universe_ingestion.UniverseIngestionManager.execute_universe_ingestion") as mock_ingest:
+    with patch("src.pipeline.universe_ingestion.UniverseIngestionManager.__init__", lambda self, db_path=None: setattr(self, "db_path", isolated_ingestion_db) or setattr(self, "db", DatabaseManager(isolated_ingestion_db)) or None), \
+         patch("src.pipeline.universe_ingestion.UniverseIngestionManager.execute_universe_ingestion") as mock_ingest:
         mock_ingest.return_value = {
             "status": "SUCCESS",
             "settled_date": "2026-11-06",

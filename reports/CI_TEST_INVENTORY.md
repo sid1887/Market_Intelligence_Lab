@@ -3,10 +3,10 @@
 - **Total `tests/test_*.py` in repository:** `105` (`89` original blueprint files + `16` post-blueprint overhaul/new files)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `16` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py` + `test_phase1_milz_prototype.py` + `test_study_disposable_compaction.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 10-shard matrix):** `71` files (`55` blueprint + `16` overhaul/new; `445` collected test IDs, `0` duplicates, `0` omissions)
-- **Excluded from `.github/workflows/ci.yml`:** `34` blueprint files (`24` reference `data/market_lab.db` directly; `10` offline timeout/legacy/external-provider)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 10-shard matrix):** `74` files (`58` blueprint + `16` overhaul/new; `464` collected test IDs, `0` duplicates, `0` omissions)
+- **Excluded from `.github/workflows/ci.yml`:** `31` blueprint files (`24` reference `data/market_lab.db` directly; `7` offline timeout/legacy/external-provider)
 
-> **Exclusion-Reduction Batch 2 Summary (2026-12-20):** Audited the remaining `13` non-DB excluded candidates and isolated **`3` more blueprint files** (`test_event_study.py`, `test_milestone_b7_5_news.py`, `test_milestone_b8_backtest.py`) into `phase7-flow-pead` (`68 -> 71` included, `37 -> 34` excluded; `427 -> 445` collected test IDs, `0` dupes/omissions). No assertions weakened, no tests skipped, no production DB accessed.
+> **Exclusion-Reduction Batch 3 Summary (2026-12-20):** Audited the remaining `10` non-DB excluded candidates and isolated **`3` more blueprint files** (`test_backend_reliability.py` -> `fast-1`, `test_milz_compression_and_10y_ml.py` -> `phase3-validation`, `test_dynamic_ingestion_api.py` -> `phase7-flow-pead`; `71 -> 74` included, `34 -> 31` excluded; `445 -> 464` collected test IDs, `0` dupes/omissions). No assertions weakened, no tests skipped, no production DB accessed.
 
 ## Complete File-by-File Disposition
 
@@ -16,8 +16,8 @@
 | 2 | `tests/test_a13_shareholding_harvester.py` | Overhaul/New (+16) | Included (phase10-multimodal) | Isolated tmp_path/in-memory DB; zero network/live DB dependency (mocked NSE JSON payload) |
 | 3 | `tests/test_advanced_backtest_and_comparison.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
 | 4 | `tests/test_api_nan_handling.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
-| 5 | `tests/test_backend_enhancements.py` | Blueprint (89) | Excluded | External network/provider client references; fails under hermetic offline mode |
-| 6 | `tests/test_backend_reliability.py` | Blueprint (89) | Excluded | External network/provider client references; fails under hermetic offline mode |
+| 5 | `tests/test_backend_enhancements.py` | Blueprint (89) | Excluded | Legacy DP/WAL/auto-close expectations (15.34 vs 23.60 DP fee, 30000 vs 10000 WAL); requires contract reconciliation |
+| 6 | `tests/test_backend_reliability.py` | Blueprint (89) | Included (fast-1) | Isolated from exclusion list: temp DB for UniverseIngestionManager + 1,050-symbol disposable DB for cloud-safe ingestion |
 | 7 | `tests/test_cache.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 8 | `tests/test_closed_loop_pipeline.py` | Blueprint (89) | Excluded | Legacy unverified NSE/DYNAMIC rows rejected by canonical filter; /internal/export-state reads live data/market_lab.db |
 | 9 | `tests/test_composite_screener_pillars.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
@@ -29,7 +29,7 @@
 | 15 | `tests/test_durable_jobs_and_streaming.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 16 | `tests/test_durable_state.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 17 | `tests/test_dynamic_ingestion.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 18 | `tests/test_dynamic_ingestion_api.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
+| 18 | `tests/test_dynamic_ingestion_api.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: temp DB + patched DATABASE_PATH + mocked RSS XML + isolated UniverseIngestionManager |
 | 19 | `tests/test_event_study.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: fixed synthetic OHLC fixture (high >= close) rejected by invariant validator |
 | 20 | `tests/test_execution_engine.py` | Blueprint (89) | Excluded | Legacy pre-Phase-3 fee assertions (98.6 vs 75.42 actual fee engine); requires fee-model reconciliation |
 | 21 | `tests/test_external_api_telemetry.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
@@ -62,7 +62,7 @@
 | 48 | `tests/test_milestone_b7_forecasting.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
 | 49 | `tests/test_milestone_b8_backtest.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: temp DB seeded with verified EXCHANGE_OFFICIAL/TRI data + current /run & /presets contract |
 | 50 | `tests/test_milestone_b9_compounding.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
-| 51 | `tests/test_milz_compression_and_10y_ml.py` | Blueprint (89) | Excluded | Legacy fixture/schema mismatch under hermetic offline mode (predates Phase 0-4 migrations) |
+| 51 | `tests/test_milz_compression_and_10y_ml.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: file-backed tmp_path DB fixture avoiding _AutoCloseConnection across with-blocks |
 | 52 | `tests/test_ml_correctness_and_benchmark.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: TRI/PRI mixing fixture updated to canonical EXCHANGE_OFFICIAL/final_settled rows |
 | 53 | `tests/test_ml_explainability_and_purge.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 54 | `tests/test_ml_lifecycle.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |

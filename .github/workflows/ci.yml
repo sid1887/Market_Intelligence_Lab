@@ -43,6 +43,7 @@ jobs:
               tests/test_log_engine.py
               tests/test_phase5_hardening.py
               tests/test_phase6_ui_endpoints.py
+              tests/test_backend_reliability.py
           - name: fast-2
             needs_next_build: false
             run_invariants: false
@@ -93,6 +94,7 @@ jobs:
               tests/test_milestone_b3_3.py
               tests/test_ml_correctness_and_benchmark.py
               tests/test_multi_horizon_engine.py
+              tests/test_milz_compression_and_10y_ml.py
               -k "not test_full_synthetic_tournament_execution"
           - name: phase3-tournament
             needs_next_build: false
@@ -113,7 +115,7 @@ jobs:
           - name: phase7-flow-pead
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase7_flow_and_pead.py tests/test_phase1_market_data_truth.py tests/test_event_study.py tests/test_milestone_b7_5_news.py tests/test_milestone_b8_backtest.py -k "not test_tournament_runner_with_alpha_v2_features"
+            files: tests/test_phase7_flow_and_pead.py tests/test_phase1_market_data_truth.py tests/test_event_study.py tests/test_milestone_b7_5_news.py tests/test_milestone_b8_backtest.py tests/test_dynamic_ingestion_api.py -k "not test_tournament_runner_with_alpha_v2_features"
           - name: phase7-tournament
             needs_next_build: false
             run_invariants: false

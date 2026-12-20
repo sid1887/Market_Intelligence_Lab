@@ -33,7 +33,7 @@ def daemon_test_db(tmp_path):
     return db_file
 
 
-def test_optional_dependency_isolation():
+def test_optional_dependency_isolation(tmp_path):
     """Ensure modules gracefully handle absence of yfinance."""
     with patch.object(macro_client_module, "yf", None):
         client = macro_client_module.MacroClient()
@@ -42,7 +42,7 @@ def test_optional_dependency_isolation():
         assert len(data["indicators"]) >= 3
 
     with patch.object(universe_ingestion_module, "yf", None):
-        mgr = universe_ingestion_module.UniverseIngestionManager()
+        mgr = universe_ingestion_module.UniverseIngestionManager(db_path=str(tmp_path / "opt_dep.db"))
         sym, candles = mgr._fetch_symbol_candles("TCS")
         assert sym == "TCS"
         assert candles == []
@@ -232,12 +232,28 @@ def test_root_probe_and_health_endpoints():
     assert "status" in res_health.json()
 
 
-def test_cloud_safe_ingestion_universe_selection():
+def test_cloud_safe_ingestion_universe_selection(tmp_path):
     """Verify that run_cloud_safe_ingestion queries active equities without LIMIT 125 cap and uses 150 batches."""
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
     from src.api.routes_market import run_cloud_safe_ingestion, _CLOUD_INGEST_STATUS
-    from unittest.mock import patch
 
-    with patch("src.data.universe_expander.ingest_symbols_parallel") as mock_ingest, \
+    db_file = str(tmp_path / "cloud_ingest_universe.db")
+    db = DatabaseManager(db_file)
+    db.init_schema()
+    with db.write_transaction() as conn:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO securities_master (
+                symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active
+            ) VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-11-06T00:00:00Z', 1)
+            """,
+            [(f"EQ_{i:04d}", f"Equity {i}", f"INE{i:09d}") for i in range(1050)],
+        )
+
+    with patch.object(api_utils, "DATABASE_PATH", db_file), \
+         patch.object(routes_market, "DATABASE_PATH", db_file), \
+         patch("src.data.universe_expander.ingest_symbols_parallel") as mock_ingest, \
          patch("src.tasks.catalyst_engine.catalyst_engine.run_intraday_scan") as mock_cat, \
          patch("src.api.main.invalidate_screener_cache") as mock_inv:
 

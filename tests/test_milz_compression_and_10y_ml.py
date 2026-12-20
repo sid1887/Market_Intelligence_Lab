@@ -33,6 +33,13 @@ def _get_rss_mb() -> float:
         return 0.0
 
 
+@pytest.fixture
+def in_memory_db(tmp_path):
+    db = DatabaseManager(str(tmp_path / "milz_10y_ml.db"))
+    db.init_schema()
+    return db
+
+
 def test_milz_compression_engine_benchmark(tmp_path):
     """
     Benchmarks MilzArchiveEngine on 250,000 synthetic OHLCV + Bhavcopy microstructure rows:
