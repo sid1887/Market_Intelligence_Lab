@@ -106,7 +106,7 @@ jobs:
           - name: phase10-multimodal
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase10_multimodal_alpha.py tests/test_a13_shareholding_harvester.py tests/test_phase7_soak_and_chaos.py
+            files: tests/test_phase10_multimodal_alpha.py tests/test_a13_shareholding_harvester.py tests/test_phase7_soak_and_chaos.py tests/test_production_truth_and_copilot_integrity.py
 
     steps:
       - name: Checkout Repository
@@ -161,16 +161,20 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: "frontend/package.json"
 
       - name: Install Frontend Dependencies
         working-directory: frontend
         run: npm install
+
+      - name: Frontend Unit Tests (SW Update, SSE Backoff & Copilot Sanitizer)
+        working-directory: frontend
+        run: node --test --experimental-strip-types e2e/*.unit.ts
 
       - name: TypeScript Type Check & Next.js Production Build
         working-directory: frontend

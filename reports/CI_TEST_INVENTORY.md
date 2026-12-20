@@ -1,9 +1,9 @@
 # MIL CI Test File Inventory (Exact Reconciliation)
 
-- **Total `tests/test_*.py` in repository:** `102` (`89` original blueprint files + `10` overhaul files + `3` new A-13/Phase 7 files = `102`)
+- **Total `tests/test_*.py` in repository:** `103` (`89` original blueprint files + `10` overhaul files + `4` new A-13/Phase 7/Copilot-truth files = `103`)
 - **Original blueprint inventory (`Appendix E`):** `89` files
-- **Post-blueprint additions:** `13` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 8-shard matrix):** `60` files (`47` blueprint + `13` overhaul/new)
+- **Post-blueprint additions:** `14` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py`)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 8-shard matrix):** `61` files (`47` blueprint + `14` overhaul/new)
 - **Excluded from `.github/workflows/ci.yml`:** `42` blueprint files
 
 ## Complete File-by-File Disposition
@@ -96,19 +96,20 @@
 | 84 | `tests/test_portfolio_backtester.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 85 | `tests/test_post_phase7_hotfix.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 86 | `tests/test_production_pipeline.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
-| 87 | `tests/test_quant.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 88 | `tests/test_rebalance_and_screener_alignment.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
-| 89 | `tests/test_sse_ingestion_stream.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 90 | `tests/test_storage.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 91 | `tests/test_symbol_resolver.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 92 | `tests/test_synthetic_data_quarantine.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 93 | `tests/test_tearsheet_coalescing.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 94 | `tests/test_telegram_bot.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 95 | `tests/test_temporal_guard.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 96 | `tests/test_tradebook_engine.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 97 | `tests/test_truth_invariants.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
-| 98 | `tests/test_v8_engine_upgrade.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
-| 99 | `tests/test_validation.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 100 | `tests/test_vectorized_factor_suite.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 101 | `tests/test_volatility_engine.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 102 | `tests/test_web_push_sync.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 87 | `tests/test_production_truth_and_copilot_integrity.py` | Overhaul/New (+14) | Included (phase10-multimodal) | Isolated tmp_path DB; mocks LLM/yfinance; blocks reasoning leakage, fabricated defaults, bloat, & stale tournament |
+| 88 | `tests/test_quant.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 89 | `tests/test_rebalance_and_screener_alignment.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 90 | `tests/test_sse_ingestion_stream.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 91 | `tests/test_storage.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 92 | `tests/test_symbol_resolver.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 93 | `tests/test_synthetic_data_quarantine.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 94 | `tests/test_tearsheet_coalescing.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 95 | `tests/test_telegram_bot.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 96 | `tests/test_temporal_guard.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 97 | `tests/test_tradebook_engine.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 98 | `tests/test_truth_invariants.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 99 | `tests/test_v8_engine_upgrade.py` | Blueprint (89) | Excluded | References live/production `data/market_lab.db` or legacy DB fixture incompatible with hermetic tmp_path isolation |
+| 100 | `tests/test_validation.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 101 | `tests/test_vectorized_factor_suite.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 102 | `tests/test_volatility_engine.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 103 | `tests/test_web_push_sync.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
