@@ -34,9 +34,15 @@ export class SseBackoffController {
     this.connectedAtMs = nowMs;
   }
 
+  /**
+   * One-shot stable transition: resets delayMs to SSE_INITIAL_BACKOFF_MS once
+   * the active connection has been open for >= SSE_STABLE_CONNECTION_MS and
+   * clears connectedAtMs so later calls cannot re-trigger a reset from a stale timestamp.
+   */
   public markStable(nowMs: number = Date.now()): boolean {
     if (this.connectedAtMs !== null && nowMs - this.connectedAtMs >= SSE_STABLE_CONNECTION_MS) {
       this.delayMs = SSE_INITIAL_BACKOFF_MS;
+      this.connectedAtMs = null;
       return true;
     }
     return false;

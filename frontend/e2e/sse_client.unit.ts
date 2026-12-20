@@ -99,9 +99,36 @@ describe("SseBackoffController", () => {
     assert.equal(backoff.markStable(stableStart + SSE_STABLE_CONNECTION_MS - 1), false);
     assert.equal(backoff.currentDelayMs, 4000);
 
-    // Reaches stable threshold at 15,000ms -> resets to 1000ms
+    // Reaches stable threshold at 15,000ms -> resets to 1000ms (one-shot)
     assert.equal(backoff.markStable(stableStart + SSE_STABLE_CONNECTION_MS), true);
     assert.equal(backoff.currentDelayMs, SSE_INITIAL_BACKOFF_MS);
-    assert.equal(backoff.consumeReconnectDelay(stableStart + SSE_STABLE_CONNECTION_MS + 500), 1000);
+    // Subsequent markStable() without a new markConnected() must NOT re-trigger
+    assert.equal(backoff.markStable(stableStart + SSE_STABLE_CONNECTION_MS + 1000), false);
+
+    // Subsequent failed reconnects without another markConnected() must back off 1s -> 2s -> 4s -> 8s -> 10s
+    const afterStableDelays: number[] = [];
+    let t = stableStart + SSE_STABLE_CONNECTION_MS + 500;
+    for (let i = 0; i < 5; i++) {
+      afterStableDelays.push(backoff.consumeReconnectDelay(t));
+      t += afterStableDelays[afterStableDelays.length - 1];
+    }
+    assert.deepEqual(afterStableDelays, [1000, 2000, 4000, 8000, SSE_MAX_BACKOFF_MS]);
+  });
+
+  it("consumes stable timestamp once when disconnect occurs at >= 15s without prior markStable call", () => {
+    const backoff = new SseBackoffController();
+    const t0 = 200_000;
+    // Escalate delay first via immediate failure
+    backoff.markConnected(t0);
+    assert.equal(backoff.consumeReconnectDelay(t0 + 100), 1000);
+    assert.equal(backoff.currentDelayMs, 2000);
+
+    // Long-lived connection closes at >= 15s without prior timer markStable()
+    backoff.markConnected(t0 + 1100);
+    const disconnectAt = t0 + 1100 + SSE_STABLE_CONNECTION_MS;
+    assert.equal(backoff.consumeReconnectDelay(disconnectAt), 1000);
+    // Failed reconnects before next markConnected() must grow 2s -> 4s
+    assert.equal(backoff.consumeReconnectDelay(disconnectAt + 1000), 2000);
+    assert.equal(backoff.consumeReconnectDelay(disconnectAt + 3000), 4000);
   });
 });
