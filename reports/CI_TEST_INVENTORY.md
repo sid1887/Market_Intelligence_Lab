@@ -6,7 +6,7 @@
 - **Included in `.github/workflows/ci.yml` (`backend-quality` 10-shard matrix):** `65` files (`49` blueprint + `16` overhaul/new; `408` collected test IDs, `0` duplicates, `0` omissions)
 - **Excluded from `.github/workflows/ci.yml`:** `40` blueprint files (`24` reference `data/market_lab.db` directly; `16` offline timeout/legacy/external-provider)
 
-> **10-Shard Rebalance Summary (2026-12-20):** Rebalanced `.github/workflows/ci.yml` from `8` to `10` shards (`phase3-tournament` split from `phase3-validation`; `phase4-recovery-a` split into `phase4-recovery-a1` and `phase4-recovery-a2`) without weakening, skipping, or omitting any test (`408/408` exact partition verified via `--collect-only`).
+> **10-Shard Rebalance Summary (2026-12-20):** Rebalanced `.github/workflows/ci.yml` from `8` to `10` shards (`phase3-tournament` split from `phase3-validation`; `phase4-recovery-a` split into `phase4-recovery-a1` and `phase4-recovery-a2`; `tests/test_phase1_market_data_truth.py` moved from `fast-1` to `phase7-flow-pead`) without weakening, skipping, or omitting any test (`408/408` exact partition verified via `--collect-only`).
 
 ## Complete File-by-File Disposition
 
@@ -76,7 +76,7 @@
 | 62 | `tests/test_phase10_multimodal_alpha.py` | Blueprint (89) | Included (phase10-multimodal) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 63 | `tests/test_phase11_tr_and_nse_quarterly.py` | Blueprint (89) | Included (phase3-validation) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 64 | `tests/test_phase12_dual_cloud_state.py` | Blueprint (89) | Included (phase3-validation) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 65 | `tests/test_phase1_market_data_truth.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 65 | `tests/test_phase1_market_data_truth.py` | Overhaul/New (+16) | Included (phase7-flow-pead) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 66 | `tests/test_phase1_milz_prototype.py` | Overhaul/New (+16) | Included (phase3-validation) | Hermetic MILZ0003 lossless inner-format round-trip & MILZ0002 magic rejection tests (zero real archive access) |
 | 67 | `tests/test_phase1_storage_compaction.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 68 | `tests/test_phase2_data_truth.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
