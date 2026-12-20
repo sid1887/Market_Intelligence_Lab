@@ -3,10 +3,10 @@
 - **Total `tests/test_*.py` in repository:** `105` (`89` original blueprint files + `16` post-blueprint overhaul/new files)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `16` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py` + `test_phase1_milz_prototype.py` + `test_study_disposable_compaction.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 8-shard matrix):** `65` files (`49` blueprint + `16` overhaul/new)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 10-shard matrix):** `65` files (`49` blueprint + `16` overhaul/new; `408` collected test IDs, `0` duplicates, `0` omissions)
 - **Excluded from `.github/workflows/ci.yml`:** `40` blueprint files (`24` reference `data/market_lab.db` directly; `16` offline timeout/legacy/external-provider)
 
-> **Batch 1 & Phase 1 Evidence Summary (2026-12-20):** All `42` previously excluded blueprint files were audited individually: `2` (`test_copilot_adaptive_live.py`, `test_milestone_b4_1.py`) were isolated and added to `phase3-validation` (`61 -> 63`), plus new hermetic `test_phase1_milz_prototype.py` (`phase3-validation`, `63 -> 64`) and `test_study_disposable_compaction.py` (`fast-2`, `64 -> 65` across `105` total files). No tests were deleted or weakened.
+> **10-Shard Rebalance Summary (2026-12-20):** Rebalanced `.github/workflows/ci.yml` from `8` to `10` shards (`phase3-tournament` split from `phase3-validation`; `phase4-recovery-a` split into `phase4-recovery-a1` and `phase4-recovery-a2`) without weakening, skipping, or omitting any test (`408/408` exact partition verified via `--collect-only`).
 
 ## Complete File-by-File Disposition
 
@@ -23,7 +23,7 @@
 | 9 | `tests/test_composite_screener_pillars.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 10 | `tests/test_copilot_adaptive_live.py` | Blueprint (89) | Included (phase3-validation) | Isolated in Batch 1: tests fail-closed UNAVAILABLE_FORECAST_BOUNDS + explicit verified bounds coaching |
 | 11 | `tests/test_copilot_distillation_and_quota.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 12 | `tests/test_copilot_upgraded.py` | Blueprint (89) | Excluded | Times out (>45s) under MIL_OFFLINE_TEST_MODE=1; outside <60s PR shard budget |
+| 12 | `tests/test_copilot_upgraded.py` | Blueprint (89) | Excluded | Times out (>45s) under MIL_OFFLINE_TEST_MODE=1; outside <45s/60s PR shard budget |
 | 13 | `tests/test_corporate_disclosure_audit.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 14 | `tests/test_corporate_disclosures_harvester.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 15 | `tests/test_durable_jobs_and_streaming.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
@@ -84,10 +84,10 @@
 | 70 | `tests/test_phase2_truth_and_corp_actions.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 71 | `tests/test_phase3_quant_and_tax.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 72 | `tests/test_phase3_security_boundary.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 73 | `tests/test_phase3_validation.py` | Blueprint (89) | Included (phase3-validation) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 73 | `tests/test_phase3_validation.py` | Blueprint (89) | Included (phase3-validation, phase3-tournament) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 74 | `tests/test_phase4_alpha_v3_and_cpcv.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 75 | `tests/test_phase4_execution_and_copilot.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 76 | `tests/test_phase4_recovery_and_freshness.py` | Overhaul/New (+16) | Included (phase4-recovery-a, phase4-recovery-b) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 76 | `tests/test_phase4_recovery_and_freshness.py` | Overhaul/New (+16) | Included (phase4-recovery-a1, phase4-recovery-a2, phase4-recovery-b) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 77 | `tests/test_phase5_hardening.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 78 | `tests/test_phase6_features.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 79 | `tests/test_phase6_ui_endpoints.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |

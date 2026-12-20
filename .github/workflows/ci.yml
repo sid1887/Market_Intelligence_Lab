@@ -91,10 +91,19 @@ jobs:
               tests/test_copilot_adaptive_live.py
               tests/test_milestone_b4_1.py
               tests/test_phase1_milz_prototype.py
-          - name: phase4-recovery-a
+              -k "not test_full_synthetic_tournament_execution"
+          - name: phase3-tournament
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase4_recovery_and_freshness.py -k "workstream"
+            files: tests/test_phase3_validation.py -k "test_full_synthetic_tournament_execution"
+          - name: phase4-recovery-a1
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase4_recovery_and_freshness.py -k "workstream and (c04_worker_lifespan or a14_regime_analogs)"
+          - name: phase4-recovery-a2
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase4_recovery_and_freshness.py -k "workstream and not (c04_worker_lifespan or a14_regime_analogs)"
           - name: phase4-recovery-b
             needs_next_build: false
             run_invariants: false
