@@ -264,20 +264,38 @@ async def test_deliberation_engine_full_integration(test_db):
     assert "memory_episodes" in grounded
     assert grounded["trader_dna"]["consecutive_losses"] == 3
 
-    # 2. Test deterministic judge embeds micro-capital execution advice
+    # 2. Test deterministic judge fails closed when forecast bounds are absent (no fabricated +8%/-6% targets)
+    memo_no_fc, meta_no_fc = engine._generate_deterministic_judge(grounded)
+    assert meta_no_fc["verdict"] == "ABSTAIN"
+    assert any("UNAVAILABLE_FORECAST_BOUNDS" in v for v in meta_no_fc["hard_veto_reasons"])
+    assert "UNAVAILABLE_FORECAST_BOUNDS" in memo_no_fc
+
+    # 2b. With explicit verified price + forecast bounds, deterministic judge embeds micro-capital execution advice
+    base_price = float(grounded.get("current_price") or 175.0)
+    grounded["current_price"] = base_price
+    grounded["stocks"]["GAIL"]["current_price"] = base_price
+    grounded["forecast_20d"] = {
+        "expected_20d_price": round(base_price * 1.12, 2),
+        "target_objective": round(base_price * 1.12, 2),
+        "invalidation_floor": round(base_price * 0.94, 2),
+        "upper_80": round(base_price * 1.12, 2),
+        "lower_80": round(base_price * 0.94, 2),
+    }
+    grounded["stocks"]["GAIL"]["forecast_20d"] = grounded["forecast_20d"]
     memo, meta = engine._generate_deterministic_judge(grounded)
     assert "Micro-Capital Execution & Trader DNA Coach" in memo
     assert "coaching" in meta
     assert meta["coaching"]["recommended_shares"] > 0
     assert meta["coaching"]["breakeven_price"] > 0
 
-    # 3. Test direct QA for holding inquiry with deterministic synthesis
+    # 3. Test direct QA for holding inquiry with deterministic synthesis & explicit forecast bounds
     with patch("src.copilot.deliberation.is_live_llm_configured", return_value=False):
-        qa_resp = await engine.generate_direct_response("What should I do with my GAIL holding?", symbol="GAIL")
-        assert "Trader DNA Behavioral & Execution Analysis" in qa_resp
-        assert "Current Holding:" in qa_resp
-        assert "9 shares" in qa_resp
-        assert "Fee Drag Breakeven:" in qa_resp
+        with patch.object(engine, "_build_grounded_context", return_value=grounded):
+            qa_resp = await engine.generate_direct_response("What should I do with my GAIL holding?", symbol="GAIL")
+            assert "Trader DNA Behavioral & Execution Analysis" in qa_resp
+            assert "Current Holding:" in qa_resp
+            assert "9 shares" in qa_resp
+            assert "Fee Drag Breakeven:" in qa_resp
 
     # 4. Verify that direct response automatically recorded an episode in memory
     episodes = engine.memory_store.retrieve_relevant_episodes(["GAIL"])

@@ -87,6 +87,8 @@ jobs:
               tests/test_phase11_tr_and_nse_quarterly.py
               tests/test_phase12_dual_cloud_state.py
               tests/test_a13_harvester_and_index_client.py
+              tests/test_copilot_adaptive_live.py
+              tests/test_milestone_b4_1.py
           - name: phase4-recovery-a
             needs_next_build: false
             run_invariants: false
