@@ -28,7 +28,8 @@ from src.copilot.llm_client import (
     is_live_llm_configured,
     call_llm_completion,
     get_last_call_telemetry,
-    set_last_call_telemetry
+    set_last_call_telemetry,
+    sanitize_assistant_output,
 )
 from src.copilot.distiller import CopilotKnowledgeDistiller, store_teacher_trace
 from src.copilot.mcp_bridge import QuantMCPBridge
@@ -680,6 +681,7 @@ class MultiAgentDeliberationEngine:
             except Exception as e:
                 logger.warning(f"[COPILOT] Live LLM streaming failed ({e}), falling back to deterministic synthesis.")
 
+        reply_content = sanitize_assistant_output(reply_content)
         if not reply_content:
             if intent == "COMPARE":
                 reply_content = self._generate_deterministic_comparison(symbols, grounded)
@@ -901,8 +903,8 @@ class MultiAgentDeliberationEngine:
                 "verdict": verdict_meta.get("verdict", "TACTICAL_SWING_LONG"),
                 "conviction_score": verdict_meta.get("conviction_score", 76),
                 "entry_price": price,
-                "target_price": verdict_meta.get("target_price", forecast.get("upper_80", round(price * 1.08, 2))),
-                "stop_loss": verdict_meta.get("stop_loss", forecast.get("lower_80", round(price * 0.94, 2))),
+                "target_price": verdict_meta.get("target_price") if verdict_meta.get("target_price") is not None else forecast.get("upper_80"),
+                "stop_loss": verdict_meta.get("stop_loss") if verdict_meta.get("stop_loss") is not None else forecast.get("lower_80"),
                 "can_trade": bool(verdict_meta.get("can_trade", True)) and (len(stream_vetoes) == 0),
                 "hard_veto_reasons": stream_vetoes,
                 "hard_vetoes": stream_vetoes,
@@ -1049,8 +1051,15 @@ class MultiAgentDeliberationEngine:
                     f"• **Coaching Guard:** `VETOED_NO_PRICE`\n"
                     f"• **Coaching Advice:** Position sizing and fee-drag calculations are withheld until a verified market price is available."
                 )
-            target_20 = fc.get("expected_20d_price", round(price * 1.05, 2))
-            stop_floor = fc.get("invalidation_floor", round(price * 0.95, 2))
+            target_20 = fc.get("expected_20d_price")
+            stop_floor = fc.get("invalidation_floor")
+            if target_20 is None or stop_floor is None:
+                return (
+                    f"## Trader DNA Behavioral & Execution Analysis for {primary_sym}\n\n"
+                    f"• **Live Market Price:** {price_str}\n"
+                    f"• **Coaching Guard:** `VETOED_UNAVAILABLE_BOUNDS`\n"
+                    f"• **Coaching Advice:** Target and stop-loss forecast bounds are unavailable; fee-drag and sizing calculations are withheld rather than fabricated."
+                )
             eval_res = self.trader_dna.evaluate_proposed_trade(primary_sym, price, target_20, stop_floor)
 
             hold_sec = ""
@@ -1074,23 +1083,35 @@ class MultiAgentDeliberationEngine:
             )
 
         # 5. DEFAULT: TECHNICALS & ML SYSTEMATIC DRIFT
-        mom_20d = tech.get("ret_20d_pct", 0.0)
-        above_200 = "above" if tech.get("price_above_sma200") else "below"
+        mom_20d = tech.get("ret_20d_pct")
+        mom_20d_str = f"{mom_20d:+.2f}%" if mom_20d is not None else "N/A"
         sma200 = tech.get("sma_200")
         sma200_str = f"₹{sma200:.2f}" if sma200 else "N/A"
+        above_200 = ("above" if tech.get("price_above_sma200") else "below") if sma200 else "uncalibrated relative to"
         roe = fund.get("roe_pct")
-        roe_str = f"{roe:.1f}%" if roe is not None else "—"
+        roe_str = f"{roe:.1f}%" if roe is not None else "N/A"
         pe = fund.get("ttm_pe")
-        pe_str = f"{pe:.1f}x" if pe is not None else "—"
+        pe_str = f"{pe:.1f}x" if pe is not None else "N/A"
+        de_val = fund.get("debt_to_equity")
+        de_str = f"{de_val:.2f}x" if de_val is not None else "N/A"
 
-        fc_20 = ml.get("forecasts", {}).get("20D", {})
-        ml_bps = fc_20.get("expected_excess_bps", 0.0)
-        ml_ret = fc_20.get("expected_return_pct", 0.0)
-        tier = ml.get("conviction_tier", "MOMENTUM_ACCUMULATION")
-        conviction = ml.get("conviction_score", 75)
+        ml_valid = bool(ml.get("valid"))
+        fc_20 = (ml.get("forecasts") or {}).get("20D") or {}
+        if ml_valid and fc_20.get("expected_return_pct") is not None:
+            ml_bps = fc_20.get("expected_excess_bps")
+            ml_ret = fc_20.get("expected_return_pct")
+            bps_str = f" (`{ml_bps:+.1f} bps` excess vs benchmark)" if ml_bps is not None else ""
+            ml_section = (
+                f"• **20-Day Forecast Drift:** **{ml_ret:+.2f}%**{bps_str}\n"
+                f"• **Algorithm Conviction:** `{ml.get('conviction_tier') or 'UNSPECIFIED'}`"
+                + (f" ({ml.get('conviction_score')}/100 machine weight)" if ml.get("conviction_score") is not None else "")
+                + "\n"
+            )
+        else:
+            ml_section = "• **20-Day ML Forecast:** Unavailable (no promoted ML forecast for this symbol)\n"
 
-        target_20 = fc.get("expected_20d_price") if fc.get("expected_20d_price") is not None else (round(price * 1.05, 2) if has_price else None)
-        stop_floor = fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.95, 2) if has_price else None)
+        target_20 = fc.get("expected_20d_price")
+        stop_floor = fc.get("invalidation_floor")
         target_20_str = f"₹{target_20:.2f}" if target_20 is not None else "Unavailable"
         stop_floor_str = f"₹{stop_floor:.2f}" if stop_floor is not None else "Unavailable"
 
@@ -1099,13 +1120,12 @@ class MultiAgentDeliberationEngine:
             cat_str = f" Recent price catalyst: *\"{catalysts[0].get('causal_headline', '')}\"*."
 
         return (
-            f"**{primary_sym} ({stock.get('company_name', primary_sym)})** is trading at **{price_str}**, positioned **{above_200}** its 200-day SMA ({sma200_str}) with **{mom_20d:+.2f}%** 20-day price momentum.{cat_str}\n\n"
+            f"**{primary_sym} ({stock.get('company_name', primary_sym)})** is trading at **{price_str}**, positioned **{above_200}** its 200-day SMA ({sma200_str}) with **{mom_20d_str}** 20-day price momentum.{cat_str}\n\n"
             f"### Multi-Horizon Systematic Alpha\n"
-            f"• **20-Day Forecast Drift:** **{ml_ret:+.2f}%** (`{ml_bps:+.1f} bps` excess vs benchmark)\n"
-            f"• **Algorithm Conviction:** `{tier}` ({conviction}/100 machine weight)\n"
+            f"{ml_section}"
             f"• **GARCH Probability Bounds:** Expected Target: **{target_20_str}** | Invalidation Floor: **{stop_floor_str}**\n\n"
             f"### Fundamental Profile\n"
-            f"• **Return on Equity (ROE):** {roe_str} | **TTM P/E Multiple:** {pe_str} | **Debt/Equity:** {fund.get('debt_to_equity', '—')}x"
+            f"• **Return on Equity (ROE):** {roe_str} | **TTM P/E Multiple:** {pe_str} | **Debt/Equity (leverage ratio, not total liabilities):** {de_str}"
         )
 
     def _generate_deterministic_comparison(self, symbols: List[str], context: Dict[str, Any]) -> str:
@@ -1204,9 +1224,10 @@ class MultiAgentDeliberationEngine:
             "3. GREETINGS: For greetings ('hi', 'hello', 'hey'), provide a natural 2-sentence conversational greeting welcoming the user, stating the live price and fundamental standing (e.g. ROE) of the primary symbol, and inviting them to explore dips, volatility cones, or multi-agent debate.\n"
             "4. DIPS & DRAWDOWNS: For dips, pullbacks, or market crashes, directly cite the exact dates and percentage drop of the last major peak-to-trough decline (from historical_drawdowns), 52-week high/low distances, and worst 3 single-day drops.\n"
             "5. LOOKBACK PERFORMANCE: For 5D/20D/60D performance, cite exact lookback prices and dates (e.g. ₹1,744.50 on 2026-11-18 vs ₹1,680.00 on 2026-10-21, +3.84%).\n"
-            "6. FUNDAMENTALS & PEERS: For fundamentals and valuation, cite exact ROE, OPM, TTM P/E, and Debt/Equity. For comparisons, compare tickers side-by-side in a compact table.\n"
+            "6. FUNDAMENTALS & PEERS: For fundamentals and valuation, cite exact ROE, OPM, TTM P/E, and Debt/Equity. For comparisons, compare tickers side-by-side in a compact table. IMPORTANT: Debt-to-Equity is a leverage ratio (debt divided by equity), NOT total liabilities. If total liabilities, annual corporate tax expense, or balance-sheet line items are absent from telemetry, state explicitly that they are unavailable and do NOT substitute D/E or invent estimates.\n"
             "7. NO CANNED TEMPLATES: Never use a rigid 3-block (Bull/Bear/Judge) template unless the user specifically asks for a Bull vs Bear thesis debate.\n"
             "8. EVIDENCE & SCOPE GROUNDING: For database-wide symbol counts, ALWAYS use `global_coverage` (`active_universe_count`, `same_session_verified_count`, `latest_available_count`, `latest_verified_date`), never the length of `stocks` (which only holds the selected symbol(s)). Always cite source and date for every price (`price_evidence.settled_eod_close` on `settled_eod_date` vs `live_quote_price` from `live_quote_source`), and state both if they differ. Distinguish official scheduled event dates from estimates or unknown.\n"
+            "9. NO SCRATCHPAD & NO FABRICATED NUMBERS: Output ONLY the final user-facing answer (never planning notes or drafts). Never invent targets, stop losses, tax amounts, brokerage/DP fees, position limits, or cooldown/coaching states that are not explicitly present in the telemetry context.\n"
             "Cite exact numbers. Use clean Markdown."
         )
 
@@ -1262,13 +1283,13 @@ class MultiAgentDeliberationEngine:
         }
 
         user_content = (
-            f"Telemetry Context:\n{json.dumps(ctx_summary, indent=1)}\n\n"
+            f"Telemetry Context:\n{json.dumps(ctx_summary, separators=(',', ':'), default=str)}\n\n"
             f"User Inquiry:\n{user_prompt}"
         )
         messages.append({"role": "user", "content": user_content})
 
         reply = await call_llm_completion(messages, max_tokens=750, temperature=0.2)
-        clean_reply = (reply or "").strip()
+        clean_reply = sanitize_assistant_output(reply)
 
         # Distillation Pipeline: Store high-quality teacher trace
         if clean_reply and len(clean_reply) > 60:
@@ -1318,63 +1339,149 @@ class MultiAgentDeliberationEngine:
         for i in range(0, len(text), chunk_size):
             yield text[i:i + chunk_size]
 
+    def _compact_deliberation_context(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Builds a compact scalar-focused JSON payload for Bull/Bear/Judge prompts
+        so requests stay well within Groq's 8,000 TPM free-tier limit instead of
+        dumping raw 16k-token history/news arrays with indentation.
+        """
+        raw_draw = context.get("historical_drawdowns") or {}
+        draw_summary = {
+            k: raw_draw.get(k)
+            for k in ("high_52w", "low_52w", "pct_from_52w_high", "last_major_dip", "worst_3_days")
+            if raw_draw.get(k) is not None
+        }
+        catalysts = [
+            {
+                "headline": str(c.get("causal_headline") or "")[:120],
+                "at": str(c.get("triggered_at") or "")[:10],
+            }
+            for c in (context.get("catalysts") or [])[:3]
+            if isinstance(c, dict)
+        ]
+        news = [
+            {
+                "title": str(n.get("title") or "")[:120],
+                "source": n.get("source"),
+                "at": str(n.get("published_at") or "")[:10],
+            }
+            for n in (context.get("news") or [])[:3]
+            if isinstance(n, dict)
+        ]
+        ml_raw = context.get("ml_forecast") or {}
+        ml_summary = {
+            "valid": ml_raw.get("valid"),
+            "status": ml_raw.get("status"),
+            "conviction_score": ml_raw.get("conviction_score"),
+            "reason": str(ml_raw.get("reason") or "")[:120] if ml_raw.get("reason") else None,
+        }
+        return {
+            "symbol": context.get("symbol"),
+            "company_name": context.get("company_name"),
+            "sector": context.get("sector"),
+            "as_of_date": context.get("as_of_date"),
+            "current_price": context.get("current_price"),
+            "price_evidence": context.get("price_evidence"),
+            "technicals": context.get("technicals"),
+            "fundamentals": context.get("fundamentals"),
+            "forecast_20d": context.get("forecast_20d"),
+            "ml_forecast": ml_summary,
+            "drawdowns": draw_summary,
+            "catalysts": catalysts,
+            "news": news,
+            "macro": context.get("macro_environment"),
+            "global_coverage": context.get("global_coverage"),
+        }
+
     async def _stream_llm_role(
         self, role: str, instruction: str, context: Dict[str, Any], counter_argument: Optional[str] = None, history: Optional[List[Dict[str, str]]] = None
     ) -> str:
-        compact_ctx = {k: v for k, v in context.items() if k not in ("lookback_bars", "stocks_data")}
+        t0 = time.monotonic()
+        compact_ctx = self._compact_deliberation_context(context)
+        ctx_json = json.dumps(compact_ctx, separators=(",", ":"), default=str)
+        trimmed_counter = (counter_argument or "")[:1800]
         messages = [
-            {"role": "system", "content": f"You are a specialized institutional quant agent: {role}. Be concise, analytical, and cite specific data points with their source and date."},
+            {
+                "role": "system",
+                "content": (
+                    f"You are a specialized institutional quant agent: {role}. "
+                    "Output ONLY the final user-facing thesis (no planning notes or scratchpad). "
+                    "Be concise, analytical, cite specific data points with source and date, and never invent missing metrics, targets, stop losses, taxes, or fees. "
+                    "Debt-to-Equity is a leverage ratio, NOT total liabilities."
+                ),
+            },
         ]
         if history:
             for turn in history[-4:]:
                 r = turn.get("role", "user")
                 c = turn.get("content", "")
                 if r in ("user", "assistant") and c:
-                    messages.append({"role": r, "content": c})
+                    messages.append({"role": r, "content": str(c)[:800]})
         messages.append(
-            {"role": "user", "content": f"Context:\n{json.dumps(compact_ctx, indent=2, default=str)}\n\n{f'Prior Bull Thesis:\n{counter_argument}' if counter_argument else ''}\n\nTask:\n{instruction}"}
+            {"role": "user", "content": f"Context:\n{ctx_json}\n\n{f'Prior Bull Thesis:\n{trimmed_counter}' if trimmed_counter else ''}\n\nTask:\n{instruction}"}
         )
         reply = await asyncio.wait_for(
             call_llm_completion(messages, max_tokens=650, temperature=0.3),
             timeout=LLM_STAGE_TIMEOUT_SEC,
         )
-        return reply or ""
+        clean = sanitize_assistant_output(reply)
+        tel = get_last_call_telemetry()
+        logger.info(
+            f"[COPILOT-STAGE] role='{role}' latency_ms={round((time.monotonic() - t0) * 1000.0, 1)} "
+            f"ctx_chars={len(ctx_json)} model={tel.get('model_id')} tokens={tel.get('total_tokens', 0)} "
+            f"output_ok={bool(clean)}"
+        )
+        return clean
 
     async def _stream_llm_judge(
         self, context: Dict[str, Any], bull_arg: str, bear_arg: str
     ) -> Tuple[str, Dict[str, Any]]:
-        compact_ctx = {k: v for k, v in context.items() if k not in ("lookback_bars", "stocks_data")}
+        t0 = time.monotonic()
+        compact_ctx = self._compact_deliberation_context(context)
+        ctx_json = json.dumps(compact_ctx, separators=(",", ":"), default=str)
         messages = [
             {
                 "role": "system",
                 "content": (
                     "You are the Senior Portfolio Manager Judge at a multi-strategy quantitative fund. "
+                    "Output ONLY the final decision memo (no planning notes or scratchpad). "
                     "Review the Bull and Bear analyst arguments alongside the empirical econometric forecast. "
-                    "Synthesize a final trade verdict (STRONG_BUY | TACTICAL_SWING_LONG | HOLD | AVOID), "
-                    "conviction score (0-100), explicit execution parameters (entry, stop_loss, target_price), "
-                    "and a structured decision memo in professional Markdown."
+                    "Synthesize a final trade verdict (STRONG_BUY | TACTICAL_SWING_LONG | HOLD | AVOID | INSUFFICIENT_EVIDENCE), "
+                    "and a structured decision memo in professional Markdown. Do NOT invent missing targets, stop losses, taxes, fees, or liabilities. "
+                    "Debt-to-Equity is a leverage ratio, NOT total liabilities."
                 )
             },
             {
                 "role": "user",
                 "content": (
-                    f"Quantitative Context:\n{json.dumps(compact_ctx, indent=2, default=str)}\n\n"
-                    f"Bull Analyst Thesis:\n{bull_arg}\n\n"
-                    f"Bear Analyst Thesis:\n{bear_arg}\n\n"
+                    f"Quantitative Context:\n{ctx_json}\n\n"
+                    f"Bull Analyst Thesis:\n{(bull_arg or '')[:1800]}\n\n"
+                    f"Bear Analyst Thesis:\n{(bear_arg or '')[:1800]}\n\n"
                     f"Deliver the Final Portfolio Manager Decision Memo."
                 )
             }
         ]
-        content = await asyncio.wait_for(
+        raw_content = await asyncio.wait_for(
             call_llm_completion(messages, max_tokens=750, temperature=0.3),
             timeout=LLM_STAGE_TIMEOUT_SEC,
         ) or ""
+        content = sanitize_assistant_output(raw_content)
+        tel = get_last_call_telemetry()
+        logger.info(
+            f"[COPILOT-STAGE] role='Judge' latency_ms={round((time.monotonic() - t0) * 1000.0, 1)} "
+            f"ctx_chars={len(ctx_json)} model={tel.get('model_id')} tokens={tel.get('total_tokens', 0)} "
+            f"output_ok={bool(content)}"
+        )
+        if not content:
+            return self._generate_deterministic_judge(context)
+
         sym = context.get("symbol", "")
-        price = context.get("current_price", 0.0)
-        forecast = context.get("forecast_20d", {})
-        
-        target = forecast.get("upper_80") or round(price * 1.08, 2)
-        stop = forecast.get("lower_80") or round(price * 0.94, 2)
+        price = context.get("current_price")
+        forecast = context.get("forecast_20d") or {}
+
+        # Never fabricate +8%/-6% target or stop-loss defaults when forecast bounds are absent.
+        target = forecast.get("upper_80") if forecast.get("upper_80") is not None else forecast.get("expected_20d_price")
+        stop = forecast.get("lower_80") if forecast.get("lower_80") is not None else forecast.get("invalidation_floor")
 
         upper_c = content.upper()
         if "STRONG_BUY" in upper_c:
@@ -1416,28 +1523,31 @@ class MultiAgentDeliberationEngine:
                 live_meta_prob = 0.55
             live_meta_prob = max(0.05, min(0.95, live_meta_prob))
 
-            sizer_res = self.position_sizer.solve_position_size(
-                capital=avail_cap,
-                entry_price=price,
-                stop_loss=stop,
-                target_price=target,
-                meta_prob=live_meta_prob,
-                candidate_symbol=sym,
-                open_positions=open_holdings,
-                custom_size_multiplier=profile.get("size_multiplier", 1.0)
-            )
-            if not sizer_res.can_trade:
-                hard_vetoes.extend(sizer_res.veto_reasons)
+            if price is not None and price > 0 and target is not None and stop is not None:
+                sizer_res = self.position_sizer.solve_position_size(
+                    capital=avail_cap,
+                    entry_price=price,
+                    stop_loss=stop,
+                    target_price=target,
+                    meta_prob=live_meta_prob,
+                    candidate_symbol=sym,
+                    open_positions=open_holdings,
+                    custom_size_multiplier=profile.get("size_multiplier", 1.0)
+                )
+                if not sizer_res.can_trade:
+                    hard_vetoes.extend(sizer_res.veto_reasons)
 
-            eval_res = self.trader_dna.evaluate_proposed_trade(
-                symbol=sym, entry_price=price, target_price=target, stop_price=stop,
-                budget=sizer_res.allocated_capital if sizer_res.can_trade else min(1500.0, avail_cap),
-                holding_horizon_days=20
-            )
-            if eval_res.get("coaching_status") == "COOLDOWN_ACTIVE":
-                hard_vetoes.append(f"COOLDOWN_ACTIVE: {eval_res.get('advice')}")
-            elif not eval_res.get("can_trade") and eval_res.get("violations"):
-                hard_vetoes.extend(eval_res.get("violations"))
+                eval_res = self.trader_dna.evaluate_proposed_trade(
+                    symbol=sym, entry_price=price, target_price=target, stop_price=stop,
+                    budget=sizer_res.allocated_capital if sizer_res.can_trade else min(1500.0, avail_cap),
+                    holding_horizon_days=20
+                )
+                if eval_res.get("coaching_status") == "COOLDOWN_ACTIVE":
+                    hard_vetoes.append(f"COOLDOWN_ACTIVE: {eval_res.get('advice')}")
+                elif not eval_res.get("can_trade") and eval_res.get("violations"):
+                    hard_vetoes.extend(eval_res.get("violations"))
+            else:
+                hard_vetoes.append("UNAVAILABLE_FORECAST_BOUNDS: Target/stop-loss forecast bounds are unavailable; sizing skipped.")
         except Exception as gate_err:
             logger.debug(f"[LLM_JUDGE] Hard veto evaluation non-fatal error: {gate_err}")
 
@@ -1479,8 +1589,8 @@ class MultiAgentDeliberationEngine:
         roe_str = f"{roe_val:.1f}%" if roe_val is not None else "Awaiting Statement"
         opm_str = f"{opm_val:.1f}%" if opm_val is not None else "Awaiting Statement"
         has_price = price is not None and price > 0
-        exp_target = fc.get("target_objective") if fc.get("target_objective") is not None else (round(price * 1.08, 2) if has_price else None)
-        upper_80 = fc.get("upper_80") if fc.get("upper_80") is not None else (round(price * 1.10, 2) if has_price else None)
+        exp_target = fc.get("target_objective")
+        upper_80 = fc.get("upper_80")
         exp_target_str = f"₹{exp_target:.2f}" if exp_target is not None else "Unavailable"
         upper_80_str = f"₹{upper_80:.2f}" if upper_80 is not None else "Unavailable"
         ann_vol = fc.get("annualized_volatility") if fc.get("annualized_volatility") is not None else 0.22
@@ -1537,8 +1647,8 @@ class MultiAgentDeliberationEngine:
         pe_str = f"{pe_val:.1f}x" if pe_val is not None else "Awaiting Statement"
         de_str = f"{de_val:.2f}x" if de_val is not None else "Awaiting Statement"
         has_price = price is not None and price > 0
-        stop_floor = fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.94, 2) if has_price else None)
-        tail_95 = fc.get("lower_95") if fc.get("lower_95") is not None else (round(price * 0.90, 2) if has_price else None)
+        stop_floor = fc.get("invalidation_floor")
+        tail_95 = fc.get("lower_95")
         stop_floor_str = f"₹{stop_floor:.2f} (-{((price - stop_floor)/price)*100:.1f}% risk)" if (has_price and stop_floor is not None) else "Unavailable"
         tail_95_str = f"₹{tail_95:.2f}" if tail_95 is not None else "Unavailable"
 
@@ -1582,11 +1692,11 @@ class MultiAgentDeliberationEngine:
 
         is_above_sma = t.get("price_above_sma200", False)
         has_price = price is not None and price > 0
-        target = fc.get("target_objective") if fc.get("target_objective") is not None else (round(price * 1.08, 2) if has_price else None)
-        stop = fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.94, 2) if has_price else None)
-        upside = ((target / price) - 1.0) * 100 if (has_price and target is not None) else 0.0
-        risk = ((price - stop) / price) * 100 if (has_price and stop is not None) else 0.0
-        rr_ratio = round(upside / max(0.1, risk), 2)
+        target = fc.get("target_objective")
+        stop = fc.get("invalidation_floor")
+        upside = ((target / price) - 1.0) * 100 if (has_price and target is not None) else None
+        risk = ((price - stop) / price) * 100 if (has_price and stop is not None) else None
+        rr_ratio = round(upside / max(0.1, risk), 2) if (upside is not None and risk is not None) else None
 
         # ─────────────────────────────────────────────────────────────────────────
         # PERSONA 1: FUNDAMENTAL & PIT QUALITY ANALYST
@@ -1708,6 +1818,8 @@ class MultiAgentDeliberationEngine:
         hard_veto_reasons: List[str] = []
         if not has_price:
             hard_veto_reasons.append("PRICE_UNAVAILABLE: No verified market price available for position sizing.")
+        if target is None or stop is None:
+            hard_veto_reasons.append("UNAVAILABLE_FORECAST_BOUNDS: Target/stop-loss forecast bounds are unavailable; sizing skipped.")
         if pit_stale:
             hard_veto_reasons.append("STALE_OR_FABRICATED_FUNDAMENTALS: Lacks verified point-in-time financial statements.")
         if sizer_res is not None and not sizer_res.can_trade:
@@ -1734,10 +1846,10 @@ class MultiAgentDeliberationEngine:
         if hard_veto_reasons:
             verdict = "ABSTAIN"
             conviction = min(25, 45 + ml_boost)
-        elif is_above_sma and rr_ratio >= 1.5 and sizer_res.net_rr >= 1.6:
+        elif is_above_sma and rr_ratio is not None and rr_ratio >= 1.5 and sizer_res is not None and sizer_res.net_rr >= 1.6:
             verdict = "STRONG_BUY"
             conviction = min(96, 84 + ml_boost)
-        elif is_above_sma or rr_ratio >= 1.0:
+        elif is_above_sma or (rr_ratio is not None and rr_ratio >= 1.0):
             verdict = "TACTICAL_SWING_LONG"
             conviction = min(90, 74 + ml_boost)
         else:
@@ -1756,20 +1868,22 @@ class MultiAgentDeliberationEngine:
         price_str = f"₹{price:.2f}" if has_price else "Unavailable"
         target_str = f"₹{target:.2f}" if target is not None else "Unavailable"
         stop_str = f"₹{stop:.2f}" if stop is not None else "Unavailable"
-        rr_disp = sizer_res.net_rr if (sizer_res is not None and sizer_res.can_trade) else rr_ratio
+        upside_str = f" (`+{upside:.1f}%`)" if upside is not None else ""
+        risk_str = f" (`-{risk:.1f}%`)" if risk is not None else ""
+        rr_disp = sizer_res.net_rr if (sizer_res is not None and sizer_res.can_trade) else (f"{rr_ratio}:1" if rr_ratio is not None else "N/A")
 
         memo = (
             f"## Portfolio Manager Judicial Decision\n\n"
             f"**Recommendation:** `{verdict}`  \n"
-            f"**Conviction Score:** `{conviction}/100` · **Risk/Reward Asymmetry:** `{rr_disp}:1`\n\n"
+            f"**Conviction Score:** `{conviction}/100` · **Risk/Reward Asymmetry:** `{rr_disp}`\n\n"
             f"---\n\n"
             f"### Synthesis of Arguments\n"
             f"- **Weighing the Bull Case:** Operating capital compounding (ROE: {f.get('roe_pct', 'N/A')}%) and positive 20-day institutional momentum outweigh cyclical multiple concerns.\n"
             f"- **Factoring the Bear Constraints:** Econometric invalidation floor at {stop_str} bounds downside capital exposure.{ml_snippet}{regime_snippet}\n\n"
             f"### Execution Parameters\n"
             f"- **Entry Anchor:** `{price_str}` (Current Settled Price)\n"
-            f"- **Upside Objective (80% CI Target):** `{target_str}` (`+{upside:.1f}%`)\n"
-            f"- **Invalidation Floor (Stop Loss):** `{stop_str}` (`-{risk:.1f}%`)\n"
+            f"- **Upside Objective (80% CI Target):** `{target_str}`{upside_str}\n"
+            f"- **Invalidation Floor (Stop Loss):** `{stop_str}`{risk_str}\n"
             f"- **Position Horizon:** `2 to 8 Weeks` · Rebalance on 200 SMA violation.{coaching_snippet}{veto_block}"
         )
 
@@ -1832,10 +1946,10 @@ class MultiAgentDeliberationEngine:
                 roe_fmt = f"{fundamentals.get('roe_pct'):.1f}%" if fundamentals.get('roe_pct') is not None else "N/A"
                 opm_fmt = f"{fundamentals.get('opm_pct'):.1f}%" if fundamentals.get('opm_pct') is not None else "N/A"
                 ret_fmt = f"{technicals.get('ret_20d_pct'):+.2f}%" if technicals.get('ret_20d_pct') is not None else "N/A"
-                target_fmt = f"₹{forecast.get('expected_20d_price'):.2f}" if forecast.get('expected_20d_price') is not None else (f"₹{price:.2f}" if has_p else "Unavailable")
+                target_fmt = f"₹{forecast.get('expected_20d_price'):.2f}" if forecast.get('expected_20d_price') is not None else "Unavailable"
                 pe_fmt = f"{fundamentals.get('ttm_pe'):.1f}x" if fundamentals.get('ttm_pe') is not None else "N/A"
                 de_fmt = f"{fundamentals.get('debt_to_equity'):.2f}x" if fundamentals.get('debt_to_equity') is not None else "N/A"
-                floor_fmt = f"₹{forecast.get('invalidation_floor'):.2f}" if forecast.get('invalidation_floor') is not None else (f"₹{price * 0.94:.2f}" if has_p else "Unavailable")
+                floor_fmt = f"₹{forecast.get('invalidation_floor'):.2f}" if forecast.get('invalidation_floor') is not None else "Unavailable"
                 price_fmt = f"₹{price:.2f}" if has_p else "Unavailable"
 
                 try:
@@ -1850,6 +1964,8 @@ class MultiAgentDeliberationEngine:
                     )
                 except Exception as e:
                     logger.warning(f"Bull Analyst fallback error: {e}")
+                    bull_content = ""
+                if not bull_content:
                     bull_content = self._generate_deterministic_bull(grounded)
 
                 try:
@@ -1865,12 +1981,16 @@ class MultiAgentDeliberationEngine:
                     )
                 except Exception as e:
                     logger.warning(f"Bear Analyst fallback error: {e}")
+                    bear_content = ""
+                if not bear_content:
                     bear_content = self._generate_deterministic_bear(grounded)
 
                 try:
                     judge_content, verdict_meta = await self._stream_llm_judge(grounded, bull_content, bear_content)
                 except Exception as e:
                     logger.warning(f"Judge fallback error: {e}")
+                    judge_content, verdict_meta = "", {}
+                if not judge_content:
                     judge_content, verdict_meta = self._generate_deterministic_judge(grounded)
             else:
                 bull_content = self._generate_deterministic_bull(grounded)
@@ -1898,8 +2018,8 @@ class MultiAgentDeliberationEngine:
                 "verdict": verdict_meta.get("verdict", "ABSTAIN"),
                 "conviction_score": verdict_meta.get("conviction_score"),
                 "entry_price": price,
-                "target_price": verdict_meta.get("target_price") if verdict_meta.get("target_price") is not None else (fc.get("expected_20d_price") if fc.get("expected_20d_price") is not None else (round(price * 1.05, 2) if has_p else None)),
-                "stop_loss": verdict_meta.get("stop_loss") if verdict_meta.get("stop_loss") is not None else (fc.get("invalidation_floor") if fc.get("invalidation_floor") is not None else (round(price * 0.95, 2) if has_p else None)),
+                "target_price": verdict_meta.get("target_price") if verdict_meta.get("target_price") is not None else fc.get("expected_20d_price"),
+                "stop_loss": verdict_meta.get("stop_loss") if verdict_meta.get("stop_loss") is not None else fc.get("invalidation_floor"),
                 "can_trade": bool(verdict_meta.get("can_trade", True)) and (len(resolved_vetoes) == 0),
                 "hard_veto_reasons": resolved_vetoes,
                 "hard_vetoes": resolved_vetoes,
@@ -1942,6 +2062,7 @@ class MultiAgentDeliberationEngine:
             except Exception as e:
                 logger.warning(f"Live LLM deliberate_json error: {e}")
 
+        reply_content = sanitize_assistant_output(reply_content)
         if not reply_content:
             if intent == "COMPARE":
                 reply_content = self._generate_deterministic_comparison(symbols, grounded)

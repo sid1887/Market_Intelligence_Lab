@@ -103,11 +103,11 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
                 "is_synthetic": False
             })
 
-        # Calculate factors from df
+        # Calculate factors from df — never extrapolate ret_20d from ret_5d * 4.0 or default to 0.0
         closes = df['Close'].tolist()
-        ret_1d = (closes[-1] / closes[-2] - 1.0) if len(closes) >= 2 else 0.0
+        ret_1d = (closes[-1] / closes[-2] - 1.0) if len(closes) >= 2 else None
         ret_5d = (closes[-1] / closes[-6] - 1.0) if len(closes) >= 6 else None
-        ret_20d = (closes[-1] / closes[-21] - 1.0) if len(closes) >= 21 else (ret_5d * 4.0 if ret_5d is not None else 0.0)
+        ret_20d = (closes[-1] / closes[-21] - 1.0) if len(closes) >= 21 else None
         sma_20 = float(df['Close'].tail(20).mean()) if len(closes) >= 20 else None
         sma_50 = float(df['Close'].tail(50).mean()) if len(closes) >= 50 else None
         sma_200 = float(df['Close'].tail(200).mean()) if len(closes) >= 200 else None
@@ -131,6 +131,11 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
                         updated_at=excluded.updated_at
                 """, (sym, latest_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, now_iso))
                 logger.info(f"Persisted on-demand 1y backfill for {sym} ({len(insert_rows)} candles).")
+            try:
+                from src.api.main import invalidate_screener_cache
+                invalidate_screener_cache()
+            except Exception as inv_err:
+                logger.debug(f"Screener cache invalidation skipped after backfill for {sym}: {inv_err}")
         except Exception as write_err:
             logger.warning(f"Failed to persist on-demand backfill to SQLite for {sym}: {write_err}")
 
@@ -1083,7 +1088,10 @@ def get_stock_tearsheet(
             "roe_pct": roe_pct,
             "debt_to_equity": debt_to_equity,
             "ttm_pe": ttm_pe,
-            "opm_pct": opm_pct
+            "opm_pct": opm_pct,
+            "basis": fund_basis,
+            "as_of_date": fund_period_end,
+            "filing_date": fund_filing_date,
         },
         "fundamentals_provenance": {
             "basis": fund_basis,

@@ -149,8 +149,11 @@ def store_teacher_trace(
     Stores an abstracted teacher execution trace in copilot_distillation_corpus.
     Maintains a maximum 2,000 trace ceiling with deduplication.
     """
-    if not teacher_response or len(teacher_response.strip()) < 60:
+    from src.copilot.llm_client import sanitize_assistant_output
+    clean_teacher_response = sanitize_assistant_output(teacher_response)
+    if not clean_teacher_response or len(clean_teacher_response) < 60:
         return False
+    teacher_response = clean_teacher_response
 
     target_db = db or db_manager
     if target_db is None:

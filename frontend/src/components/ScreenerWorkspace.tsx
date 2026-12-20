@@ -1216,7 +1216,9 @@ function ScreenerWorkspaceComponent({
                 )}
                 title={coverageNote || undefined}
               >
-                <span className={isScreenerStale ? "text-amber-400/80" : "text-slate-500"}>Session: </span>
+                <span className={isScreenerStale ? "text-amber-400/80" : "text-slate-500"}>
+                  {screenMode === "latest_available" ? "Latest-Avail ≤ " : "Common Session: "}
+                </span>
                 <strong className={isScreenerStale ? "text-amber-200" : "text-slate-200"}>{asOfDate}</strong>
                 {isScreenerStale && <span className="ml-1 text-[10px] uppercase tracking-wider text-amber-400">· Stale</span>}
               </span>

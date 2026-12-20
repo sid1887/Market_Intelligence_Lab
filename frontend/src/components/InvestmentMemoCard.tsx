@@ -412,16 +412,16 @@ export default function InvestmentMemoCard({ symbol, initialMemo, compact = fals
             Current: <strong className="text-white tabular-nums font-bold">₹{memo.key_metrics.current_price?.toFixed(2)}</strong>
           </span>
           <span className="text-slate-400">
-            TTM P/E: <strong className="text-cyan-300 tabular-nums font-bold">{memo.key_metrics.ttm_pe ? `${memo.key_metrics.ttm_pe.toFixed(1)}x` : "N/A"}</strong>
+            TTM P/E: <strong className="text-cyan-300 tabular-nums font-bold">{memo.key_metrics.ttm_pe != null ? `${memo.key_metrics.ttm_pe.toFixed(1)}x` : "N/A"}</strong>
           </span>
           <span className="text-slate-400">
-            ROE: <strong className="text-emerald-300 tabular-nums font-bold">{memo.key_metrics.roe_pct ? `${memo.key_metrics.roe_pct.toFixed(1)}%` : "N/A"}</strong>
+            ROE: <strong className="text-emerald-300 tabular-nums font-bold">{memo.key_metrics.roe_pct != null ? `${memo.key_metrics.roe_pct.toFixed(1)}%` : "N/A"}</strong>
           </span>
           <span className="text-slate-400">
-            D/E: <strong className="text-slate-200 tabular-nums font-bold">{memo.key_metrics.debt_to_equity !== null ? `${memo.key_metrics.debt_to_equity.toFixed(2)}x` : "0.00x"}</strong>
+            D/E: <strong className="text-slate-200 tabular-nums font-bold">{memo.key_metrics.debt_to_equity != null ? `${memo.key_metrics.debt_to_equity.toFixed(2)}x` : "N/A"}</strong>
           </span>
           <span className="text-slate-400">
-            OPM: <strong className="text-slate-200 tabular-nums font-bold">{memo.key_metrics.opm_pct ? `${memo.key_metrics.opm_pct.toFixed(1)}%` : "N/A"}</strong>
+            OPM: <strong className="text-slate-200 tabular-nums font-bold">{memo.key_metrics.opm_pct != null ? `${memo.key_metrics.opm_pct.toFixed(1)}%` : "N/A"}</strong>
           </span>
         </div>
 

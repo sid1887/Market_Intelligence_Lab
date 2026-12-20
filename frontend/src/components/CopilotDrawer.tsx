@@ -27,6 +27,7 @@ import {
   Check,
 } from "lucide-react";
 import { RobustSSEParser, ServerSentEvent } from "@/lib/sseParser";
+import { sanitizeCopilotOutput } from "@/lib/copilotSanitizer";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import { useBackButtonClose } from "@/hooks/useBackButtonClose";
 import { getApiBase, fetchWithColdStartRetry } from "@/lib/api";
@@ -882,20 +883,25 @@ export default function CopilotDrawer({
     if (activeVerdict) md += `**Institutional Verdict:** ${activeVerdict.replace(/_/g, " ")}\n`;
     md += `\n---\n\n`;
 
-    if (state.judgeText) {
-      md += `## Portfolio Manager Judge Synthesis\n\n${state.judgeText}\n\n`;
+    const safeJudge = sanitizeCopilotOutput(state.judgeText);
+    const safeBull = sanitizeCopilotOutput(state.bullText);
+    const safeBear = sanitizeCopilotOutput(state.bearText);
+    if (safeJudge) {
+      md += `## Portfolio Manager Judge Synthesis\n\n${safeJudge}\n\n`;
     }
-    if (state.bullText) {
-      md += `## Bullish Momentum Thesis\n\n${state.bullText}\n\n`;
+    if (safeBull) {
+      md += `## Bullish Momentum Thesis\n\n${safeBull}\n\n`;
     }
-    if (state.bearText) {
-      md += `## Bearish Risk Thesis\n\n${state.bearText}\n\n`;
+    if (safeBear) {
+      md += `## Bearish Risk Thesis\n\n${safeBear}\n\n`;
     }
 
     if (chatHistory.length > 0) {
       md += `## Multi-Turn Deliberation Transcript\n\n`;
       chatHistory.forEach((msg) => {
-        md += `### ${msg.role === "user" ? "User Inquiry" : "Quant Copilot"}\n\n${msg.content}\n\n`;
+        const safeContent = msg.role === "assistant" ? sanitizeCopilotOutput(msg.content) : msg.content;
+        if (!safeContent) return;
+        md += `### ${msg.role === "user" ? "User Inquiry" : "Quant Copilot"}\n\n${safeContent}\n\n`;
       });
     }
 
@@ -1105,18 +1111,20 @@ export default function CopilotDrawer({
 
       const nowStr = new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
       if (streamConversational.trim()) {
-        const reply = streamConversational.trim();
-        setChatHistory(prev => [
-          ...prev,
-          { role: "user", content: userInstruction, timestamp: nowStr },
-          {
-            role: "assistant",
-            content: reply,
-            timestamp: nowStr,
-            modelUsed: lastModelUsed,
-            tokenUsage: lastTokenUsage
-          }
-        ]);
+        const reply = sanitizeCopilotOutput(streamConversational);
+        if (reply) {
+          setChatHistory(prev => [
+            ...prev,
+            { role: "user", content: userInstruction, timestamp: nowStr },
+            {
+              role: "assistant",
+              content: reply,
+              timestamp: nowStr,
+              modelUsed: lastModelUsed,
+              tokenUsage: lastTokenUsage
+            }
+          ]);
+        }
         // Clear conversationalText so completed turns render exclusively inside chatHistory (zero duplication)
         setState(prev => ({
           ...prev,
@@ -1170,6 +1178,11 @@ export default function CopilotDrawer({
 
         if (fbRes.ok) {
           const fbData = await fbRes.json();
+      if (fbData.bull_thesis || fbData.bear_thesis || fbData.judge_memo) {
+        fbData.bull_thesis = sanitizeCopilotOutput(fbData.bull_thesis);
+        fbData.bear_thesis = sanitizeCopilotOutput(fbData.bear_thesis);
+        fbData.judge_memo = sanitizeCopilotOutput(fbData.judge_memo);
+      }
           const nowStr = new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
           if (fbData.bull_thesis || fbData.bear_thesis || fbData.judge_memo) {
             setIsDebateActive(true);
@@ -1188,7 +1201,8 @@ export default function CopilotDrawer({
             }
           } else if (fbData.conversational_response) {
             setIsDebateActive(false);
-            const reply = fbData.conversational_response.trim();
+            const reply = sanitizeCopilotOutput(fbData.conversational_response);
+            if (!reply) return;
             setChatHistory(prev => [
               ...prev,
               { role: "user", content: userInstruction, timestamp: nowStr },

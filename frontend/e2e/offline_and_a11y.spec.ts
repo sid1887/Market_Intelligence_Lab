@@ -825,4 +825,148 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     expect(finalState.readerCancelled).toBe(true);
     expect(pageErrors).toEqual([]);
   });
+
+  test("Tournament freshness badge shows stale run date beside leaderboard while keeping active champion distinct", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+    await page.route("**/api/v1/models/tournament**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          status: "SUCCESS",
+          run_id: "tourney-2026-11-25",
+          created_at: "2026-11-25T10:00:00+00:00",
+          age_days: 25,
+          is_stale: true,
+          freshness_status: "STALE",
+          active_champion: "Deterministic Baseline (Momentum+LowVol+PIT)",
+          promotion_verdict: "REJECTED_BELOW_BASELINE",
+          baseline: { name: "Deterministic Baseline (Momentum+LowVol+PIT)", mean_net_sharpe: 0.4322 },
+          candidates: [],
+          champion: { candidate_name: "None", promotion_status: "REJECTED_BELOW_BASELINE" },
+        }),
+      })
+    );
+
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+    await page.keyboard.press("Alt+l");
+
+    const badge = page.getByTestId("tournament-freshness-badge");
+    await expect(badge).toBeVisible({ timeout: 5000 });
+    await expect(badge).toContainText("Run: 2026-11-25");
+    await expect(badge).toContainText("25d ago");
+    await expect(badge).toContainText("STALE");
+    await expect(page.getByText("Last Tournament Run · CPCV(6, 2) 15-Fold Leaderboard")).toBeVisible();
+    await expect(page.getByText("Active Production Champion")).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("InvestmentMemoCard displays D/E: N/A (never 0.00x) when debt_to_equity is null", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+    const fineorgTearsheet = {
+      symbol: "FINEORG",
+      company_name: "Fine Organic Industries",
+      sector: "Chemicals",
+      industry: "Specialty Chemicals",
+      as_of_date: "2026-12-11",
+      latest_ohlcv: {
+        trading_date: "2026-12-11",
+        open: 6400,
+        high: 6450,
+        low: 6380,
+        close: 6406,
+        volume: 50000,
+        delivery_pct: 55,
+        turnover_cr: 32,
+      },
+      technicals: {
+        ret_1d: 0.01,
+        ret_1d_pct: 1.0,
+        ret_5d: -0.02,
+        ret_20d: null,
+        sma_20: 6350,
+        sma_50: null,
+        sma_200: null,
+        dist_sma200_pct: null,
+        price_above_sma200: false,
+        volatility_annualized: null,
+        beta_60d_nifty: null,
+        volume_ratio_20d: null,
+        volume_zscore_50d: null,
+        sessions_available: 23,
+        delivery_pct: 55,
+        turnover_cr: 32,
+      },
+      fundamentals: { ttm_pe: null, roe_pct: null, debt_to_equity: null, opm_pct: null },
+      history: [
+        { time: "2026-12-09", open: 6350, high: 6400, low: 6330, close: 6380, volume: 45000, is_synthetic: false },
+        { time: "2026-12-10", open: 6380, high: 6420, low: 6360, close: 6400, volume: 48000, is_synthetic: false },
+        { time: "2026-12-11", open: 6400, high: 6450, low: 6380, close: 6406, volume: 50000, is_synthetic: false },
+      ],
+      disclosures: [],
+      quarterly_statements: [],
+    };
+    await page.route("**/api/v1/stocks/FINEORG/tearsheet**", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(fineorgTearsheet) })
+    );
+    await page.route("**/api/v1/stocks/FINEORG/bundle**", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ tearsheet: fineorgTearsheet }) })
+    );
+    await page.route("**/api/v1/stocks/FINEORG/forecast**", (r) => r.fulfill({ status: 404, json: { detail: "none" } }));
+    await page.route("**/api/v1/stocks/FINEORG/news**", (r) => r.fulfill({ status: 200, json: [] }));
+    await page.route("**/api/v1/stocks/FINEORG/peer-quantiles**", (r) => r.fulfill({ status: 404, json: { detail: "none" } }));
+    await page.route("**/api/v1/ml/forecast/**", (r) => r.fulfill({ status: 404, json: { detail: "none" } }));
+    await page.route("**/api/v1/regime/status**", (r) => r.fulfill({ status: 404, json: { detail: "none" } }));
+    await page.route("**/api/v1/catalysts/**", (r) => r.fulfill({ status: 200, json: [] }));
+    await page.route("**/api/v1/stocks/FINEORG/memo**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          symbol: "FINEORG",
+          company_name: "Fine Organic Industries",
+          as_of_date: "2026-12-11",
+          verdict: "HOLD_FAIRLY_VALUED",
+          target_horizon: "20D",
+          institutional_conviction_score: 50,
+          business_profile: {
+            sector: "Chemicals",
+            industry: "Specialty Chemicals",
+            macro_sector: "Chemicals",
+            operating_segments: "Oleochemical additives",
+            core_revenue_drivers: "Polymer & food additives",
+            geographic_concentration: "India & Global",
+          },
+          bull_case: ["Market Breadth Context: 60-day rolling beta vs NIFTY 50 is awaiting calibration (insufficient verified history)."],
+          bear_case: ["Systematic Beta Calibration Pending: 60-day rolling beta vs NIFTY 50 is unavailable until sufficient verified trading history is collected."],
+          health_checklist: [],
+          key_metrics: {
+            current_price: 6406,
+            sma_20: 6350,
+            sma_50: null,
+            sma_200: null,
+            ttm_pe: null,
+            roe_pct: null,
+            debt_to_equity: null,
+            opm_pct: null,
+            beta_60d_nifty: null,
+            volatility_annualized: null,
+          },
+          generated_at: "2026-12-11T10:00:00Z",
+        }),
+      })
+    );
+
+    await page.goto("/stocks/FINEORG");
+    await expect(page.getByText(/D\/E:\s*N\/A/)).toBeVisible({ timeout: 5000 });
+    await expect(page.getByText(/D\/E:\s*0\.00x/)).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
 });

@@ -810,6 +810,8 @@ def _build_screener_payload(
     return {
         "trading_date": latest_date,
         "as_of_date": latest_date,
+        "latest_verified_date": latest_date,
+        "common_session_date": latest_date if screen_mode == "common_session" else None,
         "screen_mode": screen_mode,
         "total_candidates": total_candidates,
         "active_universe_count": cov.get("active_universe_count", 0),
@@ -1482,6 +1484,23 @@ def get_ml_tournament_summary():
 
             data["active_champion"] = active_champion
             data["status"] = "SUCCESS"
+            created_raw = data.get("created_at") or data.get("generated_at") or data.get("run_date")
+            age_days: Optional[int] = None
+            if created_raw:
+                try:
+                    dt_str = str(created_raw).replace("Z", "+00:00")
+                    created_dt = datetime.datetime.fromisoformat(dt_str)
+                    if created_dt.tzinfo is not None:
+                        now_dt = datetime.datetime.now(datetime.timezone.utc)
+                        age_days = max(0, (now_dt.date() - created_dt.astimezone(datetime.timezone.utc).date()).days)
+                    else:
+                        age_days = max(0, (datetime.date.today() - created_dt.date()).days)
+                except Exception:
+                    age_days = None
+            is_stale = True if age_days is None else age_days > 7
+            data["age_days"] = age_days
+            data["is_stale"] = is_stale
+            data["freshness_status"] = "UNKNOWN" if age_days is None else ("STALE" if is_stale else "FRESH")
             return sanitize_for_json(data)
         else:
             return sanitize_for_json({
@@ -1497,6 +1516,9 @@ def get_ml_tournament_summary():
                     "candidate_name": "None"
                 },
                 "promotion_verdict": "REJECTED_BELOW_BASELINE",
+                "age_days": None,
+                "is_stale": True,
+                "freshness_status": "UNKNOWN",
                 "message": "No tournament run summary found on disk. Deterministic baseline active."
             })
     except Exception as e:

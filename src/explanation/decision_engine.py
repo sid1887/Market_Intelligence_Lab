@@ -139,8 +139,8 @@ class InvestmentDecisionEngine:
         sma_20 = safe_float(factor_row["sma_20"]) if factor_row else None
         sma_50 = safe_float(factor_row["sma_50"]) if factor_row else None
         sma_200 = safe_float(factor_row["sma_200"]) if factor_row else None
-        vol_ann = safe_float(factor_row["volatility_annualized"]) if factor_row else 0.25
-        beta_60d = safe_float(factor_row["beta_60d_nifty"]) if factor_row else 1.0
+        vol_ann = safe_float(factor_row["volatility_annualized"]) if factor_row else None
+        beta_60d = safe_float(factor_row["beta_60d_nifty"]) if factor_row else None
         ttm_pe = safe_float(factor_row["ttm_pe"]) if factor_row else None
         roe_pct = safe_float(factor_row["roe_pct"]) if factor_row else None
         debt_to_equity = safe_float(factor_row["debt_to_equity"]) if factor_row else None
@@ -408,9 +408,11 @@ class InvestmentDecisionEngine:
         if news_rows:
             top_catalyst = news_rows[0].get("title", "Corporate development")
             bull_case.append(f"Regulatory & Operational Catalyst: Recent corporate disclosures highlight positive operational tailwinds — '{top_catalyst[:85]}...'.")
-        else:
-            beta_str = _fmt(beta_60d, ".2f", "1.00")
+        elif beta_60d is not None:
+            beta_str = _fmt(beta_60d, ".2f", "N/A")
             bull_case.append(f"Market Breadth Resilience: 60-day rolling beta vs NIFTY 50 stands at {beta_str}, demonstrating disciplined risk absorption.")
+        else:
+            bull_case.append("Market Breadth Context: 60-day rolling beta vs NIFTY 50 is awaiting calibration (insufficient verified history).")
 
         # 9. Bear Case Risks (3 quantified points)
         bear_case: List[str] = []
@@ -420,12 +422,14 @@ class InvestmentDecisionEngine:
             lower_str = f"₹{_fmt(lower_95, ',.2f')}" if lower_95 is not None else "support boundary"
             bear_case.append(f"Lower Econometric Cone Buffer: 95% probabilistic confidence boundary dips to {lower_str}, representing a potential downside testing zone in adverse liquidity.")
 
-        if vol_ann and vol_ann > 0.35:
-            vol_str = _fmt(vol_ann * 100, ".1f", "35.0")
+        if vol_ann is not None and vol_ann > 0.35:
+            vol_str = _fmt(vol_ann * 100, ".1f", "N/A")
             bear_case.append(f"Elevated Volatility Regime: Annualized volatility of {vol_str}% indicates wide intraday swings and sensitivity to broad-market risk-off rotations.")
-        else:
-            beta_str = _fmt(beta_60d, ".2f", "1.00")
+        elif beta_60d is not None:
+            beta_str = _fmt(beta_60d, ".2f", "N/A")
             bear_case.append(f"Systematic Beta Exposure: Rolling 60-day beta of {beta_str} leaves the security susceptible to broader NIFTY index drawdowns.")
+        else:
+            bear_case.append("Systematic Beta Calibration Pending: 60-day rolling beta vs NIFTY 50 is unavailable until sufficient verified trading history is collected.")
 
         if debt_to_equity is not None and debt_to_equity > 0.7:
             bear_case.append(f"Debt Servicing Overhead: Financial leverage of {_fmt(debt_to_equity, '.2f')}x D/E elevates interest coverage sensitivity during high repo-rate environments.")

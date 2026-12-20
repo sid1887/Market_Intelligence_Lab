@@ -7,6 +7,8 @@ Tracks exact prompt/completion token usage and rate-limit headers in SQLite WAL.
 """
 
 import os
+import re
+import time
 import logging
 import contextvars
 from datetime import datetime, timezone
@@ -19,6 +21,57 @@ from src.storage.database import DatabaseManager, record_external_api_metric
 load_dotenv()
 
 logger = logging.getLogger("copilot.llm_client")
+
+# Tags used by reasoning models to wrap private chain-of-thought.
+_REASONING_TAG_RE = re.compile(
+    r"<\s*(?:think|thought|reasoning|scratchpad|analysis)\s*>.*?<\s*/\s*(?:think|thought|reasoning|scratchpad|analysis)\s*>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_UNCLOSED_REASONING_TAG_RE = re.compile(
+    r"<\s*(?:think|thought|reasoning|scratchpad|analysis)\s*>.*$",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_SCRATCHPAD_PATTERNS = (
+    re.compile(r"^\s*we need to (?:produce|provide|craft|write|answer|generate)\b", re.IGNORECASE),
+    re.compile(r"^\s*let'?s (?:craft|produce|write|think|analyze|draft)\b", re.IGNORECASE),
+    re.compile(r"\blet'?s (?:craft answer|produce final|draft the final)\b", re.IGNORECASE),
+    re.compile(r"^\s*(?:internal|private)\s+(?:planning|reasoning|scratchpad|monologue)\s*:", re.IGNORECASE),
+    re.compile(r"\bPRIVATE_PLANNING_SENTINEL\b", re.IGNORECASE),
+)
+
+
+def looks_like_private_reasoning(text: str) -> bool:
+    """Returns True if text appears to be internal planning/scratchpad instead of a final answer."""
+    if not text:
+        return False
+    sample = text.strip()
+    if not sample:
+        return False
+    head = sample[:600]
+    for pat in _SCRATCHPAD_PATTERNS:
+        if pat.search(head) or (pat.pattern.find("PRIVATE_PLANNING_SENTINEL") != -1 and pat.search(sample)):
+            return True
+    # Detect classic scratchpad structure combining drafting marker + final marker
+    lower = sample.lower()
+    if "follow rules:" in lower and ("let's craft answer" in lower or "let's produce final" in lower):
+        return True
+    return False
+
+
+def sanitize_assistant_output(text: Optional[str]) -> str:
+    """
+    Strips reasoning XML blocks and rejects private planning/scratchpad blobs so
+    only final user-facing answers enter API responses, memory, distillation, or exports.
+    """
+    if not text:
+        return ""
+    cleaned = _REASONING_TAG_RE.sub("", str(text))
+    cleaned = _UNCLOSED_REASONING_TAG_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return ""
+    if looks_like_private_reasoning(cleaned):
+        return ""
+    return cleaned
 
 # Free-Tier Quota Baselines
 MODEL_QUOTAS: Dict[str, Dict[str, int]] = {
@@ -192,6 +245,7 @@ async def call_llm_completion(
                     "temperature": temperature,
                     "max_tokens": max_tokens,
                 }
+                call_t0 = time.monotonic()
                 async with httpx.AsyncClient(timeout=14.0) as client:
                     resp = await client.post(
                         "https://api.groq.com/openai/v1/chat/completions",
@@ -201,12 +255,21 @@ async def call_llm_completion(
                     if resp.status_code == 200:
                         data = resp.json()
                         choice = data.get("choices", [{}])[0].get("message", {})
-                        content = choice.get("content") or choice.get("reasoning") or ""
-                        if content.strip():
-                            usage = data.get("usage", {})
-                            p_tok = int(usage.get("prompt_tokens", 0) or 0)
-                            c_tok = int(usage.get("completion_tokens", 0) or 0)
-                            t_tok = int(usage.get("total_tokens", p_tok + c_tok) or 0)
+                        # Never fall back to choice.get("reasoning") — private scratchpad must never leak to users.
+                        raw_content = choice.get("content") or ""
+                        content = sanitize_assistant_output(raw_content)
+                        latency_ms = round((time.monotonic() - call_t0) * 1000.0, 2)
+                        usage = data.get("usage", {})
+                        p_tok = int(usage.get("prompt_tokens", 0) or 0)
+                        c_tok = int(usage.get("completion_tokens", 0) or 0)
+                        t_tok = int(usage.get("total_tokens", p_tok + c_tok) or 0)
+                        if not content:
+                            logger.warning(
+                                f"[COPILOT-LLM] Groq ({model}) returned empty/non-final content "
+                                f"(latency={latency_ms}ms, tokens={t_tok}); reasoning field suppressed."
+                            )
+                            continue
+                        if content:
 
                             # Parse rate-limit headers
                             rem_req = None
@@ -249,12 +312,14 @@ async def call_llm_completion(
                                 "prompt_tokens": p_tok,
                                 "completion_tokens": c_tok,
                                 "total_tokens": t_tok,
+                                "latency_ms": latency_ms,
                             })
 
                             logger.info(
-                                f"[COPILOT-LLM] Successfully generated completion via Groq ({model}, tokens={t_tok})."
+                                f"[COPILOT-LLM] Successfully generated completion via Groq "
+                                f"({model}, tokens={t_tok}, prompt={p_tok}, completion={c_tok}, latency={latency_ms}ms)."
                             )
-                            return content.strip()
+                            return content
                     else:
                         is_429 = resp.status_code == 429
                         record_external_api_metric(
@@ -312,6 +377,7 @@ async def call_llm_completion(
                     payload["systemInstruction"] = {
                         "parts": [{"text": "\n".join(system_texts)}]
                     }
+                call_t0 = time.monotonic()
                 async with httpx.AsyncClient(timeout=14.0) as client:
                     resp = await client.post(url, json=payload)
                     if resp.status_code == 200:
@@ -319,13 +385,25 @@ async def call_llm_completion(
                         candidates = data.get("candidates", [])
                         if candidates and "content" in candidates[0]:
                             parts = candidates[0]["content"].get("parts", [])
-                            if parts and "text" in parts[0]:
-                                text_out = parts[0]["text"].strip()
-                                if text_out:
-                                    u_meta = data.get("usageMetadata", {})
-                                    p_tok = int(u_meta.get("promptTokenCount", 0) or 0)
-                                    c_tok = int(u_meta.get("candidatesTokenCount", 0) or 0)
-                                    t_tok = int(u_meta.get("totalTokenCount", p_tok + c_tok) or 0)
+                            # Filter out Gemini internal thought parts (thought: True) before assembling final text.
+                            final_chunks = [
+                                p["text"]
+                                for p in parts
+                                if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+                            ]
+                            text_out = sanitize_assistant_output("\n".join(final_chunks))
+                            latency_ms = round((time.monotonic() - call_t0) * 1000.0, 2)
+                            u_meta = data.get("usageMetadata", {})
+                            p_tok = int(u_meta.get("promptTokenCount", 0) or 0)
+                            c_tok = int(u_meta.get("candidatesTokenCount", 0) or 0)
+                            t_tok = int(u_meta.get("totalTokenCount", p_tok + c_tok) or 0)
+                            if not text_out:
+                                logger.warning(
+                                    f"[COPILOT-LLM] Gemini ({model}) returned empty/non-final content "
+                                    f"(latency={latency_ms}ms, tokens={t_tok}); thought parts suppressed."
+                                )
+                                continue
+                            if text_out:
 
                                     record_llm_usage(
                                         provider="google",
@@ -352,10 +430,12 @@ async def call_llm_completion(
                                         "prompt_tokens": p_tok,
                                         "completion_tokens": c_tok,
                                         "total_tokens": t_tok,
+                                        "latency_ms": latency_ms,
                                     })
 
                                     logger.info(
-                                        f"[COPILOT-LLM] Successfully generated completion via Gemini ({model}, tokens={t_tok})."
+                                        f"[COPILOT-LLM] Successfully generated completion via Gemini "
+                                        f"({model}, tokens={t_tok}, prompt={p_tok}, completion={c_tok}, latency={latency_ms}ms)."
                                     )
                                     return text_out
                     else:

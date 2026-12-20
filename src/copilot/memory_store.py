@@ -85,7 +85,10 @@ class CopilotMemoryStore:
     ) -> int:
         """Records a new sanitized episodic memory entry."""
         symbols_clean = ",".join(sorted(set(s.strip().upper() for s in symbols if s.strip())))
-        clean_text = self._sanitize_pii(summary_text)
+        from src.copilot.llm_client import sanitize_assistant_output
+        clean_text = self._sanitize_pii(sanitize_assistant_output(summary_text))
+        if not clean_text:
+            return 0
 
         with self.db.write_transaction() as conn:
             cur = conn.execute("""
@@ -137,8 +140,12 @@ class CopilotMemoryStore:
 
         # 3. Specific stock thesis / decision review
         if sym_clean and sym_clean not in ("NIFTY 50", "GLOBAL", "NIFTY"):
+            from src.copilot.llm_client import sanitize_assistant_output
+            clean_resp = sanitize_assistant_output(resp)
+            if not clean_resp:
+                return None
             # Extract first sentence of assistant verdict as thesis takeaway
-            first_sentence = resp.split(".")[0].strip() if resp else ""
+            first_sentence = clean_resp.split(".")[0].strip()
             if len(first_sentence) > 15:
                 text = f"{sym_clean} Thesis Review: User asked '{user_prompt[:70]}...'. Deliberation verdict: {first_sentence[:120]}."
                 return self.record_episode([sym_clean], "THESIS", text, importance_score=1.1)

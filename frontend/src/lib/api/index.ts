@@ -1908,6 +1908,9 @@ export interface TournamentCandidate {
 export interface TournamentSummary {
   run_id?: string;
   created_at?: string;
+  age_days?: number | null;
+  is_stale?: boolean;
+  freshness_status?: "FRESH" | "STALE" | "UNKNOWN";
   horizon_days?: number;
   n_splits?: number;
   n_test_splits?: number;

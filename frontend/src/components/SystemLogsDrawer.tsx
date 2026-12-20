@@ -342,8 +342,28 @@ export default function SystemLogsDrawer() {
 
                 {/* Tournament Candidates Leaderboard */}
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs font-bold text-slate-300 pb-1">
-                    <span>CPCV(6, 2) 15-Fold Tournament Leaderboard</span>
+                  <div className="flex items-center justify-between gap-2 flex-wrap text-xs font-bold text-slate-300 pb-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span>Last Tournament Run · CPCV(6, 2) 15-Fold Leaderboard</span>
+                      {(() => {
+                        const rawDate = tournament?.created_at ? String(tournament.created_at).slice(0, 10) : null;
+                        const status = tournament?.freshness_status ?? (tournament?.is_stale ? "STALE" : rawDate ? "FRESH" : "UNKNOWN");
+                        const badgeClass =
+                          status === "FRESH"
+                            ? "bg-emerald-950/80 text-emerald-300 border-emerald-500/40"
+                            : "bg-amber-950/80 text-amber-300 border-amber-500/40";
+                        return (
+                          <span
+                            data-testid="tournament-freshness-badge"
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold font-mono border ${badgeClass}`}
+                          >
+                            {rawDate ? `Run: ${rawDate}` : "Run date unknown"}
+                            {tournament?.age_days != null ? ` (${tournament.age_days}d ago)` : ""}
+                            {` · ${status}`}
+                          </span>
+                        );
+                      })()}
+                    </div>
                     <span className="text-[10px] text-slate-400 font-normal">20-Day Horizon · Strict Path Purged</span>
                   </div>
 
