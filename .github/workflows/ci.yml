@@ -95,6 +95,7 @@ jobs:
               tests/test_ml_correctness_and_benchmark.py
               tests/test_multi_horizon_engine.py
               tests/test_milz_compression_and_10y_ml.py
+              tests/test_api_nan_handling.py
               -k "not test_full_synthetic_tournament_execution"
           - name: phase3-tournament
             needs_next_build: false
