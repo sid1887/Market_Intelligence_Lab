@@ -89,6 +89,7 @@ jobs:
               tests/test_a13_harvester_and_index_client.py
               tests/test_copilot_adaptive_live.py
               tests/test_milestone_b4_1.py
+              tests/test_phase1_milz_prototype.py
           - name: phase4-recovery-a
             needs_next_build: false
             run_invariants: false
