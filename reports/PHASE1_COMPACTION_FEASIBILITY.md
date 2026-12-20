@@ -11,26 +11,41 @@
 
 ## 1. Hot SQLite Database (`data/market_lab.db` — Target `< 380 MB`)
 
-| Stage (Disposable Copy) | Size (MiB) | Delta vs. Original | Parity & Query-Plan Status |
+| Stage (Disposable Copy) | Size (MiB) | Delta vs. Original | Parity & Query-Plan Contract Status |
 | :--- | ---: | ---: | :--- |
-| Original (`freelist_pages = 0`, `duplicate_ohlcv_keys = 0`) | `607.96` | `—` | Baseline (`integrity_check = ok`, `73` tables hashed) |
-| After `VACUUM` only | `573.04` | `-34.92 MiB` | `100%` row/provenance parity; no query-plan change |
-| **Safe-only:** drop `idx_ohlcv_symbol_date` & `idx_factors_symbol_date` + `VACUUM` | **`540.32`** | **`-67.64 MiB`** | **Full 256-bit row-value multiset hash match across all `73` tables**; zero query-plan regression |
-| Diagnostic-only (NOT safe): also drop `idx_cd_id` + `VACUUM` | `534.68` | `-73.28 MiB` | **Excluded from safe savings** — `cd_by_id` regresses to `SCAN corporate_disclosures` |
+| Original (`freelist_pages = 0`, `duplicate_ohlcv_keys = 0`) | `607.96` | `—` | Baseline (`integrity_check = ok`, `73` tables / `1,684,178` rows hashed) |
+| After `VACUUM` only | `573.04` | `-34.92 MiB` | All `5` plan contracts passed (identical plans to baseline) |
+| **Safe-only:** drop `idx_ohlcv_symbol_date` & `idx_factors_symbol_date` + `VACUUM` | **`540.32`** | **`-67.64 MiB`** | **Full 256-bit length-prefixed IEEE-754 multiset hash match across `73` tables / `1,684,178` rows**; all `5` plan contracts passed (`2` equivalent index substitutions, `0` violations) |
+| Diagnostic-only (NOT safe): also drop `idx_cd_id` + `VACUUM` | `534.68` | `-73.28 MiB` | **Excluded from safe savings** — `cd_by_id` fails contract (`NEW_TABLE_SCAN`, `LOST_INDEXED_SEARCH`, `LOST_COVERING_INDEX`, `MISSING_EXPECTED_INDEX`) |
 | Core 3 tables only (no indexes, no other tables) | `390.68` | `—` | `quant_factors_daily` `162.12` + `ohlcv_daily` `127.62` + `corporate_disclosures` `100.94` |
 
-### Baseline vs. Post-Change `EXPLAIN QUERY PLAN` Comparison
+### All-Stage `EXPLAIN QUERY PLAN` Contract Comparison (`5` Representative Lookups)
 
-| Query | Baseline | After Safe Drops (`idx_ohlcv_symbol_date`, `idx_factors_symbol_date`) | After Unsafe `idx_cd_id` Drop (Diagnostic Only) |
-| :--- | :--- | :--- | :--- |
-| `ohlcv_sym_latest` | `SEARCH ohlcv_daily USING INDEX idx_ohlcv_sym_date_desc (symbol=?)` | `SEARCH ohlcv_daily USING INDEX idx_ohlcv_sym_date_desc (symbol=?)` (`regressed: false`) | Same (`regressed: false`) |
-| `qf_sym_latest` | `SEARCH quant_factors_daily USING INDEX idx_factors_symbol_date (symbol=?)` | `SEARCH quant_factors_daily USING INDEX idx_qf_sym_date_desc (symbol=?)` (`regressed: false`) | Same (`regressed: false`) |
-| `cd_by_id` | `SEARCH corporate_disclosures USING COVERING INDEX idx_cd_id (id=?)` | `SEARCH corporate_disclosures USING COVERING INDEX idx_cd_id (id=?)` (`regressed: false`) | **`SCAN corporate_disclosures` (`regressed: true`)** |
+Each query is checked against an explicit contract enforcing indexed `SEARCH`, `COVERING INDEX` preservation, no `SCAN`, no `USE TEMP B-TREE`, and exact allowed index names (`scripts/study_disposable_compaction.py` exits non-zero if `after_vacuum` or `after_safe_drops` violates any contract).
+
+| Query | Baseline | After `VACUUM` Only | After Safe Drops (`idx_ohlcv_symbol_date`, `idx_factors_symbol_date`) + `VACUUM` | After Diagnostic `idx_cd_id` Drop |
+| :--- | :--- | :--- | :--- | :--- |
+| `ohlcv_sym_latest` (`ORDER BY DESC LIMIT 1`) | `idx_ohlcv_sym_date_desc` | Identical (`ok: true`) | Identical (`ok: true`) | Identical (`ok: true`) |
+| `ohlcv_sym_range_asc` (`BETWEEN ... ORDER BY ASC`) | `idx_ohlcv_sym_date_desc` | Identical (`ok: true`) | Identical (`ok: true`) | Identical (`ok: true`) |
+| `qf_sym_latest` (`ORDER BY DESC LIMIT 1`) | `idx_factors_symbol_date` | Identical (`ok: true`) | `idx_qf_sym_date_desc` (`ok: true`, equivalent substitution) | `idx_qf_sym_date_desc` (`ok: true`) |
+| `qf_sym_range_asc` (`BETWEEN ... ORDER BY ASC`) | `idx_factors_symbol_date` | Identical (`ok: true`) | `idx_qf_sym_date_desc` (`ok: true`, equivalent substitution) | `idx_qf_sym_date_desc` (`ok: true`) |
+| `cd_by_id` (`WHERE id=1`) | `COVERING INDEX idx_cd_id` | Identical (`ok: true`) | Identical (`ok: true`) | **`SCAN corporate_disclosures` (`ok: false`)** |
+
+### What This Proves vs. What It Does NOT Prove
+- **Proves:**
+  - `VACUUM` + dropping `idx_ohlcv_symbol_date` and `idx_factors_symbol_date` reduces the disposable copy from **`607.96` → `540.32 MiB` (`-67.64 MiB`)** with **exact row-value multiset hash equality** (length-prefixed, type-tagged, big-endian IEEE-754 `float64` bits) across all **`73` tables / `1,684,178` rows**.
+  - All `5` representative lookup shapes keep indexed `SEARCH` (and `COVERING INDEX` on `cd_by_id`) with zero `TEMP B-TREE` sort/group operations at both `after_vacuum` and `after_safe_drops`.
+  - Dropping `idx_cd_id` genuinely regresses `cd_by_id` and is excluded from safe savings.
+  - All `4` protected originals (`data/market_lab.db`, `data/cloud_seed_snapshot.json.gz`, `data/pit_warehouse_manifest.json`, `data/archive/bhavcopy_15y.milz`) have identical SHA-256 before and after.
+- **Does NOT prove:**
+  - Zero regression for *every* possible ad-hoc SQL query outside the `5` contracted lookup shapes (e.g., queries relying on ASC-order scan cache locality vs. DESC reverse-scan throughput under concurrent production load).
+  - Wall-clock production latency parity (only `EXPLAIN QUERY PLAN` access paths were checked on the disposable copy).
+  - Achievement of the `< 380 MB` hot-DB target: the raw B-tree pages of just the 3 core tables (`390.68 MiB`) exceed `380.0 MiB` before adding any index or auxiliary table.
 
 ### SQLite Conclusion
-- **Safe lossless savings (no query-plan regression):** **`67.64 MiB`** (`607.96 → 540.32 MiB`).
+- **Safe lossless savings (contract-verified):** **`67.64 MiB`** (`607.96 → 540.32 MiB`).
 - **`idx_cd_id` must be kept** unless `corporate_disclosures.id` is migrated to `INTEGER PRIMARY KEY`.
-- **`< 380 MB` is NOT achievable losslessly via `VACUUM` + safe index drops alone**, because the raw B-tree pages of just the 3 core tables (`390.68 MiB`) exceed `380.0 MiB` before adding any index or auxiliary table.
+- **Phase 1 / C-12 remain `Partial`:** reaching `< 380 MB` requires an authorized retention/cold-archiving decision.
 
 ---
 

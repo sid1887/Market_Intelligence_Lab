@@ -78,6 +78,7 @@ jobs:
               tests/test_volatility_engine.py
               tests/test_web_push_sync.py
               tests/test_tearsheet_coalescing.py
+              tests/test_study_disposable_compaction.py
           - name: phase3-validation
             needs_next_build: false
             run_invariants: false
