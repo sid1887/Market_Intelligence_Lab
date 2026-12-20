@@ -67,9 +67,10 @@ class TestEventStudy(unittest.TestCase):
         stock_recs = []
         bench_recs = []
         for i, d in enumerate(dates_100):
+            px = 100 + i * 0.1
             stock_recs.append({
                 "symbol": "TEST_SYM", "trading_date": d, "series": "EQ",
-                "open": 100, "high": 102, "low": 99, "close": 100 + i * 0.1,
+                "open": 100, "high": max(102.0, px + 1.0), "low": 99, "close": px,
                 "volume": 10000, "source": "test", "retrieval_timestamp": "now"
             })
             bench_recs.append({
@@ -97,9 +98,10 @@ class TestEventStudy(unittest.TestCase):
         stock_recs = []
         bench_recs = []
         for i, d in enumerate(dates_300):
+            px = 100 + i * 0.1
             stock_recs.append({
                 "symbol": "RECENT_SYM", "trading_date": d, "series": "EQ",
-                "open": 100, "high": 102, "low": 99, "close": 100 + i * 0.1,
+                "open": 100, "high": max(102.0, px + 1.0), "low": 99, "close": px,
                 "volume": 10000, "source": "test", "retrieval_timestamp": "now"
             })
             bench_recs.append({

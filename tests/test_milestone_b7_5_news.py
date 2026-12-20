@@ -5,9 +5,13 @@ Unit and Integration Tests for Milestone B7.5: News Ingestion, Structured Summar
 import unittest
 import json
 import sqlite3
+import tempfile
+from pathlib import Path
 from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
 
+import src.api.utils as api_utils
+import src.api.routes_market as routes_market
 from src.storage.database import DatabaseManager
 from src.explanation.news_impact_engine import NewsImpactEngine
 from src.client.news_client import NewsClient
@@ -49,9 +53,38 @@ class TestMilestoneB75News(unittest.TestCase):
     """Test suite verifying news ingestion, summarization, impact classification, and API endpoints."""
 
     def setUp(self):
-        self.db = DatabaseManager()
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="mil_b75_news_")
+        self.db_path = str(Path(self._tmpdir.name) / "news_test.db")
+        self.db = DatabaseManager(self.db_path)
         self.db.init_schema()
+        with self.db.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO securities_master (
+                    symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at
+                ) VALUES ('SUZLON', 'Suzlon Energy Ltd', 'INE040H01021', 'Power', 'Energy', 'Utilities', 1, '2026-11-01T00:00:00Z')
+                """
+            )
+        news_client = NewsClient(self.db)
+        with patch.object(news_client.session, "get") as mock_get:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.content = SAMPLE_RSS_XML.encode("utf-8")
+            mock_get.return_value = mock_resp
+            news_client.fetch_latest_news("SUZLON", limit=10, force_refresh=True)
+
+        self._patches = [
+            patch.object(api_utils, "DATABASE_PATH", self.db_path),
+            patch.object(routes_market, "DATABASE_PATH", self.db_path),
+        ]
+        for p in self._patches:
+            p.start()
         self.client = TestClient(app)
+
+    def tearDown(self):
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmpdir.cleanup()
 
     def test_news_impact_engine_bullish(self):
         """Verify bullish classification, driver tagging, and horizon."""

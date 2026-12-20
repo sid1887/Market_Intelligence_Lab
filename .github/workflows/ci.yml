@@ -113,7 +113,7 @@ jobs:
           - name: phase7-flow-pead
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase7_flow_and_pead.py tests/test_phase1_market_data_truth.py -k "not test_tournament_runner_with_alpha_v2_features"
+            files: tests/test_phase7_flow_and_pead.py tests/test_phase1_market_data_truth.py tests/test_event_study.py tests/test_milestone_b7_5_news.py tests/test_milestone_b8_backtest.py -k "not test_tournament_runner_with_alpha_v2_features"
           - name: phase7-tournament
             needs_next_build: false
             run_invariants: false
