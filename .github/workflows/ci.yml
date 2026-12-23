@@ -132,6 +132,9 @@ jobs:
               tests/test_milestone_b7_forecasting.py
               tests/test_rebalance_and_screener_alignment.py
               tests/test_offline_governance.py
+              tests/test_truth_invariants.py
+              tests/test_full_spectrum_harvester.py
+              tests/test_advanced_backtest_and_comparison.py
 
     steps:
       - name: Checkout Repository

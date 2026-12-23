@@ -12,12 +12,16 @@ import pytest
 import pandas as pd
 import numpy as np
 from pathlib import Path
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
+import src.api.main as api_main
+import src.api.routes_market as routes_market
+import src.api.utils as api_utils
 from src.storage.database import DatabaseManager
 from src.storage.compression_engine import MilzArchiveEngine
 from src.data.full_spectrum_harvester import FullSpectrumHarvester, CANONICAL_SECTORS
-from src.api.main import app
+from src.api.main import app, invalidate_screener_cache
 from src.api.routes_market import get_db_connection
 
 
@@ -42,21 +46,23 @@ def mock_harvest_db(tmp_path):
         # Insert hot OHLCV daily bars for RELIANCE (recent 3 days)
         conn.execute("""
             INSERT OR REPLACE INTO ohlcv_daily (
-                symbol, trading_date, series, open, high, low, close, volume, turnover, delivery_qty,
-                source, retrieval_timestamp, provenance_class, is_synthetic, is_eligible_for_live_analytics
+                symbol, trading_date, series, open, high, low, close, adj_close, adj_factor_cum,
+                volume, turnover, delivery_qty,
+                source, retrieval_timestamp, price_basis, provenance_class, data_status, is_synthetic,
+                is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training
             ) VALUES 
-            ('RELIANCE', '2026-11-18', 'EQ', 1370.0, 1380.0, 1365.0, 1375.0, 1000000, 1375000000.0, 500000, 'test', '2026-11-18', 'EXCHANGE_OFFICIAL', 0, 1),
-            ('RELIANCE', '2026-11-19', 'EQ', 1375.0, 1385.0, 1370.0, 1380.0, 1200000, 1656000000.0, 600000, 'test', '2026-11-19', 'EXCHANGE_OFFICIAL', 0, 1),
-            ('RELIANCE', '2026-11-20', 'EQ', 1380.0, 1390.0, 1375.0, 1385.0, 1100000, 1523500000.0, 550000, 'test', '2026-11-20', 'EXCHANGE_OFFICIAL', 0, 1);
+            ('RELIANCE', '2026-11-18', 'EQ', 1370.0, 1380.0, 1365.0, 1375.0, 1375.0, 1.0, 1000000, 1375000000.0, 500000, 'nse_bhavcopy', '2026-11-18', 'RAW_EXCHANGE', 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, 1, 1),
+            ('RELIANCE', '2026-11-19', 'EQ', 1375.0, 1385.0, 1370.0, 1380.0, 1380.0, 1.0, 1200000, 1656000000.0, 600000, 'nse_bhavcopy', '2026-11-19', 'RAW_EXCHANGE', 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, 1, 1),
+            ('RELIANCE', '2026-11-20', 'EQ', 1380.0, 1390.0, 1375.0, 1385.0, 1385.0, 1.0, 1100000, 1523500000.0, 550000, 'nse_bhavcopy', '2026-11-20', 'RAW_EXCHANGE', 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, 1, 1);
         """)
         # Insert quant factors
         conn.execute("""
             INSERT OR REPLACE INTO quant_factors_daily (
                 symbol, trading_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200,
-                volatility_annualized, beta_60d_nifty, roe_pct, debt_to_equity, ttm_pe, opm_pct,
-                distance_52w_high, distance_52w_low
+                vol_20d_annualized, volatility_annualized, beta_60d_nifty, roe_pct, debt_to_equity, ttm_pe, opm_pct,
+                distance_52w_high, distance_52w_low, is_orphaned, is_volume_spike_ratio, is_volume_spike_zscore
             ) VALUES 
-            ('RELIANCE', '2026-11-20', 0.0036, 0.012, 0.045, 1350.0, 1330.0, 1300.0, 0.18, 0.95, 14.5, 0.42, 22.5, 12.0, -0.045, 0.22);
+            ('RELIANCE', '2026-11-20', 0.0036, 0.012, 0.045, 1350.0, 1330.0, 1300.0, 0.18, 0.18, 0.95, 14.5, 0.42, 22.5, 12.0, -0.045, 0.22, 0, 0, 0);
         """)
         conn.commit()
     
@@ -99,14 +105,18 @@ def test_milz_candle_merging_in_tearsheet(mock_harvest_db, tmp_path):
     orig_archive_path = Path("data/archive/bhavcopy_10y.milz")
     archive_file.parent.mkdir(parents=True, exist_ok=True)
     
-    # Test client override
+    # Test client override + DATABASE_PATH isolation
     app.dependency_overrides[get_db_connection] = lambda: mock_harvest_db.get_connection()
-    client = TestClient(app)
-    
-    # If file exists at data/archive/bhavcopy_10y.milz, test tearsheet
-    res = client.get("/api/v1/stocks/RELIANCE/tearsheet")
-    assert res.status_code == 200
-    data = res.json()
+    try:
+        with patch.object(api_utils, "DATABASE_PATH", mock_harvest_db.db_path), \
+             patch.object(routes_market, "DATABASE_PATH", mock_harvest_db.db_path), \
+             patch.object(api_main, "DATABASE_PATH", mock_harvest_db.db_path, create=True):
+            client = TestClient(app)
+            res = client.get("/api/v1/stocks/RELIANCE/tearsheet")
+            assert res.status_code == 200
+            data = res.json()
+    finally:
+        app.dependency_overrides.clear()
     
     # Verify microstructure fields are returned
     assert "delivery_pct" in data["technicals"]
@@ -137,9 +147,12 @@ def test_screener_delivery_and_turnover_exposure(mock_harvest_db):
     assert rel_row.iloc[0]["turnover_cr"] > 0
     
     # 2. Invalidate cache and test API endpoint response contract
-    invalidate_screener_cache()
-    client = TestClient(app)
-    res = client.get("/api/v1/screener?limit=10")
+    with patch.object(api_utils, "DATABASE_PATH", mock_harvest_db.db_path), \
+         patch.object(routes_market, "DATABASE_PATH", mock_harvest_db.db_path), \
+         patch.object(api_main, "DATABASE_PATH", mock_harvest_db.db_path, create=True):
+        invalidate_screener_cache()
+        client = TestClient(app)
+        res = client.get("/api/v1/screener?limit=10")
     assert res.status_code == 200
     data = res.json()
     items = data.get("results") or data.get("candidates") or []

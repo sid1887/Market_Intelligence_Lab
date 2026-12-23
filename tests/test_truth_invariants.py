@@ -14,6 +14,7 @@ Invariants Verified:
 """
 
 import os
+import tempfile
 import unittest
 import datetime
 import sqlite3
@@ -35,8 +36,38 @@ class TestTruthInvariants(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.db_path = "data/market_lab.db"
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="mil_truth_inv_")
+        cls.db_path = os.path.join(cls._tmpdir.name, "truth_invariants.db")
         cls.db = DatabaseManager(cls.db_path)
+        cls.db.init_schema()
+        base_d = datetime.date(2025, 1, 1)
+        bars = []
+        d = base_d
+        while len(bars) < 150:
+            if d.weekday() < 5:
+                i = len(bars)
+                px = 3500.0 + i * 0.5
+                bars.append((
+                    "TCS", d.strftime("%Y-%m-%d"),
+                    px, px * 1.01, px * 0.99, px, px, 1.0,
+                    100000, 0, "RAW_EXCHANGE", "EXCHANGE_OFFICIAL", "final_settled", 1, 1, 1,
+                    "nse_bhavcopy", "2025-08-01T00:00:00Z",
+                ))
+            d += datetime.timedelta(days=1)
+        with cls.db.write_transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at) "
+                "VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT', 'IT', 'IT', 1, '2025-08-01T00:00:00Z')"
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, adj_factor_cum, volume, is_synthetic, price_basis, provenance_class, data_status, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training, source, retrieval_timestamp) "
+                "VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                bars,
+            )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmpdir.cleanup()
 
     # --------------------------------------------------------------------------
     # Invariant 1: No Fabricated Fundamentals
@@ -272,11 +303,11 @@ class TestTruthInvariants(unittest.TestCase):
                     tconn.execute("INSERT OR IGNORE INTO securities_master (symbol, company_name, is_active) VALUES ('TCS', 'TCS Ltd', 1)")
                     base_d = date(2025, 1, 1)
                     bars = [
-                        ("TCS", (base_d + timedelta(days=i)).isoformat(), 3500.0 + i * 0.5, 3520.0 + i * 0.5, 3480.0 + i * 0.5, 3510.0 + i * 0.5, 100000, 0, "CI_SEED", "2025-06-01T00:00:00Z")
+                        ("TCS", (base_d + timedelta(days=i)).isoformat(), 3500.0 + i * 0.5, 3520.0 + i * 0.5, 3480.0 + i * 0.5, 3510.0 + i * 0.5, 100000, 0, "EXCHANGE_OFFICIAL", "final_settled", 1, 1, 1, "CI_SEED", "2025-06-01T00:00:00Z")
                         for i in range(150)
                     ]
                     tconn.executemany(
-                        "INSERT INTO ohlcv_daily (symbol, trading_date, open, high, low, close, volume, is_synthetic, source, retrieval_timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO ohlcv_daily (symbol, trading_date, open, high, low, close, volume, is_synthetic, provenance_class, data_status, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training, source, retrieval_timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         bars,
                     )
                     tconn.commit()

@@ -3,27 +3,104 @@ Hermetic test suite for Advanced Risk Regimes, Turnover Hysteresis,
 Cash Hurdle Accrual, and Multi-Asset Comparison Engine.
 """
 
+import datetime
 import json
 from pathlib import Path
+from unittest.mock import patch
 import pytest
 from starlette.testclient import TestClient
 
+import src.api.main as api_main
+import src.api.routes_backtest as routes_backtest
+import src.api.routes_market as routes_market
+import src.api.utils as api_utils
 from src.storage.database import DatabaseManager
 from src.quant.portfolio_backtester import PortfolioBacktester
-from src.api.main import app
+from src.api.main import app, invalidate_screener_cache
 
-DB_PATH = Path("data/market_lab.db")
+
+@pytest.fixture(scope="module")
+def adv_db(tmp_path_factory):
+    db_file = str(tmp_path_factory.mktemp("adv_bt") / "adv_bt.db")
+    db = DatabaseManager(db_file)
+    db.init_schema()
+
+    dates = []
+    for start_s, end_s in [("2022-01-03", "2022-12-30"), ("2024-01-01", "2025-10-31")]:
+        d = datetime.date.fromisoformat(start_s)
+        end = datetime.date.fromisoformat(end_s)
+        while d <= end:
+            if d.weekday() < 5:
+                dates.append(d.strftime("%Y-%m-%d"))
+            d += datetime.timedelta(days=1)
+
+    symbols = [
+        ("TCS", "IT", 3800.0, 0.8),
+        ("INFY", "IT", 1600.0, 0.5),
+        ("HCLTECH", "IT", 1500.0, 0.6),
+    ] + [(f"EQ_{i:02d}", "Energy" if i % 2 == 0 else "Pharma", 200.0 + i * 15.0, 0.25 + (i % 5) * 0.05) for i in range(17)]
+
+    with db.write_transaction() as conn:
+        for idx, dt in enumerate(dates):
+            bpx = 23000.0 + idx * 8.0
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO index_daily (
+                    index_name, index_type, trading_date, open, high, low, close, volume, source, retrieval_timestamp
+                ) VALUES ('NIFTY 50', 'TRI', ?, ?, ?, ?, ?, 1000000, 'nse_historical', '2025-11-01T00:00:00Z')
+                """,
+                (dt, bpx, bpx * 1.005, bpx * 0.995, bpx),
+            )
+        for s_idx, (sym, sec, base_px, step) in enumerate(symbols):
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO securities_master (
+                    symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, '2025-11-01T00:00:00Z')
+                """,
+                (sym, f"{sym} Ltd", f"INE{s_idx:09d}", sec, sec, sec),
+            )
+            for idx, dt in enumerate(dates):
+                px = base_px + idx * step + (1.5 if idx % 3 == 0 else -0.5)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, adj_factor_cum,
+                        volume, turnover, provenance_class, data_status, is_synthetic,
+                        is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training,
+                        source, retrieval_timestamp
+                    ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 1.0, 80000, ?, 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, 1, 1, 'nse_bhavcopy', '2025-11-01T00:00:00Z')
+                    """,
+                    (sym, dt, px, px * 1.01, px * 0.99, px, px, px * 80000.0),
+                )
+                sma200 = px * 1.15 if ("2022-03-01" <= dt <= "2022-06-30") else px * 0.92
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO quant_factors_daily (
+                        symbol, trading_date, ret_1d, ret_5d, ret_20d, momentum_1y, vol_20d_annualized,
+                        sma_20, sma_50, sma_200, rsi_14, volume_ratio_20d, beta_60d_nifty,
+                        roe_pct, debt_to_equity, opm_pct, ttm_pe, is_orphaned,
+                        is_volume_spike_ratio, is_volume_spike_zscore
+                    ) VALUES (?, ?, 0.002, 0.01, ?, 0.16, 0.18, ?, ?, ?, 56.0, 1.1, 1.0, ?, 0.25, 22.0, 18.0, 0, 0, 0)
+                    """,
+                    (sym, dt, 0.02 + (s_idx % 7) * 0.01, px * 0.99, px * 0.97, sma200, 24.0 - s_idx * 0.5),
+                )
+    return db
 
 
 @pytest.fixture
-def backtester():
-    db_manager = DatabaseManager(str(DB_PATH))
-    return PortfolioBacktester(db_manager=db_manager)
+def backtester(adv_db):
+    return PortfolioBacktester(db_manager=adv_db)
 
 
 @pytest.fixture
-def api_client():
-    return TestClient(app)
+def api_client(adv_db):
+    with patch.object(api_utils, "DATABASE_PATH", adv_db.db_path), \
+         patch.object(routes_backtest, "DATABASE_PATH", adv_db.db_path), \
+         patch.object(routes_market, "DATABASE_PATH", adv_db.db_path), \
+         patch.object(api_main, "DATABASE_PATH", adv_db.db_path, create=True):
+        invalidate_screener_cache()
+        yield TestClient(app)
 
 
 def test_turnover_hysteresis_reduces_churn(backtester):
