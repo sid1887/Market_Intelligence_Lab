@@ -9,10 +9,16 @@ Verifies:
 5. Error handling for unseeded tickers and invalid symbols.
 """
 
+import datetime
 import math
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
+import src.api.routes_market as routes_market
+import src.api.utils as api_utils
 from src.storage.database import DatabaseManager
 from src.quant.forecasting import EconometricForecaster
 from src.api.main import app
@@ -22,9 +28,61 @@ class TestMilestoneB7EconometricForecasting(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.db = DatabaseManager("data/market_lab.db")
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="mil_b7_forecast_")
+        cls.db_path = str(Path(cls._tmpdir.name) / "b7_forecast.db")
+        cls.db = DatabaseManager(cls.db_path)
+        cls.db.init_schema()
+
+        # Seed ~145 verified EQ bars ending 2026-11-06, skipping 2026-10-20 (Dussehra holiday)
+        dates = []
+        d = datetime.date(2026, 4, 1)
+        end = datetime.date(2026, 11, 6)
+        while d <= end:
+            if d.weekday() < 5 and d.strftime("%Y-%m-%d") != "2026-10-20":
+                dates.append(d.strftime("%Y-%m-%d"))
+            d += datetime.timedelta(days=1)
+
+        with cls.db.write_transaction() as conn:
+            for sym, cname, base_px, step in [
+                ("SUZLON", "Suzlon Energy Ltd", 42.0, 0.08),
+                ("INFY", "Infosys Ltd", 1550.0, 1.25),
+            ]:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO securities_master (
+                        symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at
+                    ) VALUES (?, ?, ?, 'IT', 'IT', 'IT', 1, '2026-11-06T00:00:00Z')
+                    """,
+                    (sym, cname, f"INE{sym[:5]}01"),
+                )
+                for idx, dt in enumerate(dates):
+                    px = base_px + idx * step + (0.3 if idx % 2 == 0 else -0.25)
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO ohlcv_daily (
+                            symbol, trading_date, series, open, high, low, close, adj_close, adj_factor_cum,
+                            volume, turnover, provenance_class, data_status, is_synthetic,
+                            is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training,
+                            source, retrieval_timestamp
+                        ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 1.0, 50000, ?, 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, 1, 1, 'nse_bhavcopy', '2026-11-06T00:00:00Z')
+                        """,
+                        (sym, dt, px, px * 1.015, px * 0.985, px, px, px * 50000.0),
+                    )
+
+        cls._patches = [
+            patch.object(api_utils, "DATABASE_PATH", cls.db_path),
+            patch.object(routes_market, "DATABASE_PATH", cls.db_path),
+        ]
+        for p in cls._patches:
+            p.start()
         cls.forecaster = EconometricForecaster(cls.db)
         cls.client = TestClient(app)
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in reversed(cls._patches):
+            p.stop()
+        cls._tmpdir.cleanup()
 
     def test_01_mathematical_safety_and_monotonicity(self):
         """Verify variance positivity, strict stationarity, and monotonically widening fan cones."""

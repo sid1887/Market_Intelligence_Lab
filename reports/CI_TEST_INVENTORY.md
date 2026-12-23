@@ -3,10 +3,10 @@
 - **Total `tests/test_*.py` in repository:** `105` (`89` original blueprint files + `16` post-blueprint overhaul/new files)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `16` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py` + `test_phase1_milz_prototype.py` + `test_study_disposable_compaction.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 10-shard matrix):** `75` files (`59` blueprint + `16` overhaul/new; `471` collected test IDs, `0` duplicates, `0` omissions)
-- **Excluded from `.github/workflows/ci.yml`:** `30` blueprint files (`24` reference `data/market_lab.db` directly; `6` offline timeout/legacy/external-provider)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 11-shard matrix):** `78` files (`62` blueprint + `16` overhaul/new; `483` collected test IDs, `0` duplicates, `0` omissions)
+- **Excluded from `.github/workflows/ci.yml`:** `27` blueprint files (`21` reference `data/market_lab.db` directly; `6` legacy/timeout/live-export)
 
-> **Final Non-DB Audit Summary (2026-12-20):** Audited all `7` remaining non-DB excluded files. Isolated **`1`** (`tests/test_api_nan_handling.py` -> `phase3-validation`, `74 -> 75` included, `31 -> 30` excluded; `464 -> 471` test IDs). The remaining `6` non-DB files (`test_backend_enhancements.py`, `test_closed_loop_pipeline.py`, `test_copilot_upgraded.py`, `test_execution_engine.py`, `test_milestone_b6_3_api.py`, `test_milestone_b9_compounding.py`) are intentionally kept excluded because they either assert legacy pre-Phase-0/3 numbers, exceed the `<45s` shard budget, or require live 5-year warehouse / `export-state` data.
+> **Prod-DB Batch 1 Summary (2026-12-23):** Audited the `24` `data/market_lab.db`-referencing exclusions and converted **`3`** (`test_milestone_b7_forecasting.py`, `test_rebalance_and_screener_alignment.py`, `test_offline_governance.py`) to disposable `tmp_path`/`TemporaryDirectory` fixtures in a new 11th shard `phase7-governance-and-forecast` (`75 -> 78` included, `30 -> 27` excluded; `471 -> 483` test IDs, `0` dupes/omissions). Zero production DB access, zero weakened assertions.
 
 ## Complete File-by-File Disposition
 
@@ -59,7 +59,7 @@
 | 45 | `tests/test_milestone_b5_phase6.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
 | 46 | `tests/test_milestone_b6_3_api.py` | Blueprint (89) | Excluded | Legacy cloud-seed snapshot assertions (4 watchlist items vs 7, >=200 SUZLON bars vs 23 in seed snapshot) |
 | 47 | `tests/test_milestone_b7_5_news.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: temp DB + patched DATABASE_PATH + mocked RSS fixture (zero live HTTP) |
-| 48 | `tests/test_milestone_b7_forecasting.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 48 | `tests/test_milestone_b7_forecasting.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB seeded with verified SUZLON/INFY bars + patched DATABASE_PATH |
 | 49 | `tests/test_milestone_b8_backtest.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: temp DB seeded with verified EXCHANGE_OFFICIAL/TRI data + current /run & /presets contract |
 | 50 | `tests/test_milestone_b9_compounding.py` | Blueprint (89) | Excluded | Requires 5-year 1,250-bar INFY history & 300-row index_membership_history from production warehouse |
 | 51 | `tests/test_milz_compression_and_10y_ml.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: file-backed tmp_path DB fixture avoiding _AutoCloseConnection across with-blocks |
@@ -69,7 +69,7 @@
 | 55 | `tests/test_multi_horizon_engine.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: multi_horizon_db fixture updated to canonical EXCHANGE_OFFICIAL/final_settled rows |
 | 56 | `tests/test_nse_archive_fetcher.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 57 | `tests/test_nse_mcp_integration.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 58 | `tests/test_offline_governance.py` | Blueprint (89) | Excluded | References live data/market_lab.db and external network/provider client |
+| 58 | `tests/test_offline_governance.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB seeded with INFY/RELIANCE/TCS + local data/universe CSVs + socket/urlopen guard |
 | 59 | `tests/test_parallelism_and_ml_sentiment.py` | Blueprint (89) | Excluded | References live data/market_lab.db and external network/provider client |
 | 60 | `tests/test_performance_and_portfolio_metrics.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 61 | `tests/test_phase0_security_and_routing.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
@@ -101,7 +101,7 @@
 | 87 | `tests/test_production_pipeline.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
 | 88 | `tests/test_production_truth_and_copilot_integrity.py` | Overhaul/New (+16) | Included (phase10-multimodal) | Isolated tmp_path DB; mocks LLM/yfinance; blocks reasoning leakage, fabricated defaults, bloat, & stale tournament |
 | 89 | `tests/test_quant.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 90 | `tests/test_rebalance_and_screener_alignment.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 90 | `tests/test_rebalance_and_screener_alignment.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: tmp_path DB seeded with 20 active equities + Z_EJECT_TEST ending 2026-11-06 |
 | 91 | `tests/test_sse_ingestion_stream.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 92 | `tests/test_storage.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 93 | `tests/test_study_disposable_compaction.py` | Overhaul/New (+16) | Included (fast-2) | Hermetic tests for length-prefixed typed multiset row hash & query-plan contract evaluator (zero real DB access) |

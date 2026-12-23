@@ -125,6 +125,13 @@ jobs:
             needs_next_build: false
             run_invariants: false
             files: tests/test_phase10_multimodal_alpha.py tests/test_a13_shareholding_harvester.py tests/test_phase7_soak_and_chaos.py tests/test_production_truth_and_copilot_integrity.py
+          - name: phase7-governance-and-forecast
+            needs_next_build: false
+            run_invariants: false
+            files: >-
+              tests/test_milestone_b7_forecasting.py
+              tests/test_rebalance_and_screener_alignment.py
+              tests/test_offline_governance.py
 
     steps:
       - name: Checkout Repository

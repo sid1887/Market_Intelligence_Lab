@@ -4,18 +4,66 @@ Hermetic Unit & Integration Tests for Rebalance Proposal Order Generation
 and Tournament-Calibrated Screener Alignment (Ticket MIL-P1-050).
 """
 
-from pathlib import Path
+import datetime
 import pytest
 from src.storage.database import DatabaseManager
 from src.quant.rebalance_engine import RebalanceEngine
 from src.quant.screener import FactorScreener
 
-DB_PATH = Path("data/market_lab.db")
-
 
 @pytest.fixture
-def db_manager():
-    return DatabaseManager(str(DB_PATH))
+def db_manager(tmp_path):
+    db_file = str(tmp_path / "rebalance_align.db")
+    db = DatabaseManager(db_file)
+    db.init_schema()
+
+    dates = []
+    d = datetime.date(2026, 9, 25)
+    end = datetime.date(2026, 11, 6)
+    while d <= end:
+        if d.weekday() < 5:
+            dates.append(d.strftime("%Y-%m-%d"))
+        d += datetime.timedelta(days=1)
+
+    with db.write_transaction() as conn:
+        symbols = [(f"EQ_{i:02d}", "IT", 100.0 + i * 10.0) for i in range(20)] + [("Z_EJECT_TEST", "Metals", 50.0)]
+        for idx, (sym, sec, base_px) in enumerate(symbols):
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO securities_master (
+                    symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, '2026-11-06T00:00:00Z')
+                """,
+                (sym, f"{sym} Ltd", f"INE{idx:09d}", sec, sec, sec),
+            )
+            for d_i, dt in enumerate(dates):
+                px = base_px + d_i * 0.4
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO ohlcv_daily (
+                        symbol, trading_date, series, open, high, low, close, adj_close, adj_factor_cum,
+                        volume, turnover, provenance_class, data_status, is_synthetic,
+                        is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training,
+                        source, retrieval_timestamp
+                    ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 1.0, 60000, ?, 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, 1, 1, 'nse_bhavcopy', '2026-11-06T00:00:00Z')
+                    """,
+                    (sym, dt, px, px * 1.01, px * 0.99, px, px, px * 60000.0),
+                )
+            if sym != "Z_EJECT_TEST":
+                last_dt = dates[-1]
+                px = base_px + (len(dates) - 1) * 0.4
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO quant_factors_daily (
+                        symbol, trading_date, ret_1d, ret_5d, ret_20d, vol_20d_annualized,
+                        sma_20, sma_50, sma_200, rsi_14, volume_ratio_20d, beta_60d_nifty,
+                        roe_pct, debt_to_equity, opm_pct, ttm_pe, is_orphaned,
+                        is_volume_spike_ratio, is_volume_spike_zscore
+                    ) VALUES (?, ?, 0.01, 0.03, 0.08, 0.20, ?, ?, ?, 58.0, 1.1, 1.0, ?, 0.20, 22.0, 18.0, 0, 0, 0)
+                    """,
+                    (sym, last_dt, px * 0.98, px * 0.95, px * 0.90, 25.0 - idx * 0.5),
+                )
+    return db
 
 
 @pytest.fixture

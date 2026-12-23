@@ -27,8 +27,37 @@ class TestOfflineGovernanceHardening(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.db_path = "data/market_lab.db"
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="mil_offline_gov_")
+        cls.db_path = os.path.join(cls._tmpdir.name, "offline_gov.db")
         cls.db = DatabaseManager(cls.db_path)
+        cls.db.init_schema()
+        with cls.db.write_transaction() as conn:
+            for sym, sec, base_px in [("INFY", "IT", 1500.0), ("RELIANCE", "Energy", 2500.0), ("TCS", "IT", 4000.0)]:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO securities_master (
+                        symbol, company_name, isin, industry, sector, macro_sector, is_active, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, '2026-10-27T00:00:00Z')
+                    """,
+                    (sym, f"{sym} Ltd", f"INE{sym[:5]}01", sec, sec, sec),
+                )
+                for idx, dt in enumerate(["2026-10-15", "2026-10-16", "2026-10-23", "2026-10-26", "2026-10-27"]):
+                    px = base_px + idx * 10.0
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO ohlcv_daily (
+                            symbol, trading_date, series, open, high, low, close, adj_close, adj_factor_cum,
+                            volume, turnover, provenance_class, data_status, is_synthetic,
+                            is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training,
+                            source, retrieval_timestamp
+                        ) VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 1.0, 50000, ?, 'EXCHANGE_OFFICIAL', 'final_settled', 0, 1, 1, 1, 'nse_bhavcopy', '2026-10-27T00:00:00Z')
+                        """,
+                        (sym, dt, px, px * 1.01, px * 0.99, px, px, px * 50000.0),
+                    )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmpdir.cleanup()
 
     def test_01_universe_manager_never_calls_urlopen_when_offline(self):
         """
