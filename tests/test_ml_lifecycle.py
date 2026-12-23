@@ -27,29 +27,21 @@ class TestMLLifecycle(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # Checkpoint WAL first so file copy and live database hash are clean and idempotent
-        import sqlite3
-        with sqlite3.connect("data/market_lab.db") as live_conn:
-            live_conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        # Record SHA-256 of live database (read-only) before any test runs to assert zero contamination
+        cls.live_db_sha_before = None
+        if os.path.exists("data/market_lab.db"):
+            with open("data/market_lab.db", "rb") as f:
+                cls.live_db_sha_before = hashlib.sha256(f.read()).hexdigest()
 
-        # Record SHA-256 of live database before any test runs to assert zero contamination
-        with open("data/market_lab.db", "rb") as f:
-            cls.live_db_sha_before = hashlib.sha256(f.read()).hexdigest()
-
-        # Create an isolated temporary workspace so tests NEVER touch data/market_lab.db
+        # Create an isolated temporary workspace so tests NEVER touch or copy data/market_lab.db
         cls.temp_dir = tempfile.TemporaryDirectory()
-        cls.db_path = os.path.join(cls.temp_dir.name, "test_market_lab.db")
+        cls.db_path = os.path.join(cls.temp_dir.name, "test_ml_lifecycle.db")
         cls.artifact_dir = os.path.join(cls.temp_dir.name, "models_registry")
         os.makedirs(cls.artifact_dir, exist_ok=True)
 
-        # Copy data/market_lab.db into disposable test directory
-        shutil.copy2("data/market_lab.db", cls.db_path)
-        if os.path.exists("data/market_lab.db-wal"):
-            shutil.copy2("data/market_lab.db-wal", cls.db_path + "-wal")
-        if os.path.exists("data/market_lab.db-shm"):
-            shutil.copy2("data/market_lab.db-shm", cls.db_path + "-shm")
-
         cls.db = DatabaseManager(cls.db_path)
+        cls._seed_disposable_ml_universe(cls.db)
+
         cls.feature_extractor = PITFeatureExtractor(cls.db)
         cls.label_builder = MaturedForwardLabelBuilder(cls.db, horizon_sessions=20)
         cls.tournament = ModelTournament(cls.db, artifact_dir=cls.artifact_dir)
@@ -59,17 +51,183 @@ class TestMLLifecycle(unittest.TestCase):
         cls.shadow_runner.registry = cls.registry
         cls.supervisor = SupervisorStateMachine(cls.db)
 
+    @staticmethod
+    def _seed_disposable_ml_universe(db: DatabaseManager) -> None:
+        """Seed minimal canonical 5-stock + NIFTY 50 universe for ML lifecycle tests."""
+        symbols = [
+            ("INFY", "INE009A01021", "Infosys Limited", "Information Technology", 1500.0),
+            ("TCS", "INE467B01029", "Tata Consultancy Services", "Information Technology", 3800.0),
+            ("RELIANCE", "INE002A01018", "Reliance Industries", "Energy", 2400.0),
+            ("HDFCBANK", "INE040A01034", "HDFC Bank Limited", "Financial Services", 1600.0),
+            ("ICICIBANK", "INE090A01021", "ICICI Bank Limited", "Financial Services", 1100.0),
+        ]
+        db.upsert_securities_master([
+            {
+                "symbol": sym,
+                "isin": isin,
+                "company_name": name,
+                "industry": sector,
+                "sector": sector,
+                "macro_sector": sector,
+                "listing_date": "2010-01-01",
+                "is_active": 1,
+                "is_nifty50": 1,
+                "updated_at": "2026-10-28T16:00:00+05:30",
+            }
+            for sym, isin, name, sector, _ in symbols
+        ])
+        db.upsert_index_membership_history([
+            {
+                "symbol": sym,
+                "index_name": "NIFTY 50",
+                "valid_from": "2020-01-01",
+                "valid_to": None,
+                "is_verified_historical": 1,
+                "source": "nse_indices",
+                "retrieved_at": "2026-10-28T16:00:00+05:30",
+            }
+            for sym, _, _, _, _ in symbols
+        ])
+
+        # Generate 300 business-day trading sessions ending on 2026-10-28,
+        # spanning back into 2024-10-21 so early_obs and latest_obs both exist,
+        # and enough sessions exist for purged walk-forward folds.
+        dates = pd.bdate_range(end="2026-10-28", periods=300).strftime("%Y-%m-%d").tolist()
+        dates[0] = "2024-10-21"
+
+        rng = np.random.default_rng(42)
+        ohlcv_rows = []
+        index_rows = []
+        factor_rows = []
+
+        idx_close = 24000.0
+        for dt_i, dt in enumerate(dates):
+            idx_ret = float(rng.normal(0.0004, 0.008))
+            idx_open = idx_close
+            idx_close = round(idx_close * (1.0 + idx_ret), 2)
+            index_rows.append({
+                "index_name": "NIFTY 50",
+                "trading_date": dt,
+                "index_type": "PRI",
+                "open": idx_open,
+                "high": round(max(idx_open, idx_close) * 1.005, 2),
+                "low": round(min(idx_open, idx_close) * 0.995, 2),
+                "close": idx_close,
+                "volume": 100000000,
+                "source": "nifty_indices_archive",
+                "retrieval_timestamp": "2026-10-28T16:00:00+05:30",
+            })
+            index_rows.append({
+                "index_name": "NIFTY 50",
+                "trading_date": dt,
+                "index_type": "TRI",
+                "close": round(idx_close * 1.45, 2),
+                "source": "nifty_indices_archive",
+                "retrieval_timestamp": "2026-10-28T16:00:00+05:30",
+            })
+
+        for sym_i, (sym, isin, _, _, base_px) in enumerate(symbols):
+            px = base_px
+            signal_drift = 0.0012 * (sym_i + 1)
+            for dt_i, dt in enumerate(dates):
+                ret = signal_drift + float(rng.normal(0.0, 0.004))
+                open_p = round(px, 2)
+                px = round(px * (1.0 + ret), 2)
+                high_p = round(max(open_p, px) * 1.01, 2)
+                low_p = round(min(open_p, px) * 0.99, 2)
+                vol = int(2_000_000 + dt_i * 1000 + sym_i * 50000)
+                ohlcv_rows.append({
+                    "symbol": sym,
+                    "isin": isin,
+                    "series": "EQ",
+                    "trading_date": dt,
+                    "open": open_p,
+                    "high": high_p,
+                    "low": low_p,
+                    "close": px,
+                    "prev_close": open_p,
+                    "volume": vol,
+                    "turnover": round(px * vol, 2),
+                    "source": "cm_udiff",
+                    "provenance_class": "EXCHANGE_OFFICIAL",
+                    "price_basis": "RAW_EXCHANGE",
+                    "data_status": "final_settled",
+                    "is_synthetic": 0,
+                    "is_eligible_for_live_analytics": 1,
+                })
+                factor_rows.append({
+                    "symbol": sym,
+                    "trading_date": dt,
+                    "close_cache": px,
+                    "adj_close_cache": px,
+                    "sessions_available": dt_i + 1,
+                    "burn_in_complete": 1 if dt_i >= 60 else 0,
+                    "ret_1d": ret,
+                    "ret_5d": ret * 3.0,
+                    "ret_20d": ret * 10.0,
+                    "ret_60d": ret * 20.0,
+                    "momentum_1y": 0.05 * (sym_i + 1),
+                    "sma_20": round(px * 0.99, 2),
+                    "sma_50": round(px * 0.98, 2),
+                    "sma_200": round(px * 0.95, 2),
+                    "vol_20d_annualized": 0.18,
+                    "volatility_annualized": 0.18,
+                    "rsi_14": 50.0 + sym_i * 3.0,
+                    "trend_regime": "BULLISH",
+                    "beta_60d_nifty": 1.0,
+                    "volume_ratio_20d": 1.1,
+                    "volume_zscore_50d": 0.3,
+                    "volume_log_zscore_50d": 0.2,
+                    "distance_52w_high": -0.04,
+                    "distance_52w_low": 0.25,
+                    "ttm_pe": 20.0 + sym_i * 2.0,
+                    "roe_pct": 12.0 + sym_i * 4.0,
+                    "debt_to_equity": 0.20,
+                    "opm_pct": 18.0 + sym_i * 2.0,
+                    "is_orphaned": 0,
+                    "updated_at": "2026-10-28T16:00:00+05:30",
+                    "is_volume_spike_ratio": 0,
+                    "is_volume_spike_zscore": 0,
+                })
+
+        db.upsert_ohlcv_records(ohlcv_rows)
+        db.upsert_index_daily(index_rows)
+        with db.get_connection() as conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO quant_factors_daily (
+                    symbol, trading_date, close_cache, adj_close_cache, sessions_available,
+                    burn_in_complete, ret_1d, ret_5d, ret_20d, ret_60d, momentum_1y,
+                    sma_20, sma_50, sma_200, vol_20d_annualized, volatility_annualized,
+                    rsi_14, trend_regime, beta_60d_nifty, volume_ratio_20d,
+                    volume_zscore_50d, volume_log_zscore_50d, distance_52w_high,
+                    distance_52w_low, ttm_pe, roe_pct, debt_to_equity, opm_pct,
+                    is_orphaned, updated_at, is_volume_spike_ratio, is_volume_spike_zscore
+                ) VALUES (
+                    :symbol, :trading_date, :close_cache, :adj_close_cache, :sessions_available,
+                    :burn_in_complete, :ret_1d, :ret_5d, :ret_20d, :ret_60d, :momentum_1y,
+                    :sma_20, :sma_50, :sma_200, :vol_20d_annualized, :volatility_annualized,
+                    :rsi_14, :trend_regime, :beta_60d_nifty, :volume_ratio_20d,
+                    :volume_zscore_50d, :volume_log_zscore_50d, :distance_52w_high,
+                    :distance_52w_low, :ttm_pe, :roe_pct, :debt_to_equity, :opm_pct,
+                    :is_orphaned, :updated_at, :is_volume_spike_ratio, :is_volume_spike_zscore
+                )
+                """,
+                factor_rows,
+            )
+
     @classmethod
     def tearDownClass(cls):
         # Clean up temporary directory completely
         cls.temp_dir.cleanup()
 
         # Assert zero contamination on live database
-        with open("data/market_lab.db", "rb") as f:
-            live_db_sha_after = hashlib.sha256(f.read()).hexdigest()
-        assert cls.live_db_sha_before == live_db_sha_after, (
-            "Hermetic isolation violated: live database data/market_lab.db was mutated during test execution!"
-        )
+        if cls.live_db_sha_before is not None:
+            with open("data/market_lab.db", "rb") as f:
+                live_db_sha_after = hashlib.sha256(f.read()).hexdigest()
+            assert cls.live_db_sha_before == live_db_sha_after, (
+                "Hermetic isolation violated: live database data/market_lab.db was mutated during test execution!"
+            )
 
     # --------------------------------------------------------------------------
     # 1. Feature Extractor & Deterministic Hash

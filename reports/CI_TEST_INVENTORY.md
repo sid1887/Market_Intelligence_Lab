@@ -3,10 +3,10 @@
 - **Total `tests/test_*.py` in repository:** `105` (`89` original blueprint files + `16` post-blueprint overhaul/new files)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `16` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py` + `test_phase1_milz_prototype.py` + `test_study_disposable_compaction.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 11-shard matrix):** `81` files (`65` blueprint + `16` overhaul/new; `501` collected test IDs, `0` duplicates, `0` omissions)
-- **Excluded from `.github/workflows/ci.yml`:** `24` blueprint files (`18` reference `data/market_lab.db` directly; `6` legacy/timeout/live-export)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 11-shard matrix):** `83` files (`67` blueprint + `16` overhaul/new; `518` collected test IDs, `0` duplicates, `0` omissions)
+- **Excluded from `.github/workflows/ci.yml`:** `22` blueprint files (`16` reference `data/market_lab.db` historical warehouse invariants or live `yfinance` throughput directly; `6` legacy/timeout/live-export)
 
-> **Prod-DB Batch 2 Summary (2026-12-23):** Audited and converted **`3` more** `data/market_lab.db`-referencing exclusions (`test_truth_invariants.py`, `test_full_spectrum_harvester.py`, `test_advanced_backtest_and_comparison.py`) to disposable `tmp_path`/`TemporaryDirectory` fixtures in `phase7-governance-and-forecast` (`78 -> 81` included, `27 -> 24` excluded; `483 -> 501` test IDs, `0` dupes/omissions). Zero production DB access, zero weakened assertions.
+> **Prod-DB Batch 3 Summary (2026-12-23):** Audited the `18` remaining `data/market_lab.db`-referencing exclusions and converted **`2` more** genuinely hermetic-eligible files (`test_ml_lifecycle.py` [7 tests] and `test_production_pipeline.py` [10 tests]) to disposable `TemporaryDirectory` DB fixtures in `phase7-governance-and-forecast` (`81 -> 83` included, `24 -> 22` excluded; `501 -> 518` test IDs, `0` dupes/omissions/extras). The remaining `16` DB-bound exclusions verify production warehouse invariants (50-constituent NIFTY 50 breadth, 200k+ OHLCV bars, >=480 index sessions, specific historical corporate actions/evidence records) or live `yfinance` throughput and remain excluded alongside the `6` legacy/timeout/live-export exclusions. Zero production DB access, zero weakened assertions.
 
 ## Complete File-by-File Disposition
 
@@ -65,7 +65,7 @@
 | 51 | `tests/test_milz_compression_and_10y_ml.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: file-backed tmp_path DB fixture avoiding _AutoCloseConnection across with-blocks |
 | 52 | `tests/test_ml_correctness_and_benchmark.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: TRI/PRI mixing fixture updated to canonical EXCHANGE_OFFICIAL/final_settled rows |
 | 53 | `tests/test_ml_explainability_and_purge.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 54 | `tests/test_ml_lifecycle.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 54 | `tests/test_ml_lifecycle.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB seeded with 300-session 5-stock + NIFTY 50 PRI/TRI universe (read-only SHA check on market_lab.db) |
 | 55 | `tests/test_multi_horizon_engine.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: multi_horizon_db fixture updated to canonical EXCHANGE_OFFICIAL/final_settled rows |
 | 56 | `tests/test_nse_archive_fetcher.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 57 | `tests/test_nse_mcp_integration.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
@@ -98,7 +98,7 @@
 | 84 | `tests/test_point_in_time_ttm.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 85 | `tests/test_portfolio_backtester.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 86 | `tests/test_post_phase7_hotfix.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 87 | `tests/test_production_pipeline.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 87 | `tests/test_production_pipeline.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB + synthetic CM-UDiFF zip + mocked IndexClient + temp reports_dir (zero real DB/reports writes) |
 | 88 | `tests/test_production_truth_and_copilot_integrity.py` | Overhaul/New (+16) | Included (phase10-multimodal) | Isolated tmp_path DB; mocks LLM/yfinance; blocks reasoning leakage, fabricated defaults, bloat, & stale tournament |
 | 89 | `tests/test_quant.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 90 | `tests/test_rebalance_and_screener_alignment.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: tmp_path DB seeded with 20 active equities + Z_EJECT_TEST ending 2026-11-06 |

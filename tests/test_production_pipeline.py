@@ -304,16 +304,120 @@ class TestProductionPipeline(unittest.TestCase):
 
     def test_live_production_pipeline_run(self):
         """
-        Executes the production pipeline against the actual local market_lab.db.
+        Executes the production pipeline against a disposable seeded database.
         Verifies end-to-end execution, audit log creation, and reports generation.
         """
-        import shutil
+        import pandas as pd
+        from unittest.mock import patch
+
         temp_db_path = os.path.join(self.temp_dir, "test_market_lab_copy.db")
-        shutil.copy2("data/market_lab.db", temp_db_path)
         real_db = DatabaseManager(temp_db_path)
+
+        real_db.upsert_securities_master([{
+            "symbol": "INFY",
+            "isin": "INE009A01021",
+            "company_name": "Infosys Limited",
+            "industry": "Information Technology",
+            "sector": "Information Technology",
+            "macro_sector": "Information Technology",
+            "listing_date": "2010-01-01",
+            "is_active": 1,
+            "is_nifty50": 1,
+            "updated_at": "2026-10-23T16:00:00+05:30",
+        }])
+        real_db.upsert_index_membership_history([{
+            "symbol": "INFY",
+            "index_name": "NIFTY 50",
+            "valid_from": "2020-01-01",
+            "valid_to": None,
+            "is_verified_historical": 1,
+            "source": "nse_indices",
+            "retrieved_at": "2026-10-23T16:00:00+05:30",
+        }])
+
+        dates = pd.bdate_range(end="2026-10-22", periods=65).strftime("%Y-%m-%d").tolist()
+        ohlcv_rows = []
+        index_rows = []
+        px = 1500.0
+        idx_px = 24000.0
+        for dt in dates:
+            ohlcv_rows.append({
+                "symbol": "INFY",
+                "isin": "INE009A01021",
+                "series": "EQ",
+                "trading_date": dt,
+                "open": px,
+                "high": px * 1.01,
+                "low": px * 0.99,
+                "close": px * 1.002,
+                "prev_close": px,
+                "volume": 5000000,
+                "turnover": px * 5000000,
+                "source": "cm_udiff",
+                "provenance_class": "EXCHANGE_OFFICIAL",
+                "price_basis": "RAW_EXCHANGE",
+                "data_status": "final_settled",
+                "is_synthetic": 0,
+                "is_eligible_for_live_analytics": 1,
+            })
+            px = round(px * 1.002, 2)
+            index_rows.append({
+                "index_name": "NIFTY 50",
+                "trading_date": dt,
+                "index_type": "PRI",
+                "open": idx_px,
+                "high": idx_px * 1.005,
+                "low": idx_px * 0.995,
+                "close": idx_px * 1.001,
+                "volume": 100000000,
+                "source": "nifty_indices_archive",
+                "retrieval_timestamp": "2026-10-23T16:00:00+05:30",
+            })
+            index_rows.append({
+                "index_name": "NIFTY 50",
+                "trading_date": dt,
+                "index_type": "TRI",
+                "close": round(idx_px * 1.45, 2),
+                "source": "nifty_indices_archive",
+                "retrieval_timestamp": "2026-10-23T16:00:00+05:30",
+            })
+            idx_px = round(idx_px * 1.001, 2)
+        index_rows.append({
+            "index_name": "NIFTY 50",
+            "trading_date": "2026-10-23",
+            "index_type": "PRI",
+            "open": idx_px,
+            "high": idx_px * 1.005,
+            "low": idx_px * 0.995,
+            "close": round(idx_px * 1.001, 2),
+            "volume": 100000000,
+            "source": "nifty_indices_archive",
+            "retrieval_timestamp": "2026-10-23T16:00:00+05:30",
+        })
+        index_rows.append({
+            "index_name": "NIFTY 50",
+            "trading_date": "2026-10-23",
+            "index_type": "TRI",
+            "close": round(idx_px * 1.45, 2),
+            "source": "nifty_indices_archive",
+            "retrieval_timestamp": "2026-10-23T16:00:00+05:30",
+        })
+        real_db.upsert_ohlcv_records(ohlcv_rows)
+        real_db.upsert_index_daily(index_rows)
+
+        def make_synthetic_zip(date_str):
+            z_path = os.path.join(self.temp_dir, f"BhavCopy_{date_str}.csv.zip")
+            csv_str = (
+                "TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,OpnPric,HghPric,LwPric,ClsPric,LastPric,PrvsClsgPric,TtlTradgVol,TtlTrfVal,TtlNbOfTxsExctd\n"
+                f"{date_str},{date_str},CM,NSE,STK,1,INE009A01021,INFY,EQ,1520.00,1540.00,1510.00,1532.50,1532.50,1520.00,6000000,9195000000.0,150000\n"
+            )
+            with zipfile.ZipFile(z_path, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(f"BhavCopy_{date_str}.csv", csv_str)
+            return z_path
+
         prod = ProductionPipeline(
             db=real_db,
-            reports_dir="reports",
+            reports_dir=os.path.join(self.temp_dir, "reports"),
             lock_file_path=os.path.join(self.temp_dir, "prod_live.lock")
         )
 
@@ -322,7 +426,8 @@ class TestProductionPipeline(unittest.TestCase):
             index_name="NIFTY 50",
             benchmark_mode="PRI",
             symbols_to_tearsheet=["INFY"],
-            max_poll_attempts=1
+            max_poll_attempts=1,
+            custom_download_fn=lambda d: (make_synthetic_zip(d), None),
         )
 
         self.assertEqual(res["status"], "SUCCESS")
