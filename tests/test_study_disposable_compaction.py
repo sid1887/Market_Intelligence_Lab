@@ -106,3 +106,79 @@ def test_evaluate_plan_contract_allows_equivalent_substitution_and_catches_regre
     assert "NEW_TABLE_SCAN" in res_scan["violations"]
     assert "LOST_INDEXED_SEARCH" in res_scan["violations"]
     assert "LOST_COVERING_INDEX" in res_scan["violations"]
+
+
+def _create_dry_run_fixture_db(db_path, *, include_idx_cd_id: bool = True) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE ohlcv_daily (
+                symbol TEXT NOT NULL,
+                trading_date TEXT NOT NULL,
+                close REAL,
+                provenance_class TEXT,
+                data_status TEXT
+            );
+            CREATE INDEX idx_ohlcv_symbol_date ON ohlcv_daily(symbol, trading_date);
+            CREATE INDEX idx_ohlcv_sym_date_desc ON ohlcv_daily(symbol, trading_date DESC);
+
+            CREATE TABLE quant_factors_daily (
+                symbol TEXT NOT NULL,
+                trading_date TEXT NOT NULL,
+                roe_pct REAL
+            );
+            CREATE INDEX idx_factors_symbol_date ON quant_factors_daily(symbol, trading_date);
+            CREATE INDEX idx_qf_sym_date_desc ON quant_factors_daily(symbol, trading_date DESC);
+
+            CREATE TABLE corporate_disclosures (
+                id TEXT,
+                symbol TEXT NOT NULL
+            );
+            """
+        )
+        if include_idx_cd_id:
+            conn.execute("CREATE INDEX idx_cd_id ON corporate_disclosures(id)")
+        conn.execute(
+            "INSERT INTO ohlcv_daily VALUES ('RELIANCE', '2025-06-01', 2500.5, 'EXCHANGE_OFFICIAL', 'final_settled')"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily VALUES ('RELIANCE', '2025-06-01', 14.2)"
+        )
+        conn.execute("INSERT INTO corporate_disclosures VALUES ('1', 'RELIANCE')")
+        conn.commit()
+
+
+def test_dry_run_sqlite_compaction_hermetic_pass_and_rollback(tmp_path):
+    from scripts.dry_run_sqlite_compaction import run_dry_run_compaction
+    from scripts.study_disposable_compaction import _sha256
+
+    src_db = tmp_path / "fixture.db"
+    _create_dry_run_fixture_db(src_db, include_idx_cd_id=True)
+    sha_before = _sha256(src_db)
+
+    report = run_dry_run_compaction(src_db=src_db, check_protected_originals=False)
+    assert report["status"] == "DRY_RUN_PASSED"
+    assert report["source_db_sha256"] == sha_before
+    assert _sha256(src_db) == sha_before
+    assert report["preflight"]["integrity_check"] == "ok"
+    assert report["preflight"]["quick_check"] == "ok"
+    assert report["migration"]["dropped_indexes"] == ["idx_ohlcv_symbol_date", "idx_factors_symbol_date"]
+    assert report["migration"]["preserved_indexes"] == ["idx_cd_id"]
+    assert report["parity"]["row_counts_equal"] is True
+    assert report["parity"]["content_hashes_equal"] is True
+    assert report["parity"]["post_integrity_check"] == "ok"
+    assert all(v["ok"] for v in report["query_plan_contracts"].values())
+    restore_sql = "\n".join(report["rollback"]["option_a_online_index_restore_sql"])
+    assert "idx_ohlcv_symbol_date" in restore_sql
+    assert "idx_factors_symbol_date" in restore_sql
+
+
+def test_dry_run_sqlite_compaction_fails_if_preserved_idx_cd_id_missing(tmp_path):
+    import pytest
+    from scripts.dry_run_sqlite_compaction import run_dry_run_compaction
+
+    src_db = tmp_path / "missing_cd_idx.db"
+    _create_dry_run_fixture_db(src_db, include_idx_cd_id=False)
+
+    with pytest.raises(RuntimeError, match="Missing required preserved index"):
+        run_dry_run_compaction(src_db=src_db, check_protected_originals=False)

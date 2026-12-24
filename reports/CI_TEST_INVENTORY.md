@@ -3,7 +3,7 @@
 - **Total `tests/test_*.py` in repository:** `105` (`89` original blueprint files + `16` post-blueprint overhaul/new files)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `16` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py` + `test_phase1_milz_prototype.py` + `test_study_disposable_compaction.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 11-shard matrix):** `83` files (`67` blueprint + `16` overhaul/new; `518` collected test IDs, `0` duplicates, `0` omissions)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 11-shard matrix):** `83` files (`67` blueprint + `16` overhaul/new; `520` collected test IDs, `0` duplicates, `0` omissions)
 - **Excluded from `.github/workflows/ci.yml`:** `22` blueprint files (`16` reference `data/market_lab.db` historical warehouse invariants or live `yfinance` throughput directly; `6` legacy/timeout/live-export)
 
 > **Prod-DB Batch 4 Audit (2026-12-24):** Audited all `16` remaining `data/market_lab.db`-referencing exclusions individually (`0` additional files convertible without weakening assertions or fabricating production-scale warehouse history). Every remaining DB-dependent exclusion genuinely asserts real historical warehouse state (`50` NIFTY 50 constituents, `1,000+` stocks, `25k–200k+` OHLCV bars, `>=480` index sessions, `>=40k` migration-0005 orphans, or exact historical `INFY`/`NESTLEIND`/`SBIN`/`TMPV`/`SUZLON`/`RELIANCE`/`DRREDDY` corporate actions/disclosures/evidence IDs) or live `yfinance` network throughput. Hermetic CI remains at **`83 / 105`** files (`518` test IDs) with **`22`** documented exclusions (`16` warehouse/live-provider + `6` legacy/timeout/live-export).
@@ -65,7 +65,7 @@
 | 51 | `tests/test_milz_compression_and_10y_ml.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: file-backed tmp_path DB fixture avoiding _AutoCloseConnection across with-blocks |
 | 52 | `tests/test_ml_correctness_and_benchmark.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: TRI/PRI mixing fixture updated to canonical EXCHANGE_OFFICIAL/final_settled rows |
 | 53 | `tests/test_ml_explainability_and_purge.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 54 | `tests/test_ml_lifecycle.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB seeded with 300-session 5-stock + NIFTY 50 PRI/TRI universe (read-only SHA check on market_lab.db) |
+| 54 | `tests/test_ml_lifecycle.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB seeded with 300-session 5-stock + NIFTY 50 PRI/TRI universe; live-DB SHA check is opt-in (`MIL_VERIFY_LIVE_DB_SHA=1`) |
 | 55 | `tests/test_multi_horizon_engine.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: multi_horizon_db fixture updated to canonical EXCHANGE_OFFICIAL/final_settled rows |
 | 56 | `tests/test_nse_archive_fetcher.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 57 | `tests/test_nse_mcp_integration.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
@@ -104,7 +104,7 @@
 | 90 | `tests/test_rebalance_and_screener_alignment.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: tmp_path DB seeded with 20 active equities + Z_EJECT_TEST ending 2026-11-06 |
 | 91 | `tests/test_sse_ingestion_stream.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 92 | `tests/test_storage.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 93 | `tests/test_study_disposable_compaction.py` | Overhaul/New (+16) | Included (fast-2) | Hermetic tests for length-prefixed typed multiset row hash & query-plan contract evaluator (zero real DB access) |
+| 93 | `tests/test_study_disposable_compaction.py` | Overhaul/New (+16) | Included (fast-2) | Hermetic tests for length-prefixed typed multiset row hash, query-plan contract evaluator, and disposable SQLite compaction dry-run (`idx_cd_id` preserved, zero real DB access) |
 | 94 | `tests/test_symbol_resolver.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 95 | `tests/test_synthetic_data_quarantine.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 96 | `tests/test_tearsheet_coalescing.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
