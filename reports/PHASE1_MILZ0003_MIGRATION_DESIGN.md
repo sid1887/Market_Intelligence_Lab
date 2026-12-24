@@ -73,3 +73,20 @@
 
 1. **SQLite Safe Compaction (`data/market_lab.db`):** Authorized maintenance window to run the dry-run-verified drop of `idx_ohlcv_symbol_date` and `idx_factors_symbol_date` + `VACUUM` (`607.96 → 540.32 MiB`, preserving `idx_cd_id`), plus an authorized retention/cold-archiving policy if `< 380 MB` is still required.
 2. **MILZ Archive Migration (`data/archive/bhavcopy_15y.milz`):** Decision on whether to authorize `MILZ0003` (`zlib6` `50.46 MiB` vs `lzma3` `47.68 MiB`), add multi-symbol super-blocks / `zstd` to pursue `35–42 MiB`, or revise the `35–42 MiB` target.
+
+---
+
+## 7. Implemented Versioned Reader/Writer & Disposable Conversion Verification
+
+Implemented in [`MilzV2Engine`](file:///home/siddharth/Desktop/Market_Intelligence_Lab/src/storage/milzv2_engine.py#L76-L620) (`MAGIC_V2 = b"MILZ0002"` default for `build_archive`, `MAGIC_V3 = b"MILZ0003"` via `build_archive_v3` / `format_version=3` and `migrate_v2_to_v3`, dual-version `read_toc` / `read_symbol_records` / `read_symbols`, `cleanup_stale_temp_files`, and rollback on verification/smoke failure; `10 passed in 0.50s` in [test_phase1_milz_prototype.py](file:///home/siddharth/Desktop/Market_Intelligence_Lab/tests/test_phase1_milz_prototype.py)).
+
+Full disposable copy conversion of `data/archive/bhavcopy_15y.milz` (`2,980` symbols / `2,932,380` rows, tracked original unchanged):
+
+| Metric | `MILZ0002` (Baseline) | `MILZ0003` (`zlib6`, `migrate_v2_to_v3`) |
+| :--- | ---: | ---: |
+| **Size** | `71,453,308` B (`68.14 MiB`) | `52,910,092` B (`50.46 MiB`, `-25.95%`) |
+| **SHA-256** | `6b2b666c...e72b7094` | `84f7edeb...30921df` |
+| **Encode + `fsync` + Bit-Exact Verify** | `—` | `11.59s` (`5.87 MiB` peak RAM) |
+| **Full Decode (Single Handle)** | `0.781s` (`1.62 MiB` peak) | `3.564s` (`3.25 MiB` peak) |
+| **Random-Symbol Seek (50-sym median, incl. TOC)** | `4.721ms` | `4.891ms` |
+| **Bit-Exact Field Equality** | `—` | `true` (`2,980` symbols / `2,932,380` rows) |
