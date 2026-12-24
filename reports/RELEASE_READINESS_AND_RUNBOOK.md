@@ -35,44 +35,55 @@
 
 ---
 
-## 3. Ordered Release Runbook (Stages 0–7)
+## 3. Deployment Configuration Audit (Verified vs. Unverified from Repo)
 
-> **User Data Protection Rule:** Never reset, overwrite, or truncate `portfolio_accounts`, `watchlist`, `copilot_memory`, `durable_jobs`, or `paper_*` user tables during any stage. Always take a verified read-only backup + SHA-256 checksum before touching `data/market_lab.db` or `data/archive/bhavcopy_15y.milz`.
+| Surface | Repository Evidence | Auto-Deploy Behavior on `push` to `main` | Required Operator Check (Unverified from Repo) |
+| :--- | :--- | :--- | :--- |
+| **Render (`render.yaml`)** | `mil-quant-backend` (`type: web`, `plan: free`, `--workers 1`, `healthCheckPath: /api/v1/health`, `CLOUD_LIGHTWEIGHT_MODE: "true"`, `ENABLE_EMBEDDED_SCHEDULER: "false"`, `14` `sync: false` secrets) | **`autoDeploy` is omitted (defaults to `true` in Render Blueprints)** — pushing `main` triggers Render deploy **before `ci.yml` finishes** unless overridden in Render dashboard. | **Unverified from repo:** Render dashboard Auto-Deploy mode (`After CI Checks Pass` vs `On Commit`), live values of `14` `sync: false` secrets, and whether `MIL_ARTIFACT_SYNC_SECRET` (used by `/internal/sync-champion-artifacts`) is configured alongside `MIL_INTERNAL_SYNC_SECRET`. |
+| **Vercel (Frontend)** | **No `vercel.json` or `frontend/vercel.json` in repo** | **Unverified from repo** — standard Vercel Git integration auto-deploys every push to the tracked production branch unless gated by an Ignored Build Step or PR workflow. | **Unverified from repo:** Vercel dashboard Production Branch, Ignored Build Step (`ci.yml` gate), `MIL_UI_ACCESS_TOKEN` / backend proxy env vars, and preview-vs-production promotion settings. |
+| **GitHub Actions (`.github/workflows/*.yml`)** | `ci.yml` runs on `push` (`main`), `pull_request` (`main`), `workflow_dispatch`; `cloud_eod_sync.yml`, `cloud_ml_tournament.yml`, `cloud_news_radar.yml`, `render_keepalive.yml` run on `schedule` / `workflow_dispatch` only. | `ci.yml` runs on `push` & `pull_request`; operational workflows do **not** run on `push`. | Verify branch protection (`Require status checks to pass before merging`) and GitHub Actions secrets before eventual push. |
 
-### Stage 0 — Pre-Push Local Gate
+---
+
+## 4. Ordered Release Runbook (Stages 0–7)
+
+> **User Data Protection Rule:** Never reset, overwrite, or truncate `portfolio_accounts`, `watchlist`, `copilot_memory`, `durable_jobs`, or `paper_*` user tables during any stage. Always stop active writers, checkpoint WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), and verify a read-only backup + SHA-256 checksum before mutating `data/market_lab.db` or `data/archive/bhavcopy_15y.milz`.
+
+### Stage 0 — Pre-Push Local Gate & Dashboard Pre-Configuration
 - **Prerequisites:** Clean working tree on `main`, no unverified edits.
 - **Steps:**
   1. Run `.venv/bin/python scripts/check_code_invariants.py && git diff --check`.
   2. Verify `sha256sum` of `data/market_lab.db`, `data/cloud_seed_snapshot.json.gz`, `data/pit_warehouse_manifest.json`, and `data/archive/bhavcopy_15y.milz`.
   3. Confirm `MIL_OFFLINE_TEST_MODE=1` is **not** set in production env configs (`render.yaml` / Vercel).
-- **Stop Condition:** Any invariant failure, dirty worktree, or unexpected hash mismatch.
-- **Rollback:** `git reset` / fix locally before pushing.
+  4. **Manual Dashboard Pre-Configuration (Unverified from Repo):** In Render dashboard, set Auto-Deploy to **"After CI Checks Pass"** (or temporarily disable Auto-Deploy); in Vercel dashboard, confirm production auto-deploy gating or prepare a PR-first merge so unverified commits do not auto-deploy before `ci.yml` completes. Confirm all `sync: false` secrets (including `MIL_ARTIFACT_SYNC_SECRET`) are populated.
+- **Stop Condition:** Any invariant failure, dirty worktree, unexpected hash mismatch, or unconfirmed auto-deploy gate when pushing directly to `main`.
+- **Rollback:** Fix locally before pushing.
 
-### Stage 1 — Push & Live GitHub Actions CI (`C-13` / Phase 7)
-- **Prerequisites:** Stage 0 passed; maintainer approves `git push origin main`.
+### Stage 1 — PR-Gated CI Verification & Push (`C-13` / Phase 7)
+- **Prerequisites:** Stage 0 passed; maintainer approves `git push`.
 - **Steps:**
-  1. `git push origin main`.
-  2. Monitor `.github/workflows/ci.yml` (`11` backend shards, `frontend-quality` Node unit tests, `frontend-e2e` Playwright).
-- **Stop Condition:** Any shard failure or timeout in GitHub Actions.
-- **Rollback:** Revert offending commit on `main` or push targeted fix; **do not** trigger production deploy until CI is green.
+  1. **Recommended (PR-first):** Push local commits to a release branch and open a PR to `main` so `ci.yml` (`pull_request`) runs **without** triggering Render/Vercel production auto-deploy; merge to `main` only after all `11` backend shards, `frontend-quality`, and `frontend-e2e` pass.
+  2. **If pushing `main` directly:** Confirm Stage 0 dashboard auto-deploy gating is active, run `git push origin main`, and wait for all `ci.yml` jobs to turn green before manually triggering or allowing Render/Vercel production deploys.
+- **Stop Condition:** Any shard failure, timeout, or premature production deploy triggered before `ci.yml` passes.
+- **Rollback:** Revert offending commit on `main` (or close PR); if Render/Vercel auto-deployed prematurely, immediately roll back both dashboards to the previous healthy release.
 
 ### Stage 2 — Render & Vercel Deployment + Live Proxy / SSE / Auth Checks (`B-04`, `B-09`, `B-10`, `C-04`, `C-11`)
-- **Prerequisites:** Stage 1 green; verify `MIL_ARTIFACT_SYNC_SECRET`, `MIL_UI_ACCESS_TOKEN`, and LLM API keys are set in Render/Vercel secrets.
+- **Prerequisites:** Stage 1 `ci.yml` green on GitHub Actions.
 - **Steps:**
-  1. Deploy backend (`Render`) and frontend (`Vercel`).
+  1. Allow/trigger backend (`Render`) and frontend (`Vercel`) deployments for the CI-verified commit.
   2. Verify `/api/v1/health`, `/api/auth/session`, `/api/v1/stocks/FINEORG/bundle`, and `/api/v1/events/stream` (SSE `Last-Event-ID` reconnect).
   3. Verify `DurableJobWorker` startup/shutdown logs (`flush_sync()` on shutdown, `C-09`).
 - **Stop Condition:** HTTP `5xx` on health/bundle, auth bypass, SSE drop without reconnect, or `RSS > 450 MB`.
-- **Rollback:** Roll back Render/Vercel deployment to previous healthy release.
+- **Rollback:** Roll back Render and Vercel deployments to the previous healthy release; verify `/api/v1/health` and `DurableStateManager` restore on the rolled-back instance.
 
-### Stage 3 — Durable EOD Storage & Stale Snapshot Handling (`C-05`, `C-09`)
+### Stage 3 — Durable EOD Storage & Stale Snapshot Verification (`C-05`, `C-09`)
 - **Blocker Addressed:** Checked-in `data/cloud_seed_snapshot.json.gz` (`2.4 MiB`, schema `24`, data through `2026-11-20`) is intentionally stale until regenerated after Part A.
-- **Prerequisites:** Stage 2 healthy; durable state store (Azure/GitHub state sync) verified active so user tables (`portfolio_accounts`, `watchlist`, `copilot_memory`) are preserved.
+- **Prerequisites:** Stage 2 healthy; durable state store (`AZURE_STORAGE_CONNECTION_STRING` / `GITHUB_STATE_REPO`) verified active so user tables (`portfolio_accounts`, `watchlist`, `copilot_memory`) are preserved.
 - **Steps:**
   1. Confirm `DurableStateManager` restore succeeded (`282+` rows across user tables) before any seed/sync.
   2. Keep `/internal/sync` chunked commit mode active; block snapshot export if any chunk fails (`partial_sync`).
 - **Stop Condition:** Any user-table row loss or `partial_sync` chunk failure.
-- **Rollback:** Restore user state from latest durable snapshot before proceeding.
+- **Rollback:** Stop active sync writers (`cloud_eod_sync.yml` / `/internal/sync`) and restore user state from the latest verified durable store snapshot (`DurableStateManager`) before retrying.
 
 ### Stage 4 — Part A Backfill, Alias Migration, Live Shareholding & Factor Recompute (`A-02`, `A-03`, `A-08`, `A-13`)
 - **Prerequisites:** Stages 2–3 healthy; verified SHA-256 backup of `data/market_lab.db`; separate authorization for production DB write.
@@ -81,7 +92,7 @@
   2. Recompute `quant_factors_daily` (`A-03` PIT fundamentals) and `HOLD_CASH` conformal calibration (`A-08`).
   3. Regenerate `data/cloud_seed_snapshot.json.gz` and sync EOD state (`/internal/sync`).
 - **Stop Condition:** `PRAGMA integrity_check != ok`, any `EXCHANGE_OFFICIAL` overwrite by vendor data, or `SYNTHETIC_SEED_QUARANTINED` leakage.
-- **Rollback:** Stop writers and restore `data/market_lab.db` from Stage 4 pre-backfill SHA-256 backup via `os.replace()`.
+- **Rollback:** Stop all active writers (`ENABLE_EMBEDDED_SCHEDULER=false`, pause `cloud_eod_sync.yml` / `DurableJobWorker`), flush/remove any orphaned `-wal`/`-shm` after verifying pre-backfill backup SHA-256 + `PRAGMA integrity_check == ok`, restore `data/market_lab.db` via `os.replace(verified_backup, data/market_lab.db)`, and replay/restore `MUTABLE_USER_TABLES` from `DurableStateManager` so no user state is lost.
 
 ### Stage 5 — ML Tournament & Champion Artifact Delivery (`A-05`, `A-06`)
 - **Blocker Addressed:** Clean snapshot currently yields `NOT_PROMOTED` (insufficient matured OOS history / below HAC DSR hurdle), leaving deterministic baseline as active champion.
@@ -109,14 +120,14 @@
   2. **Archive Migration (if authorized):** Convert `data/archive/bhavcopy_15y.milz` via `MilzV2Engine.migrate_v2_to_v3(..., keep_backup=True)` using recommended per-symbol **`MILZ0003` `zlib6`** (`68.14 → 50.46 MiB`, `-25.95%`, `O(1)` seek). Retain `.v2.bak` through post-migration smoke check.
 - **Stop Condition:** Any integrity/parity/CRC/query-plan failure.
 - **Rollback:**
-  - SQLite: Option A online `CREATE INDEX` DDL from `dry_run_sqlite_compaction.py`, or Option B `os.replace(verified_backup, data/market_lab.db)`.
-  - Archive: `os.replace(data/archive/bhavcopy_15y.milz.v2.bak, data/archive/bhavcopy_15y.milz)`.
+  - **SQLite:** Stop all active writers first (`DurableJobWorker`, API writers, scheduled sync). Either execute Option A online `CREATE INDEX` DDL from `dry_run_sqlite_compaction.py`, or Option B `os.replace(verified_backup, data/market_lab.db)` (after verifying backup SHA-256 + `PRAGMA integrity_check == ok` and clearing stale `-wal`/`-shm`), then reconcile `MUTABLE_USER_TABLES` from `DurableStateManager`.
+  - **Archive:** Stop archive readers/writers, run `os.replace(data/archive/bhavcopy_15y.milz.v2.bak, data/archive/bhavcopy_15y.milz)`, and verify `read_toc()` + `read_symbol_records()` + `.v2.bak` SHA-256 match.
 
 ---
 
-## 4. Decisions Requiring Explicit Maintainer Authorization
+## 5. Decisions Requiring Explicit Maintainer Authorization
 
-1. **Git Push & Live CI (`Stage 1`):** Authorize `git push origin main` (`20+` local commits).
+1. **PR-Gated vs. Direct `main` Push (`Stages 0–1`):** Authorize `git push` (`21+` local commits) and confirm whether to use a PR-first merge or configure Render (`After CI Checks Pass`) + Vercel auto-deploy gating before pushing `main`.
 2. **Part A Production Backfill & Snapshot Regen (`Stage 4`):** Authorize write execution against `data/market_lab.db` and regeneration of `data/cloud_seed_snapshot.json.gz`.
 3. **SQLite `< 380 MB` Retention Policy (`Stage 7`):** Authorize safe compaction (`607.96 → 540.32 MiB`) and decide whether to revise `< 380 MB` or authorize cold-archiving/pruning of historical rows.
 4. **MILZ `35–42 MiB` Target & `MILZ0003` `zlib6` Migration (`Stage 7`):** Authorize migrating `data/archive/bhavcopy_15y.milz` to per-symbol `MILZ0003` `zlib6` (`50.46 MiB`, turnover precision intact) and revising the `35–42 MiB` target (or authorizing `zstd`+dictionary).
