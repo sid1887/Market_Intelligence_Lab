@@ -90,3 +90,24 @@ Full disposable copy conversion of `data/archive/bhavcopy_15y.milz` (`2,980` sym
 | **Full Decode (Single Handle)** | `0.781s` (`1.62 MiB` peak) | `3.564s` (`3.25 MiB` peak) |
 | **Random-Symbol Seek (50-sym median, incl. TOC)** | `4.721ms` | `4.891ms` |
 | **Bit-Exact Field Equality** | `—` | `true` (`2,980` symbols / `2,932,380` rows) |
+
+---
+
+## 8. Multi-Symbol Super-Block Experiment ([prototype_milz_superblocks.py](file:///home/siddharth/Desktop/Market_Intelligence_Lab/scripts/prototype_milz_superblocks.py))
+
+All `11` variants verified bit-exact across `2,980` symbols / `2,932,380` rows (`tracked_archive_unchanged: true`; no optional `zstandard`/`lz4` packages installed in `.venv`):
+
+| Variant | Size (MiB) | Cold Seek (ms) | Repeated Uncached / Cached Seek (ms) | Peak Enc / Dec RAM (MiB) | Hits `35–42 MiB` |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `per_symbol_zlib6 (B=1)` | `50.47` | `3.880` | `3.909 / 4.101` | `1.98 / 3.13` | No |
+| `superblock_zlib6_B8` | `50.52` | `4.725` | `5.163 / 3.415` | `5.59 / 9.77` | No |
+| `superblock_zlib6_B16` | `50.53` | `5.597` | `5.637 / 3.113` | `8.20 / 12.25` | No |
+| `superblock_zlib6_B32` | `50.54` | `10.053` | `10.215 / 3.129` | `17.14 / 16.30` | No |
+| `superblock_zlib9_B16` | `48.65` | `5.374` | `5.546 / 3.064` | `8.16 / 12.23` | No |
+| `superblock_bz2_9_B16` | `48.27` | `16.827` | `16.727 / 3.381` | `15.32 / 12.22` | No |
+| `superblock_lzma3_B8` | **`47.49`** | `8.348` | `8.288 / 3.147` | `36.62 / 13.80` | **No (`+5.49 MiB`)** |
+| `superblock_lzma3_B16` | `47.54` | `12.122` | `10.579 / 3.037` | `39.22 / 16.26` | No |
+| `superblock_lzma3_B32` | `47.59` | `26.949` | `26.236 / 3.022` | `48.07 / 20.24` | No |
+| `superblock_lzma3_B64` | `47.67` | `56.158` | `56.135 / 3.195` | `58.35 / 37.44` | No |
+
+**Decision Needed:** Multi-symbol super-blocks with stdlib codecs do not reach `<= 42 MiB` (best `47.49 MiB` at `B=8` `lzma3`, `+5.49 MiB` over target, `2.15x` slower cold seek and `4.4x` higher decode RAM than per-symbol `zlib6`). Either authorize per-symbol `MILZ0003` `zlib6` (`50.46 MiB`, `3.88ms–4.89ms` seek, `~3.2 MiB` RAM) and revise the `35–42 MiB` target, or authorize `zstandard` + dictionary / relaxed `turnover` precision.

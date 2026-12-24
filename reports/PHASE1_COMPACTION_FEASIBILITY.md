@@ -70,13 +70,16 @@ Current `MILZ0002` stores row-interleaved (`AoS`) 61-byte records compressed per
 | `soa_delta_compact_lzma3` | **`47.68`** | **`-20.47`** | **`30.03%`** | `12.71s` | `3.91s` | `3.537ms` | `32.21 / 6.09 MiB` | **No (`+5.68 MiB`)** |
 
 ### Archive Conclusion & Migration / Versioning Notes
-1. **Real lossless savings are substantial (`25.95%–30.03%`)** with zero new dependencies:
-   - **`soa_delta_compact_zlib6`** (`50.46 MiB`, `-17.68 MiB`) is *faster to encode* than `MILZ0002` (`6.63s` vs `9.31s`), keeps `1.271ms` median seek and `~2 MiB` peak decode RAM.
-   - **`soa_delta_compact_lzma3`** (`47.68 MiB`, `-20.47 MiB`) achieves the best lossless size tested (`-30.03%`) using stdlib `lzma`.
-2. **The `35–42 MiB` target is NOT yet met** by lossless per-symbol stdlib codecs alone (`47.68 MiB` is `5.68 MiB` above `42 MiB`). Remaining size is driven by per-symbol framing, exact IEEE-754 `turnover` bits, and full `volume`/`delivery_qty`/`trades_count` entropy. Hitting `35–42 MiB` requires either multi-symbol super-blocks (trading random-access seek latency/memory), optional `zstd` dependency + trained dictionary, or an authorized archive target revision.
+1. **Real lossless savings are substantial (`25.95%–30.32%`)** with zero new dependencies:
+   - **`soa_delta_compact_zlib6`** (`50.46 MiB`, `-17.68 MiB`) is *faster to encode* than `MILZ0002` (`6.63s` vs `9.31s`), keeps `1.271ms`–`4.891ms` seek and `~2–3.25 MiB` peak decode RAM.
+   - **`soa_delta_compact_lzma3`** (`47.68 MiB`, `-20.47 MiB`) achieves `30.03%` reduction per-symbol using stdlib `lzma`.
+2. **Multi-symbol super-blocks (`scripts/prototype_milz_superblocks.py`) do NOT unlock `35–42 MiB`:**
+   - Tested `B=8, 16, 32, 64` across `zlib6`, `zlib9`, `bz2_9`, and `lzma3` (bit-exact across all `2,980` symbols / `2,932,380` rows; no optional `zstandard`/`lz4` installed).
+   - `zlib6` super-blocks slightly *regressed* size (`50.47 → 50.52–50.54 MiB`) because sequential symbol chunks exceed `zlib`'s 32 KiB window.
+   - Best super-block (`superblock_lzma3_B8`) reached **`47.49 MiB`** (`+5.49 MiB` above `42 MiB`), while raising cold seek latency from `3.88ms` (`zlib6 B=1`) to `8.35ms` (`56.16ms` at `B=64`) and peak decode RAM from `3.13 MiB` to `13.80–37.44 MiB`.
+   - **Conclusion:** Lossless stdlib codecs alone cannot meet `35–42 MiB`. Reaching `35–42 MiB` requires either an optional dependency (`zstd` + dictionary), quantized/derived `turnover` precision, or an authorized revision of the `35–42 MiB` target to `~48–51 MiB`.
 3. **Versioning / Compatibility:**
-   - Existing `MilzV2Engine` (`MAGIC_V2 = b"MILZ0002"`) explicitly rejects `b"MILZ0003"` with `ValueError("Unsupported archive magic: ...")` (verified in `tests/test_phase1_milz_prototype.py`).
-   - Any authorized production migration to `MILZ0003` should write a new magic (`b"MILZ0003"`), keep `MILZ0002` read support for backward compatibility, and verify full row-by-row SHA/CRC parity before replacing the archive.
+   - Implemented in [`MilzV2Engine`](file:///home/siddharth/Desktop/Market_Intelligence_Lab/src/storage/milzv2_engine.py#L76-L620) with `MILZ0002` preserved as the default writer, dual-version `MILZ0002`/`MILZ0003` reads, CRC32 + SHA-256 verification, and atomic `migrate_v2_to_v3` (`11 passed in 0.83s` in `tests/test_phase1_milz_prototype.py`).
 
 ---
 

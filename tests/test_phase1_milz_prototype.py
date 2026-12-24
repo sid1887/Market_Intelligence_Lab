@@ -235,3 +235,41 @@ def test_interrupted_migration_recovery_and_preserve_on_verification_failure(tmp
     assert MilzV2Engine.read_archive_version(archive_path) == MAGIC_V3
     assert (tmp_path / "bhavcopy.milz.v2.bak").exists()
     assert _sha256_file(tmp_path / "bhavcopy.milz.v2.bak") == orig_sha
+
+
+def test_superblock_roundtrip_bit_exact_and_block_cache(tmp_path) -> None:
+    from scripts.prototype_milz_superblocks import (
+        build_superblock_archive,
+        decode_and_verify_all_superblocks,
+        read_superblock_symbol,
+    )
+
+    items = [
+        ("INFY", _make_sample_records(12, include_int64_jump=True)),
+        ("RELIANCE", _make_sample_records(15)),
+        ("TCS", _make_sample_records(10)),
+    ]
+    items[0][1]["turnover"][0] = -0.0
+    items[0][1]["adj_factor_cum"][1] = float("nan")
+    expected = dict(items)
+
+    sb_path = tmp_path / "sb_test.milz"
+    meta = build_superblock_archive(
+        items,
+        sb_path,
+        block_size=2,
+        compress_fn=lambda b: zlib.compress(b, 6),
+    )
+    assert meta["blocks"] == 2
+    assert meta["symbols"] == 3
+
+    rows = decode_and_verify_all_superblocks(sb_path, expected, decompress_fn=zlib.decompress)
+    assert rows == 37
+
+    cache = {}
+    for sym, exp_arr in items:
+        got = read_superblock_symbol(sb_path, sym, decompress_fn=zlib.decompress, block_cache=cache)
+        _assert_bit_exact(exp_arr, got, sym)
+    # Repeated cached read
+    got_cached = read_superblock_symbol(sb_path, "INFY", decompress_fn=zlib.decompress, block_cache=cache)
+    _assert_bit_exact(expected["INFY"], got_cached, "INFY_cached")
