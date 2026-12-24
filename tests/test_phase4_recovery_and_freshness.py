@@ -3750,6 +3750,7 @@ def test_render_log_bugs_sqlite_cross_thread_bundle_prefix_sync_and_yfinance(tmp
     """Regression suite for Render log findings: cross-thread SQLite deps, /api/v1 prefix dedup, /internal/sync timings, screener SWR, memory guard, and YFinance 401/429."""
     import concurrent.futures
     import re
+    import time
     from pathlib import Path
     import pandas as pd
     from fastapi.testclient import TestClient
@@ -3848,7 +3849,7 @@ def test_render_log_bugs_sqlite_cross_thread_bundle_prefix_sync_and_yfinance(tmp
         }
         api_main._screener_cached_gzip = b'{"status":"success","items":[{"symbol":"ITC"}]}'
         api_main._screener_cache_date = "2026-12-11"
-        api_main._screener_cache_time = 0.0  # Expired TTL
+        api_main._screener_cache_time = time.monotonic() - (api_main.SCREENER_CACHE_TTL_SECONDS + 10.0)  # Explicitly expired TTL relative to monotonic clock
     api_main._screener_build_lock.acquire()
     try:
         resp_swr = client.get("/api/v1/screener?mode=common_session&limit=100")
@@ -4913,3 +4914,228 @@ def test_workstream_a06_shadow_runner_imputer_parity_and_a13_harvester_preservat
     assert float(row["close"]) == 2010.0
     assert float(row["adj_close"]) == 1005.0  # 2010 * 0.5 split factor preserved in adj_close only
     assert int(row["delivery_qty"]) == 250000
+
+
+def test_screener_ttl_fresh_runner_monotonic_clock_hit_stale_and_rebuild(tmp_path, monkeypatch):
+    """Simulate a fresh CI runner (time.monotonic() < 300s) and verify HIT, STALE under build lock, and rebuild."""
+    import gzip
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
+    from src.storage.database import DatabaseManager
+
+    db_file = tmp_path / "fresh_runner_ttl.db"
+    db = DatabaseManager(str(db_file))
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, is_active, instrument_type, updated_at) "
+            "VALUES ('ITC', 'ITC Ltd', 'INE154A01025', 'FMCG', 'FMCG', 'Consumer', 1, 'EQ', '2026-12-11')"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+            "source, provenance_class, data_status) VALUES ('ITC', '2026-12-11', 'EQ', 450.0, 455.0, 448.0, 454.0, 454.0, 1000000, "
+            "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, adj_close_cache, sessions_available, "
+            "burn_in_complete, is_orphaned, is_volume_spike_ratio, is_volume_spike_zscore, updated_at) "
+            "VALUES ('ITC', '2026-12-11', 454.0, 454.0, 1, 0, 0, 0, 0, '2026-12-11')"
+        )
+
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_file))
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_file))
+    monkeypatch.setattr(routes_market, "DATABASE_PATH", str(db_file))
+    # Simulate a freshly booted runner 42.0s after boot (< SCREENER_CACHE_TTL_SECONDS = 300s)
+    monkeypatch.setattr(api_main.time, "monotonic", lambda: 42.0)
+
+    api_main.invalidate_screener_cache()
+    client = TestClient(api_main.app)
+
+    try:
+        # 1. Fresh cache (42.0 - 32.0 = 10s < 300s) -> HIT
+        with api_main._screener_cache_lock:
+            api_main._screener_snapshot_cache = {
+                "trading_date": "2026-12-11", "as_of_date": "2026-12-11", "total_candidates": 1,
+                "cov": {"active_universe_count": 1, "same_session_verified_count": 1, "latest_available_count": 1, "verified_coverage_count": 1, "is_stale": False, "coverage_note": "ok"},
+                "items": [{"symbol": "ITC", "close": 454.0}],
+            }
+            api_main._screener_cached_gzip = gzip.compress(b'{"status":"success","items":[{"symbol":"ITC","cached_hit":true}]}')
+            api_main._screener_cache_date = "2026-12-11"
+            api_main._screener_cache_time = 32.0
+        resp_hit = client.get("/api/v1/screener?mode=common_session&limit=100")
+        assert resp_hit.status_code == 200
+        assert resp_hit.headers.get("X-Cache") == "HIT"
+
+        # 2. Expired cache on fresh runner (42.0 - (-268.0) = 310s >= 300s) while build lock held -> STALE
+        with api_main._screener_cache_lock:
+            api_main._screener_cache_time = 42.0 - (api_main.SCREENER_CACHE_TTL_SECONDS + 10.0)
+        api_main._screener_build_lock.acquire()
+        try:
+            resp_stale = client.get("/api/v1/screener?mode=common_session&limit=100")
+            assert resp_stale.status_code == 200
+            assert resp_stale.headers.get("X-Cache") == "STALE"
+        finally:
+            api_main._screener_build_lock.release()
+
+        # 3. Lock released + still expired -> rebuilds from DB and updates _screener_cache_time to 42.0 -> next call is HIT
+        resp_rebuild = client.get("/api/v1/screener?mode=common_session&limit=100")
+        assert resp_rebuild.status_code == 200
+        assert resp_rebuild.headers.get("X-Cache") is None
+        assert api_main._screener_cache_time == 42.0
+
+        resp_hit_after = client.get("/api/v1/screener?mode=common_session&limit=100")
+        assert resp_hit_after.status_code == 200
+        assert resp_hit_after.headers.get("X-Cache") == "HIT"
+    finally:
+        api_main.invalidate_screener_cache()
+
+
+def test_ingest_batch_timeout_prevents_late_writes_and_reports_partial_status(tmp_path, monkeypatch):
+    """Timed-out vendor chunks cannot later write rows to SQLite, and partial counts are truthful."""
+    import threading
+    import time
+    import pandas as pd
+    from src.storage.database import DatabaseManager
+    from src.data.universe_expander import ingest_symbols_parallel
+
+    db_file = tmp_path / "ingest_timeout.db"
+    db = DatabaseManager(str(db_file))
+    late_finished = threading.Event()
+
+    def _mock_yf_slow_and_fast(*args, **kwargs):
+        tickers = kwargs.get("tickers") or []
+        if "INFY.NS" in tickers:
+            time.sleep(0.35)
+            late_finished.set()
+            idx = pd.to_datetime(["2026-12-11"])
+            cols = pd.MultiIndex.from_tuples([("INFY.NS", "Open"), ("INFY.NS", "High"), ("INFY.NS", "Low"), ("INFY.NS", "Close"), ("INFY.NS", "Volume")])
+            return pd.DataFrame([[1500.0, 1510.0, 1490.0, 1505.0, 10000]], index=idx, columns=cols)
+        idx = pd.to_datetime(["2026-12-11"])
+        cols = pd.MultiIndex.from_tuples([("ITC.NS", "Open"), ("ITC.NS", "High"), ("ITC.NS", "Low"), ("ITC.NS", "Close"), ("ITC.NS", "Volume")])
+        return pd.DataFrame([[450.0, 455.0, 448.0, 454.0, 10000]], index=idx, columns=cols)
+
+    monkeypatch.setattr("src.data.universe_expander.yf.download", _mock_yf_slow_and_fast)
+    res = ingest_symbols_parallel(
+        db,
+        ["ITC", "INFY"],
+        max_workers=2,
+        chunk_size=1,
+        period="5d",
+        batch_timeout_seconds=0.12,
+    )
+    assert res["timed_out"] is True
+    assert res["status"] == "PARTIAL_VENDOR_FAILURE"
+    assert res["attempted_symbols"] == 2
+    assert res["fetched_symbols"] == 1
+    assert res["persisted_symbols"] == 1
+    assert "INFY" in res["unavailable_symbols"]
+    assert any("BATCH_TIMEOUT" in e for e in res["provider_errors"])
+
+    # Wait for the hung thread to finish and prove zero late writes occurred
+    assert late_finished.wait(timeout=2.0)
+    time.sleep(0.05)
+    with db.get_readonly_connection() as conn:
+        itc_cnt = conn.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'ITC'").fetchone()[0]
+        infy_cnt = conn.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'INFY'").fetchone()[0]
+    assert itc_cnt == 1
+    assert infy_cnt == 0
+
+
+def test_cloud_ingest_slow_second_batch_live_elapsed_and_eod_workflow_dispatch(tmp_path, monkeypatch):
+    """Verify live elapsed_sec/timestamps during slow batch 2 and separate EOD workflow dispatch semantics."""
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    import src.api.main as api_main
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
+    from src.storage.database import DatabaseManager
+
+    db_file = tmp_path / "cloud_ingest_lifecycle.db"
+    db = DatabaseManager(str(db_file))
+    db.upsert_securities_master([
+        {"symbol": f"SYM{i}", "company_name": f"Sym {i}", "isin": f"INE0000000{i:02d}", "industry": "IT", "sector": "IT", "macro_sector": "IT", "listing_date": "2010-01-01", "is_active": 1, "is_nifty50": 1, "updated_at": "2026-12-11T00:00:00Z"}
+        for i in range(12)
+    ])
+
+    monkeypatch.setattr(api_main, "DATABASE_PATH", str(db_file))
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(db_file))
+    monkeypatch.setattr(routes_market, "DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("CLOUD_LIGHTWEIGHT_MODE", "true")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_PAT", raising=False)
+
+    batch2_entered = threading.Event()
+    batch2_release = threading.Event()
+    call_idx = {"n": 0}
+
+    def _fake_parallel(db_arg, chunk, **kwargs):
+        call_idx["n"] += 1
+        if call_idx["n"] == 2:
+            batch2_entered.set()
+            batch2_release.wait(timeout=3.0)
+            return {
+                "status": "PARTIAL_VENDOR_FAILURE",
+                "bars_inserted": 1,
+                "symbols_processed": 1,
+                "attempted_symbols": len(chunk),
+                "fetched_symbols": 1,
+                "persisted_symbols": 1,
+                "unavailable_symbols": [chunk[-1]],
+                "provider_errors": ["BATCH_TIMEOUT: simulated slow batch 2"],
+            }
+        return {
+            "status": "SUCCESS",
+            "bars_inserted": len(chunk),
+            "symbols_processed": len(chunk),
+            "attempted_symbols": len(chunk),
+            "fetched_symbols": len(chunk),
+            "persisted_symbols": len(chunk),
+            "unavailable_symbols": [],
+            "provider_errors": [],
+        }
+
+    monkeypatch.setattr("src.data.universe_expander.ingest_symbols_parallel", _fake_parallel)
+    client = TestClient(api_main.app)
+
+    t = threading.Thread(target=routes_market.run_cloud_safe_ingestion, daemon=True)
+    t.start()
+    assert batch2_entered.wait(timeout=3.0)
+    st_mid_1 = client.get("/api/v1/ingest/status").json()
+    time.sleep(0.15)
+    st_mid_2 = client.get("/api/v1/ingest/status").json()
+    assert st_mid_1["status"] == "running"
+    assert st_mid_1["current_batch"] == 2
+    assert st_mid_1["batch_started_at"] is not None
+    assert st_mid_1["batch_finished_at"] is None
+    assert st_mid_2["elapsed_sec"] >= st_mid_1["elapsed_sec"]
+    batch2_release.set()
+    t.join(timeout=3.0)
+
+    st_done = client.get("/api/v1/ingest/status").json()
+    assert st_done["status"] == "partial"
+    assert st_done["attempted_count"] == 12
+    assert st_done["fetched_count"] == 11
+    assert st_done["persisted_count"] == 11
+    assert st_done["batch_finished_at"] is not None
+    assert st_done["last_progress_at"] is not None
+
+    # Verify GitHub dispatch targets cloud_eod_sync.yml and separates dispatch from data/ML readiness
+    dispatched_urls = []
+    class _FakeResp:
+        status_code = 204
+        text = ""
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token")
+    monkeypatch.setattr("requests.post", lambda url, **kw: dispatched_urls.append(url) or _FakeResp())
+    routes_market.run_cloud_safe_ingestion()
+    assert len(dispatched_urls) == 1
+    assert "cloud_eod_sync.yml" in dispatched_urls[0]
+    assert "cloud_ml_tournament.yml" not in dispatched_urls[0]
+    st_disp = client.get("/api/v1/ingest/status").json()
+    assert st_disp["status"] == "completed"
+    assert st_disp["stage"] == "DISPATCH_ACCEPTED"
+    assert st_disp["dispatch_accepted"] is True
+    assert st_disp["data_ready"] is False
+    assert st_disp["ml_promoted"] is False

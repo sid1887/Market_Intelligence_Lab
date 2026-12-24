@@ -33,25 +33,44 @@ export default function IngestionProgressBanner({
           message: `Batch ${data.current_batch || 1}/${data.total_batches || 8} • ${data.progress}/${data.total} equities (${data.elapsed_sec?.toFixed(1) || 0}s)`,
         });
       } else if (data.status === "completed") {
+        const isDispatchOnly =
+          data.stage === "DISPATCH_ACCEPTED" || data.stage === "DISPATCHED_TO_GITHUB_ACTIONS";
         setLiveBatchJob({
           job_id: "cloud-ingest",
           status: "SUCCEEDED",
-          stage: "COMPLETED",
+          stage: isDispatchOnly ? "DISPATCH_ACCEPTED" : "COMPLETED",
           progress_pct: 100,
-          records_processed: data.total,
+          records_processed: data.persisted_count ?? data.total,
           records_total: data.total,
-          message: data.message || "Cloud market ingestion completed successfully.",
+          message:
+            data.message ||
+            (isDispatchOnly
+              ? "Workflow dispatch accepted (async execution pending)."
+              : "Cloud market ingestion completed successfully."),
         });
-        setTimeout(() => setLiveBatchJob(null), 5000);
-      } else if (data.status === "error") {
+        setTimeout(() => setLiveBatchJob(null), 6000);
+      } else if (data.status === "partial" || data.status === "incomplete") {
         setLiveBatchJob({
           job_id: "cloud-ingest",
           status: "FAILED",
-          stage: "ERROR",
-          progress_pct: 0,
-          error: data.message || "Ingestion error",
+          stage: data.stage || data.status.toUpperCase(),
+          progress_pct: data.total > 0 ? Math.round(((data.progress || 0) / data.total) * 100) : 0,
+          records_processed: data.persisted_count ?? data.progress,
+          records_total: data.total,
+          error: data.message || `Ingestion ${data.status}`,
+          message: data.message || `Ingestion finished with status: ${data.status}.`,
         });
-        setTimeout(() => setLiveBatchJob(null), 6000);
+        setTimeout(() => setLiveBatchJob(null), 8000);
+      } else if (data.status === "failed" || data.status === "error") {
+        setLiveBatchJob({
+          job_id: "cloud-ingest",
+          status: "FAILED",
+          stage: data.stage || "FAILED",
+          progress_pct: data.total > 0 ? Math.round(((data.progress || 0) / data.total) * 100) : 0,
+          error: data.message || "Ingestion failed",
+          message: data.message || "Ingestion failed.",
+        });
+        setTimeout(() => setLiveBatchJob(null), 8000);
       }
     };
 

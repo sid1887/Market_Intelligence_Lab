@@ -874,15 +874,49 @@ export interface IngestResponse {
   mode?: string;
 }
 
+export type IngestLifecycleStatus =
+  | "idle"
+  | "running"
+  | "completed"
+  | "partial"
+  | "failed"
+  | "incomplete"
+  | "error";
+
+export const TERMINAL_INGEST_STATUSES: ReadonlySet<IngestLifecycleStatus> = new Set<IngestLifecycleStatus>([
+  "completed",
+  "partial",
+  "failed",
+  "incomplete",
+  "error",
+]);
+
 export interface IngestStatusResponse {
-  status: "idle" | "running" | "completed" | "error";
+  status: IngestLifecycleStatus;
   stage?: string;
   progress: number;
   total: number;
+  requested_count?: number;
+  attempted_count?: number;
+  fetched_count?: number;
+  persisted_count?: number;
+  unavailable_count?: number;
+  failed_count?: number;
+  bars_inserted?: number;
+  rss_halted?: boolean;
+  data_ready?: boolean;
+  ml_promoted?: boolean;
+  workflow?: string;
+  workflow_purpose?: string;
+  workflow_status?: string;
+  dispatch_accepted?: boolean;
   current_batch?: number;
   total_batches?: number;
   last_symbol?: string | null;
   started_at?: string | null;
+  batch_started_at?: string | null;
+  batch_finished_at?: string | null;
+  last_progress_at?: string | null;
   elapsed_sec?: number;
   message: string;
 }
@@ -986,7 +1020,11 @@ export async function triggerSystemIngest(): Promise<IngestResponse> {
 }
 
 export async function fetchIngestStatus(): Promise<IngestStatusResponse> {
-  return apiFetch<IngestStatusResponse>("/ingest/status", { cache: "no-store" });
+  return apiFetch<IngestStatusResponse>("/ingest/status", {
+    useCache: false,
+    forceRefresh: true,
+    cache: "no-store",
+  });
 }
 
 // ─── Paper Trading Portfolio Types & Client API ───────────────────────────────

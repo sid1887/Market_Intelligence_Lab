@@ -117,7 +117,7 @@ _screener_cached_gzip: Optional[bytes] = None
 _screener_cached_1000_bytes: Optional[bytes] = None
 _screener_cached_1000_gzip: Optional[bytes] = None
 _screener_cache_date: Optional[str] = None
-_screener_cache_time: float = 0.0
+_screener_cache_time: Optional[float] = None
 SCREENER_CACHE_TTL_SECONDS: float = 300.0
 
 
@@ -132,7 +132,7 @@ def invalidate_screener_cache() -> None:
         _screener_cached_1000_bytes = None
         _screener_cached_1000_gzip = None
         _screener_cache_date = None
-        _screener_cache_time = 0.0
+        _screener_cache_time = None
     logger.info("In-memory screener cache invalidated.")
 
 def clear_all_api_caches() -> None:
@@ -911,6 +911,7 @@ def get_screener(
                 now_time = time.monotonic()
                 if (
                     _screener_snapshot_cache is not None and
+                    _screener_cache_time is not None and
                     (now_time - _screener_cache_time < SCREENER_CACHE_TTL_SECONDS)
                 ):
                     hit_resp = _serve_cached_screener_snapshot(stale=False)
@@ -927,6 +928,7 @@ def get_screener(
                     now_time = time.monotonic()
                     if (
                         _screener_snapshot_cache is not None and
+                        _screener_cache_time is not None and
                         (now_time - _screener_cache_time < SCREENER_CACHE_TTL_SECONDS)
                     ):
                         hit_resp = _serve_cached_screener_snapshot(stale=False)

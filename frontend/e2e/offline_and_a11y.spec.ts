@@ -969,4 +969,104 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
     await expect(page.getByText(/D\/E:\s*0\.00x/)).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
+
+  test("IngestStatusButton and IngestionProgressBanner stop polling on partial/incomplete/failed/dispatch terminal states", async ({ page }) => {
+    test.setTimeout(60000);
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+
+    const terminalCases = [
+      {
+        status: "partial",
+        stage: "COMPLETED_WITH_ERRORS",
+        expectedLabel: /Partial/i,
+        message: "Batch 2 timed out on vendor download; 10/35 persisted.",
+      },
+      {
+        status: "incomplete",
+        stage: "RSS_HALTED",
+        expectedLabel: /Halted/i,
+        message: "Market ingestion halted early by RSS guard (1/4 batches).",
+      },
+      {
+        status: "failed",
+        stage: "FAILED",
+        expectedLabel: /Failed/i,
+        message: "Market ingestion failed: 0 bars inserted.",
+      },
+      {
+        status: "completed",
+        stage: "DISPATCH_ACCEPTED",
+        expectedLabel: /Queued/i,
+        message: "EOD ingestion workflow cloud_eod_sync.yml dispatch accepted by GitHub Actions.",
+      },
+    ];
+
+    for (const tc of terminalCases) {
+      let pollCount = 0;
+      await page.unroute("**/api/v1/system/ingest**");
+      await page.unroute("**/api/v1/ingest/status**");
+      await page.route("**/api/v1/system/ingest**", async (route) => {
+        await route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ status: "running" }) });
+      });
+      await page.route("**/api/v1/ingest/status**", async (route) => {
+        pollCount += 1;
+        // Initial mount checks (desktop + mobile Navbar buttons) -> idle; 1st interval poll -> running; next -> terminal
+        if (pollCount <= 2) {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ status: "idle", progress: 0, total: 0, message: "" }),
+          });
+          return;
+        }
+        if (pollCount === 3) {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              status: "running",
+              stage: "BATCH_SYNC",
+              progress: 10,
+              total: 35,
+              current_batch: 2,
+              total_batches: 4,
+              last_symbol: "DIVISLAB",
+              elapsed_sec: 14.2,
+              message: "Batch 2/4 • Fetching DIVISLAB...",
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            status: tc.status,
+            stage: tc.stage,
+            progress: 10,
+            total: 35,
+            persisted_count: 10,
+            bars_inserted: tc.status === "failed" ? 0 : 10,
+            elapsed_sec: 16.5,
+            message: tc.message,
+          }),
+        });
+      });
+
+      await page.goto("/");
+      const ingestBtn = page.locator("button:visible").filter({ hasText: /Dynamic Ingest|Ingest/i }).first();
+      await expect(ingestBtn).toBeVisible();
+      await ingestBtn.click();
+
+      await expect(page.locator("button:visible").filter({ hasText: tc.expectedLabel }).first()).toBeVisible({ timeout: 8000 });
+      const countAtTerminal = pollCount;
+      await page.waitForTimeout(2500);
+      expect(pollCount).toBe(countAtTerminal);
+    }
+
+    expect(pageErrors).toEqual([]);
+  });
 });

@@ -310,14 +310,19 @@ def ingest_symbols_parallel(
     max_workers: int = 16,
     chunk_size: int = 30,
     period: str = "5d",
-    start_date: Optional[str] = None
+    start_date: Optional[str] = None,
+    batch_timeout_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Multi-Threaded Concurrent EOD Ingestion Engine (Milestone B6 / P0).
     Downloads multi-ticker OHLCV frames via yfinance.download(tickers=chunk, threads=True, group_by='ticker')
     in parallel across worker threads, maps ticker aliases, skips blacklisted symbols,
     and commits valid records in a single bulk transaction using SQLite WAL mode.
+    Enforces optional batch_timeout_seconds so timed-out vendor calls cannot write later.
     """
+    import threading
+    from concurrent.futures import wait
+
     t0 = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
     if os.getenv("RENDER", "").lower() in ("true", "1") or os.getenv("CLOUD_LIGHTWEIGHT_MODE", "").lower() in ("true", "1"):
@@ -334,34 +339,46 @@ def ingest_symbols_parallel(
         clean_symbols.append((raw, ticker_sym))
 
     if not clean_symbols:
-        return {"status": "EMPTY", "bars_inserted": 0, "symbols_processed": 0, "duration_seconds": 0.0}
+        return {
+            "status": "EMPTY",
+            "bars_inserted": 0,
+            "symbols_processed": 0,
+            "attempted_symbols": 0,
+            "fetched_symbols": 0,
+            "persisted_symbols": 0,
+            "timed_out": False,
+            "duration_seconds": 0.0,
+        }
 
     # Group into chunks of chunk_size (default 30)
     chunks = [clean_symbols[i:i + chunk_size] for i in range(0, len(clean_symbols), chunk_size)]
+    deadline_event = threading.Event()
 
     def _fetch_chunk(chunk_tuples: List[Tuple[str, str]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        if deadline_event.is_set():
+            return [], "BATCH_TIMEOUT_SKIPPED"
         chunk_tickers = [c[1] for c in chunk_tuples]
         ticker_to_orig = {c[1]: c[0] for c in chunk_tuples}
 
         try:
+            dl_kwargs: Dict[str, Any] = {
+                "tickers": chunk_tickers,
+                "threads": True,
+                "group_by": "ticker",
+                "progress": False,
+                "auto_adjust": False,
+            }
+            if batch_timeout_seconds is not None:
+                dl_kwargs["timeout"] = min(15.0, max(1.0, float(batch_timeout_seconds)))
             if start_date:
-                df = yf.download(
-                    tickers=chunk_tickers,
-                    start=start_date,
-                    threads=True,
-                    group_by="ticker",
-                    progress=False,
-                    auto_adjust=False
-                )
+                dl_kwargs["start"] = start_date
             else:
-                df = yf.download(
-                    tickers=chunk_tickers,
-                    period=period,
-                    threads=True,
-                    group_by="ticker",
-                    progress=False,
-                    auto_adjust=False
-                )
+                dl_kwargs["period"] = period
+            try:
+                df = yf.download(**dl_kwargs)
+            except TypeError:
+                dl_kwargs.pop("timeout", None)
+                df = yf.download(**dl_kwargs)
         except Exception as e:
             err_str = str(e)
             err_kind = (
@@ -371,6 +388,9 @@ def ingest_symbols_parallel(
             )
             logger.warning(f"Batch download failed ({err_kind}) for chunk {chunk_tickers[:3]}...: {e}")
             return [], f"{err_kind}: {err_str[:160]}"
+
+        if deadline_event.is_set():
+            return [], None
 
         if df is None or df.empty:
             return [], "YFINANCE_EMPTY_RESPONSE"
@@ -440,9 +460,20 @@ def ingest_symbols_parallel(
 
     all_bars: List[Dict[str, Any]] = []
     provider_errors: List[str] = []
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(_fetch_chunk, ch) for ch in chunks]
-        for f in as_completed(futures):
+    timed_out = False
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        future_to_chunk = {executor.submit(_fetch_chunk, ch): ch for ch in chunks}
+        done_futures, not_done_futures = wait(future_to_chunk.keys(), timeout=batch_timeout_seconds)
+        if not_done_futures:
+            timed_out = True
+            deadline_event.set()
+            for nf in not_done_futures:
+                nf.cancel()
+            provider_errors.append(
+                f"BATCH_TIMEOUT: {len(not_done_futures)} chunk(s) exceeded {batch_timeout_seconds}s deadline"
+            )
+        for f in done_futures:
             try:
                 res_bars, chunk_err = f.result()
                 if res_bars:
@@ -452,11 +483,16 @@ def ingest_symbols_parallel(
             except Exception as e:
                 logger.warning(f"Worker chunk failed: {e}")
                 provider_errors.append(f"YFINANCE_WORKER_ERROR: {str(e)[:160]}")
+    finally:
+        # Do not block waiting for hung vendor threads after batch deadline expires
+        executor.shutdown(wait=not timed_out, cancel_futures=True)
 
     # Dedicated single database writer flushing records in one write_transaction
+    persisted_symbols = 0
     if all_bars:
         with db.write_transaction() as conn:
             upsert_ohlcv_records(conn, all_bars, default_source="yfinance_expander", auto_adjust=False)
+        persisted_symbols = len({b["symbol"] for b in all_bars})
 
     duration = round(time.time() - t0, 3)
     fetched_symbols = {b["symbol"] for b in all_bars}
@@ -471,16 +507,20 @@ def ingest_symbols_parallel(
 
     logger.info(
         f"Ingested {len(all_bars)} bars for {distinct_symbols} symbols in {duration}s via {max_workers} threads "
-        f"(status={status}, unavailable={len(unavailable_symbols)}, provider_errors={len(provider_errors)})."
+        f"(status={status}, timed_out={timed_out}, unavailable={len(unavailable_symbols)}, provider_errors={len(provider_errors)})."
     )
     return {
         "status": status,
         "bars_inserted": len(all_bars),
         "symbols_processed": distinct_symbols,
+        "attempted_symbols": len(clean_symbols),
+        "fetched_symbols": distinct_symbols,
+        "persisted_symbols": persisted_symbols,
         "requested_symbols": len(symbols),
+        "timed_out": timed_out,
         "unavailable_symbols": unavailable_symbols,
         "provider_errors": provider_errors,
-        "duration_seconds": duration
+        "duration_seconds": duration,
     }
 
 
