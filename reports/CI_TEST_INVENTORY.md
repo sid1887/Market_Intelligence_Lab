@@ -6,7 +6,7 @@
 - **Included in `.github/workflows/ci.yml` (`backend-quality` 11-shard matrix):** `83` files (`67` blueprint + `16` overhaul/new; `518` collected test IDs, `0` duplicates, `0` omissions)
 - **Excluded from `.github/workflows/ci.yml`:** `22` blueprint files (`16` reference `data/market_lab.db` historical warehouse invariants or live `yfinance` throughput directly; `6` legacy/timeout/live-export)
 
-> **Prod-DB Batch 3 Summary (2026-12-23):** Audited the `18` remaining `data/market_lab.db`-referencing exclusions and converted **`2` more** genuinely hermetic-eligible files (`test_ml_lifecycle.py` [7 tests] and `test_production_pipeline.py` [10 tests]) to disposable `TemporaryDirectory` DB fixtures in `phase7-governance-and-forecast` (`81 -> 83` included, `24 -> 22` excluded; `501 -> 518` test IDs, `0` dupes/omissions/extras). The remaining `16` DB-bound exclusions verify production warehouse invariants (50-constituent NIFTY 50 breadth, 200k+ OHLCV bars, >=480 index sessions, specific historical corporate actions/evidence records) or live `yfinance` throughput and remain excluded alongside the `6` legacy/timeout/live-export exclusions. Zero production DB access, zero weakened assertions.
+> **Prod-DB Batch 4 Audit (2026-12-24):** Audited all `16` remaining `data/market_lab.db`-referencing exclusions individually (`0` additional files convertible without weakening assertions or fabricating production-scale warehouse history). Every remaining DB-dependent exclusion genuinely asserts real historical warehouse state (`50` NIFTY 50 constituents, `1,000+` stocks, `25k–200k+` OHLCV bars, `>=480` index sessions, `>=40k` migration-0005 orphans, or exact historical `INFY`/`NESTLEIND`/`SBIN`/`TMPV`/`SUZLON`/`RELIANCE`/`DRREDDY` corporate actions/disclosures/evidence IDs) or live `yfinance` network throughput. Hermetic CI remains at **`83 / 105`** files (`518` test IDs) with **`22`** documented exclusions (`16` warehouse/live-provider + `6` legacy/timeout/live-export).
 
 ## Complete File-by-File Disposition
 
@@ -28,7 +28,7 @@
 | 14 | `tests/test_corporate_disclosures_harvester.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 15 | `tests/test_durable_jobs_and_streaming.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 16 | `tests/test_durable_state.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 17 | `tests/test_dynamic_ingestion.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 17 | `tests/test_dynamic_ingestion.py` | Blueprint (89) | Excluded | Requires 50-constituent NIFTY 50 warehouse state + live `UniverseIngestionManager` (`TATAPOWER`/`CANBK` >=240 bars, >=4 quarters, >=2 disclosures) |
 | 18 | `tests/test_dynamic_ingestion_api.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: temp DB + patched DATABASE_PATH + mocked RSS XML + isolated UniverseIngestionManager |
 | 19 | `tests/test_event_study.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: fixed synthetic OHLC fixture (high >= close) rejected by invariant validator |
 | 20 | `tests/test_execution_engine.py` | Blueprint (89) | Excluded | Legacy pre-Phase-3 fee assertions (98.6 vs 75.42 actual fee engine); requires fee-model reconciliation |
@@ -40,23 +40,23 @@
 | 26 | `tests/test_log_engine.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 27 | `tests/test_maintenance.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 28 | `tests/test_microstructure.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 29 | `tests/test_migration_0005_and_tamper.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 29 | `tests/test_migration_0005_and_tamper.py` | Blueprint (89) | Excluded | Audits historical production migration 0005 counts (`>=25` quarantined disclosures, `>=7` invalidated models, `>=40,000` orphan factors) on `data/market_lab.db` |
 | 30 | `tests/test_milestone2_1.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 31 | `tests/test_milestone2_2.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 32 | `tests/test_milestone2_4_reports.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 33 | `tests/test_milestone_b3_1.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 34 | `tests/test_milestone_b3_2.py` | Blueprint (89) | Excluded | References live data/market_lab.db and external network/provider client |
+| 32 | `tests/test_milestone2_4_reports.py` | Blueprint (89) | Excluded | Asserts exact 2026-10-23 `INFY` disclosure PDF filenames, `CC YoY: +1.5%`, `₹26.00/sh`, and 50/50 breadth from `data/market_lab.db` |
+| 33 | `tests/test_milestone_b3_1.py` | Blueprint (89) | Excluded | Asserts `>=480` PRI/TRI sessions across 9 indices (`2024-10-25..2026-10-23`) in `data/market_lab.db` |
+| 34 | `tests/test_milestone_b3_2.py` | Blueprint (89) | Excluded | `test_live_database_corporate_actions_integrity` asserts `169–170` corporate actions across `49` symbols and historical `NESTLEIND`/`RELIANCE`/`DRREDDY` events in `data/market_lab.db` |
 | 35 | `tests/test_milestone_b3_3.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: asserts UNIQUE (symbol, period_end_date) autoindex + migration 0017 dropped redundant indexes |
-| 36 | `tests/test_milestone_b4.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 36 | `tests/test_milestone_b4.py` | Blueprint (89) | Excluded | Tests 16–18 assert all `50` NIFTY 50 constituents (`>=400` statements), `50` factor rows across `10` deciles on `2026-05-15`, and `TMPV` recast figures in `data/market_lab.db` |
 | 37 | `tests/test_milestone_b4_1.py` | Blueprint (89) | Included (phase3-validation) | Isolated in Batch 1: fixture updated with migration 0018 NOT NULL is_volume_spike_* defaults |
-| 38 | `tests/test_milestone_b4_2_screener.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 39 | `tests/test_milestone_b5_attribution.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 40 | `tests/test_milestone_b5_phase1.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 41 | `tests/test_milestone_b5_phase2.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 42 | `tests/test_milestone_b5_phase3.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 43 | `tests/test_milestone_b5_phase4.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 44 | `tests/test_milestone_b5_phase5.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
-| 45 | `tests/test_milestone_b5_phase6.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 38 | `tests/test_milestone_b4_2_screener.py` | Blueprint (89) | Excluded | Asserts `50` NIFTY 50 constituents in `index_membership_history` and historical `INFY`/`SUZLON` PIT warehouse values |
+| 39 | `tests/test_milestone_b5_attribution.py` | Blueprint (89) | Excluded | Asserts historical `SUZLON` close `[36.0, 37.5]` on `2026-10-28` and warehouse return decomposition for `INFY`/`TCS`/`SUZLON`/`RELIANCE`/`DRREDDY` |
+| 40 | `tests/test_milestone_b5_phase1.py` | Blueprint (89) | Excluded | Asserts `>=25,106` OHLCV rows and exact `fundamental_factors_daily` date counts in `data/market_lab.db` |
+| 41 | `tests/test_milestone_b5_phase2.py` | Blueprint (89) | Excluded | Asserts `>1,000` ingested evidence records and historical `NESTLEIND 2026-07-10` ₹5/₹2 dividend rows in `data/market_lab.db` |
+| 42 | `tests/test_milestone_b5_phase3.py` | Blueprint (89) | Excluded | Asserts historical `NESTLEIND 2025-08-08` 1:1 bonus, `INFY 2011-01-14`, and `INFY 2026-10-16` IT sector `+3.92%` in `data/market_lab.db` |
+| 43 | `tests/test_milestone_b5_phase4.py` | Blueprint (89) | Excluded | Asserts historical `INFY 2026-10-16`/`2026-10-23`/`2026-10-27` warehouse evidence IDs (`EV_MKT_NIFTY_IT_20261016_PRI`, etc.) and scores |
+| 44 | `tests/test_milestone_b5_phase5.py` | Blueprint (89) | Excluded | Builds and asserts historical `INFY`, `NESTLEIND`, `SBIN`, and `TMPV` investigation reports from `data/market_lab.db` |
+| 45 | `tests/test_milestone_b5_phase6.py` | Blueprint (89) | Excluded | Asserts `>=25,106` OHLCV rows, `>=8,964` `index_daily` rows, and historical `NESTLEIND`/`TMPV` events in `data/market_lab.db` |
 | 46 | `tests/test_milestone_b6_3_api.py` | Blueprint (89) | Excluded | Legacy cloud-seed snapshot assertions (4 watchlist items vs 7, >=200 SUZLON bars vs 23 in seed snapshot) |
 | 47 | `tests/test_milestone_b7_5_news.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: temp DB + patched DATABASE_PATH + mocked RSS fixture (zero live HTTP) |
 | 48 | `tests/test_milestone_b7_forecasting.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB seeded with verified SUZLON/INFY bars + patched DATABASE_PATH |
@@ -70,7 +70,7 @@
 | 56 | `tests/test_nse_archive_fetcher.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 57 | `tests/test_nse_mcp_integration.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 58 | `tests/test_offline_governance.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB seeded with INFY/RELIANCE/TCS + local data/universe CSVs + socket/urlopen guard |
-| 59 | `tests/test_parallelism_and_ml_sentiment.py` | Blueprint (89) | Excluded | References live data/market_lab.db and external network/provider client |
+| 59 | `tests/test_parallelism_and_ml_sentiment.py` | Blueprint (89) | Excluded | Benchmarks live `yfinance` 50-symbol download `<5.0s` SLA and `1,000`-stock warehouse sentiment/screener latency on `data/market_lab.db` |
 | 60 | `tests/test_performance_and_portfolio_metrics.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 61 | `tests/test_phase0_security_and_routing.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 62 | `tests/test_phase10_multimodal_alpha.py` | Blueprint (89) | Included (phase10-multimodal) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
@@ -112,7 +112,7 @@
 | 98 | `tests/test_temporal_guard.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 99 | `tests/test_tradebook_engine.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 100 | `tests/test_truth_invariants.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: TemporaryDirectory DB seeded with 150 verified TCS bars (zero real DB access) |
-| 101 | `tests/test_v8_engine_upgrade.py` | Blueprint (89) | Excluded | References live/production data/market_lab.db directly |
+| 101 | `tests/test_v8_engine_upgrade.py` | Blueprint (89) | Excluded | Mutates `paper_alpha_2` in `data/market_lab.db` and asserts `1,000+` universe expansion and `>=200,000` OHLCV bars |
 | 102 | `tests/test_validation.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 103 | `tests/test_vectorized_factor_suite.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 104 | `tests/test_volatility_engine.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
