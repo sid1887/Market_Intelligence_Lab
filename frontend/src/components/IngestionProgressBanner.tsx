@@ -32,9 +32,11 @@ export default function IngestionProgressBanner({
           symbol: data.last_symbol || undefined,
           message: `Batch ${data.current_batch || 1}/${data.total_batches || 8} • ${data.progress}/${data.total} equities (${data.elapsed_sec?.toFixed(1) || 0}s)`,
         });
-      } else if (data.status === "completed") {
+      } else if (data.status === "dispatched" || data.status === "completed") {
         const isDispatchOnly =
-          data.stage === "DISPATCH_ACCEPTED" || data.stage === "DISPATCHED_TO_GITHUB_ACTIONS";
+          data.status === "dispatched" ||
+          data.stage === "DISPATCH_ACCEPTED" ||
+          data.stage === "DISPATCHED_TO_GITHUB_ACTIONS";
         setLiveBatchJob({
           job_id: "cloud-ingest",
           status: "SUCCEEDED",

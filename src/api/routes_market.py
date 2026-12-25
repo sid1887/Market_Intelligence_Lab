@@ -15,6 +15,8 @@ import math
 import sqlite3
 import logging
 import datetime
+import threading
+import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from pydantic import BaseModel, Field
@@ -1620,13 +1622,16 @@ def _get_rss_mb() -> float:
         return 0.0
 
 
+_CLOUD_INGEST_TRIGGER_LOCK = threading.Lock()
+
+
 def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None:
     """
     Background worker for asynchronous market ingestion.
     Render OOM-Protected:
-    1. If GITHUB_TOKEN / GH_PAT is present, dispatches 7GB runner cloud_ml_tournament.yml.
+    1. If GITHUB_TOKEN / GH_PAT is present, dispatches cloud_eod_sync.yml (EOD ingestion only).
     2. Otherwise in CLOUD_LIGHTWEIGHT_MODE, caps to Watchlist + Portfolio + Top 25 Nifty (<=35 symbols).
-    3. Halts gracefully if RSS crosses 320 MB to protect 512 MB Render instance.
+    3. Halts gracefully if RSS crosses 320 MB or job timeout expires.
     """
     global _CLOUD_INGEST_STATUS
     import sys
@@ -1649,7 +1654,10 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
     gh_token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_PAT")
     gh_repo = os.getenv("GITHUB_REPOSITORY", "sid1887/Market_Intelligence_Lab")
     eod_workflow = os.getenv("MIL_EOD_WORKFLOW_FILE", "cloud_eod_sync.yml")
+    dispatch_attempted = False
+    dispatch_error: Optional[str] = None
     if gh_token and not target_symbols:
+        dispatch_attempted = True
         logger.info(f"[CLOUD-INGEST] GITHUB_TOKEN detected. Dispatching {eod_workflow} on {gh_repo}...")
         dispatch_url = f"https://api.github.com/repos/{gh_repo}/actions/workflows/{eod_workflow}/dispatches"
         try:
@@ -1666,13 +1674,15 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 _CLOUD_INGEST_STATUS.clear()
                 _CLOUD_INGEST_STATUS.update({
-                    "status": "completed",
+                    "status": "dispatched",
                     "stage": "DISPATCH_ACCEPTED",
                     "workflow": eod_workflow,
                     "workflow_purpose": "EOD_MARKET_INGESTION",
                     "workflow_status": "DISPATCH_ACCEPTED",
+                    "dispatch_attempted": True,
                     "dispatch_accepted": True,
                     "data_ready": False,
+                    "exchange_official_ready": False,
                     "ml_promoted": False,
                     "progress": 1,
                     "total": 1,
@@ -1680,15 +1690,17 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                     "last_progress_at": now_iso,
                     "elapsed_sec": round(time.time() - t0, 1),
                     "message": (
-                        f"EOD ingestion workflow {eod_workflow} dispatch accepted by GitHub Actions; "
-                        "runner execution and ML evaluation proceed asynchronously (local data not yet updated)."
+                        f"EOD workflow {eod_workflow} dispatch accepted by GitHub Actions; "
+                        "runner execution proceeds asynchronously (data synchronization and ML evaluation are not yet verified)."
                     ),
                 })
                 logger.info(f"[CLOUD-INGEST] Dispatch accepted for {eod_workflow} via GitHub Actions.")
                 return
             else:
-                logger.warning(f"[CLOUD-INGEST] GitHub dispatch returned HTTP {gh_resp.status_code}: {gh_resp.text[:200]}. Falling back to in-process lightweight ingest.")
+                dispatch_error = f"HTTP {gh_resp.status_code}: {gh_resp.text[:160]}"
+                logger.warning(f"[CLOUD-INGEST] GitHub dispatch returned {dispatch_error}. Falling back to in-process lightweight ingest.")
         except Exception as dispatch_err:
+            dispatch_error = str(dispatch_err)[:160]
             logger.warning(f"[CLOUD-INGEST] GitHub Actions dispatch failed: {dispatch_err}. Falling back to in-process lightweight ingest.")
 
     manager = UniverseIngestionManager(DATABASE_PATH)
@@ -1702,6 +1714,7 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
     fetched_count_total = 0
     persisted_count_total = 0
     bars_inserted_total = 0
+    quarantined_bars_total = 0
     batches_completed = 0
     done_count_total = 0
     last_processed_symbol: Optional[str] = None
@@ -1709,6 +1722,7 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
     batch_finished_at: Optional[str] = None
     last_progress_at: Optional[str] = started_iso
     rss_halted = False
+    job_timed_out = False
     factor_refresh_error: Optional[str] = None
 
     try:
@@ -1744,6 +1758,7 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
         total_batches = math.ceil(total_symbols / batch_size)
 
         batch_timeout_sec = float(os.getenv("MIL_INGEST_BATCH_TIMEOUT_SECONDS", "45.0"))
+        job_timeout_sec = float(os.getenv("MIL_INGEST_JOB_TIMEOUT_SECONDS", "180.0"))
         _CLOUD_INGEST_STATUS.clear()
         _CLOUD_INGEST_STATUS.update({
             "status": "running",
@@ -1754,6 +1769,7 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             "attempted_count": 0,
             "fetched_count": 0,
             "persisted_count": 0,
+            "quarantined_bars": 0,
             "current_batch": 0,
             "total_batches": total_batches,
             "last_symbol": None,
@@ -1763,13 +1779,21 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             "batch_finished_at": None,
             "last_progress_at": started_iso,
             "elapsed_sec": 0.0,
+            "dispatch_attempted": dispatch_attempted,
+            "dispatch_accepted": False if dispatch_attempted else None,
+            "dispatch_error": dispatch_error,
             "message": f"Ingesting {total_symbols} priority equities across {total_batches} batches..."
         })
-        logger.info(f"[CLOUD-INGEST] Processing {total_symbols} symbols in {total_batches} batches of {batch_size} (lightweight={is_lightweight}, batch_timeout={batch_timeout_sec}s)...")
+        logger.info(f"[CLOUD-INGEST] Processing {total_symbols} symbols in {total_batches} batches of {batch_size} (lightweight={is_lightweight}, batch_timeout={batch_timeout_sec}s, job_timeout={job_timeout_sec}s)...")
         sys.stdout.flush()
 
         from src.data.universe_expander import ingest_symbols_parallel
         for b_idx in range(total_batches):
+            if (time.monotonic() - t0_mono) >= job_timeout_sec:
+                logger.warning(f"[CLOUD-INGEST] Overall job deadline ({job_timeout_sec}s) reached before batch {b_idx + 1}. Halting.")
+                job_timed_out = True
+                break
+
             # Check RSS guard before each batch (skipped during unit testing unless explicitly enabled)
             current_rss = _get_rss_mb()
             if current_rss > 320.0 and not os.environ.get("PYTEST_CURRENT_TEST"):
@@ -1796,25 +1820,25 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             sys.stdout.flush()
 
             try:
-                try:
-                    batch_res = ingest_symbols_parallel(
-                        manager.db,
-                        chunk,
-                        max_workers=2,
-                        chunk_size=len(chunk),
-                        period="5d",
-                        batch_timeout_seconds=batch_timeout_sec,
-                    )
-                except TypeError:
-                    batch_res = ingest_symbols_parallel(manager.db, chunk, max_workers=2, chunk_size=len(chunk), period="5d")
+                batch_res = ingest_symbols_parallel(
+                    manager.db,
+                    chunk,
+                    max_workers=2,
+                    chunk_size=len(chunk),
+                    period="5d",
+                    batch_timeout_seconds=batch_timeout_sec,
+                )
                 if isinstance(batch_res, dict):
                     all_provider_errors.extend(batch_res.get("provider_errors") or [])
                     all_unavailable.extend(batch_res.get("unavailable_symbols") or [])
                     fetched_n = int(batch_res.get("fetched_symbols") if batch_res.get("fetched_symbols") is not None else (batch_res.get("symbols_processed") or 0))
                     persisted_n = int(batch_res.get("persisted_symbols") if batch_res.get("persisted_symbols") is not None else fetched_n)
+                    accepted_n = int(batch_res.get("accepted_bars") if batch_res.get("accepted_bars") is not None else (batch_res.get("bars_inserted") or 0))
+                    quarantined_n = int(batch_res.get("quarantined_bars") or 0)
                     fetched_count_total += fetched_n
                     persisted_count_total += persisted_n
-                    bars_inserted_total += int(batch_res.get("bars_inserted") or 0)
+                    bars_inserted_total += accepted_n
+                    quarantined_bars_total += quarantined_n
             except Exception as e:
                 logger.warning(f"[CLOUD-INGEST] Batch {b_idx + 1} partial failure: {e}")
                 all_provider_errors.append(str(e)[:160])
@@ -1840,6 +1864,8 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                 "unavailable_count": len(set(all_unavailable)),
                 "failed_count": len(all_provider_errors),
                 "bars_inserted": bars_inserted_total,
+                "accepted_bars": bars_inserted_total,
+                "quarantined_bars": quarantined_bars_total,
                 "provider_errors": all_provider_errors[:25],
                 "unavailable_symbols": sorted(set(all_unavailable))[:100],
                 "message": f"Batch {batches_completed}/{total_batches} • Synced {done_count}/{total_symbols} equities ({last_processed_symbol})..."
@@ -1912,28 +1938,47 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
         except Exception as e:
             logger.warning(f"Catalyst scan post-ingest error: {e}")
             
-        elapsed = round(time.time() - t0, 1)
+        elapsed = round(time.monotonic() - t0_mono, 1)
         unique_unavailable = sorted(set(all_unavailable))
         failed_count = len(all_provider_errors) + (1 if factor_refresh_error else 0)
         if rss_halted:
             final_status = "incomplete"
             final_stage = "RSS_HALTED"
             final_msg = f"Market ingestion halted early by RSS guard ({batches_completed}/{total_batches} batches) in {elapsed}s."
-        elif bars_inserted_total == 0 and (all_provider_errors or unique_unavailable or factor_refresh_error):
+        elif job_timed_out:
+            final_status = "incomplete"
+            final_stage = "JOB_TIMEOUT"
+            final_msg = f"Market ingestion halted by job deadline ({batches_completed}/{total_batches} batches) in {elapsed}s."
+        elif bars_inserted_total == 0 and (all_provider_errors or unique_unavailable or quarantined_bars_total > 0 or factor_refresh_error):
             final_status = "failed"
             final_stage = "FAILED"
-            final_msg = f"Market ingestion failed: 0 bars inserted ({failed_count} error(s), {len(unique_unavailable)} unavailable) in {elapsed}s."
-        elif all_provider_errors or unique_unavailable or factor_refresh_error:
+            final_msg = (
+                f"Market ingestion failed: 0 accepted bars ({failed_count} error(s), "
+                f"{len(unique_unavailable)} unavailable, {quarantined_bars_total} quarantined) in {elapsed}s."
+            )
+        elif all_provider_errors or unique_unavailable or quarantined_bars_total > 0 or factor_refresh_error or persisted_count_total < total_symbols:
             final_status = "partial"
             final_stage = "COMPLETED_WITH_ERRORS"
             final_msg = (
                 f"Market ingestion completed with partial/vendor issues in {elapsed}s "
-                f"(fetched={fetched_count_total}/{total_symbols}, unavailable={len(unique_unavailable)}, errors={failed_count})."
+                f"(persisted={persisted_count_total}/{total_symbols}, fetched={fetched_count_total}, "
+                f"quarantined={quarantined_bars_total}, unavailable={len(unique_unavailable)}, errors={failed_count})."
             )
         else:
             final_status = "completed"
             final_stage = "COMPLETED"
             final_msg = f"Market ingestion completed successfully in {elapsed}s."
+
+        data_ready = bool(
+            total_symbols > 0
+            and persisted_count_total >= total_symbols
+            and bars_inserted_total > 0
+            and not rss_halted
+            and not job_timed_out
+            and failed_count == 0
+            and len(unique_unavailable) == 0
+            and quarantined_bars_total == 0
+        )
 
         finished_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         _CLOUD_INGEST_STATUS.clear()
@@ -1949,9 +1994,16 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             "unavailable_count": len(unique_unavailable),
             "failed_count": failed_count,
             "bars_inserted": bars_inserted_total,
+            "accepted_bars": bars_inserted_total,
+            "quarantined_bars": quarantined_bars_total,
             "rss_halted": rss_halted,
-            "data_ready": bool(bars_inserted_total > 0 and not rss_halted and failed_count == 0),
+            "job_timed_out": job_timed_out,
+            "data_ready": data_ready,
+            "exchange_official_ready": False,
             "ml_promoted": False,
+            "dispatch_attempted": dispatch_attempted,
+            "dispatch_accepted": False if dispatch_attempted else None,
+            "dispatch_error": dispatch_error,
             "factor_refresh_error": factor_refresh_error,
             "provider_errors": all_provider_errors[:25],
             "unavailable_symbols": unique_unavailable[:100],
@@ -2055,12 +2107,28 @@ def trigger_system_ingest(
         response.status_code = 200
         return sanitize_for_json(res)
 
-    if _CLOUD_INGEST_STATUS.get("status") == "running":
-        response.status_code = 202
-        return sanitize_for_json({
-            **_CLOUD_INGEST_STATUS,
-            "job_id": "cloud-sync",
-            "message": "Market ingestion job is already running."
+    with _CLOUD_INGEST_TRIGGER_LOCK:
+        if _CLOUD_INGEST_STATUS.get("status") == "running":
+            response.status_code = 202
+            return sanitize_for_json({
+                **_CLOUD_INGEST_STATUS,
+                "job_id": "cloud-sync",
+                "already_running": True,
+                "message": "Market ingestion job is already running."
+            })
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        _CLOUD_INGEST_STATUS.clear()
+        _CLOUD_INGEST_STATUS.update({
+            "status": "running",
+            "stage": "QUEUED",
+            "progress": 0,
+            "total": 0,
+            "started_at": now_iso,
+            "_started_monotonic": time.monotonic(),
+            "last_progress_at": now_iso,
+            "elapsed_sec": 0.0,
+            "message": "Market ingestion queued for execution...",
         })
 
     target_syms = payload.symbols if payload else None

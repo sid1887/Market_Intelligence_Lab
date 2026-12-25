@@ -12,17 +12,40 @@ import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
+import inspect
+import threading
 from typing import Dict, Any, List, Optional, Tuple
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 import pandas as pd
 import numpy as np
 import yfinance as yf
 
 from src.storage.database import DatabaseManager
 from src.data.instrument_master import NSE_LISTING_DATES
-from src.data.price_policy import upsert_ohlcv_records
+from src.data.price_policy import upsert_ohlcv_records, upsert_ohlcv_records_with_stats
 
 logger = logging.getLogger("MIL.UniverseExpander")
+
+# Global bounded capacity for live vendor download threads so stalled calls cannot accumulate unboundedly
+MAX_OUTSTANDING_PROVIDER_WORKERS = 4
+_PROVIDER_INFLIGHT_SEMAPHORE = threading.BoundedSemaphore(value=MAX_OUTSTANDING_PROVIDER_WORKERS)
+_PROVIDER_INFLIGHT_LOCK = threading.Lock()
+_PROVIDER_INFLIGHT_COUNT = 0
+
+
+def get_inflight_provider_count() -> int:
+    with _PROVIDER_INFLIGHT_LOCK:
+        return _PROVIDER_INFLIGHT_COUNT
+
+
+def _yf_download_accepts_timeout() -> bool:
+    try:
+        sig = inspect.signature(yf.download)
+        return "timeout" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        return False
 
 # Authoritative Ticker Aliases for Corporate Restructuring & Demergers
 TICKER_ALIASES: Dict[str, str] = {
@@ -342,121 +365,136 @@ def ingest_symbols_parallel(
         return {
             "status": "EMPTY",
             "bars_inserted": 0,
+            "accepted_bars": 0,
+            "quarantined_bars": 0,
+            "ignored_by_conflict_bars": 0,
             "symbols_processed": 0,
             "attempted_symbols": 0,
             "fetched_symbols": 0,
             "persisted_symbols": 0,
+            "requested_symbols": len(symbols),
             "timed_out": False,
+            "unavailable_symbols": [],
+            "provider_errors": [],
             "duration_seconds": 0.0,
         }
 
     # Group into chunks of chunk_size (default 30)
     chunks = [clean_symbols[i:i + chunk_size] for i in range(0, len(clean_symbols), chunk_size)]
     deadline_event = threading.Event()
+    accepts_timeout = _yf_download_accepts_timeout()
 
     def _fetch_chunk(chunk_tuples: List[Tuple[str, str]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        global _PROVIDER_INFLIGHT_COUNT
         if deadline_event.is_set():
             return [], "BATCH_TIMEOUT_SKIPPED"
-        chunk_tickers = [c[1] for c in chunk_tuples]
-        ticker_to_orig = {c[1]: c[0] for c in chunk_tuples}
+        if not _PROVIDER_INFLIGHT_SEMAPHORE.acquire(timeout=0.05):
+            return [], "PROVIDER_CAPACITY_EXHAUSTED: bounded in-flight provider slots occupied"
 
+        with _PROVIDER_INFLIGHT_LOCK:
+            _PROVIDER_INFLIGHT_COUNT += 1
         try:
-            dl_kwargs: Dict[str, Any] = {
-                "tickers": chunk_tickers,
-                "threads": True,
-                "group_by": "ticker",
-                "progress": False,
-                "auto_adjust": False,
-            }
-            if batch_timeout_seconds is not None:
-                dl_kwargs["timeout"] = min(15.0, max(1.0, float(batch_timeout_seconds)))
-            if start_date:
-                dl_kwargs["start"] = start_date
-            else:
-                dl_kwargs["period"] = period
+            chunk_tickers = [c[1] for c in chunk_tuples]
+            ticker_to_orig = {c[1]: c[0] for c in chunk_tuples}
+
             try:
-                df = yf.download(**dl_kwargs)
-            except TypeError:
-                dl_kwargs.pop("timeout", None)
-                df = yf.download(**dl_kwargs)
-        except Exception as e:
-            err_str = str(e)
-            err_kind = (
-                "YFINANCE_401_CRUMB" if ("401" in err_str or "Invalid Crumb" in err_str)
-                else "YFINANCE_429_RATE_LIMIT" if ("429" in err_str or "Too Many Requests" in err_str or "Rate" in err_str)
-                else "YFINANCE_FETCH_ERROR"
-            )
-            logger.warning(f"Batch download failed ({err_kind}) for chunk {chunk_tickers[:3]}...: {e}")
-            return [], f"{err_kind}: {err_str[:160]}"
-
-        if deadline_event.is_set():
-            return [], None
-
-        if df is None or df.empty:
-            return [], "YFINANCE_EMPTY_RESPONSE"
-
-        chunk_bars = []
-        is_multi = isinstance(df.columns, pd.MultiIndex)
-
-        for mapped_ticker in chunk_tickers:
-            orig_sym = ticker_to_orig.get(mapped_ticker, mapped_ticker.replace(".NS", ""))
-            try:
-                if is_multi:
-                    if mapped_ticker not in df:
-                        continue
-                    sub = df[mapped_ticker].dropna(how="all")
+                dl_kwargs: Dict[str, Any] = {}
+                if batch_timeout_seconds is not None and accepts_timeout:
+                    dl_kwargs["timeout"] = min(15.0, max(1.0, float(batch_timeout_seconds)))
+                if start_date:
+                    dl_kwargs["start"] = start_date
                 else:
-                    sub = df.dropna(how="all")
-
-                if sub.empty:
-                    continue
-
-                col_map = {str(col).lower(): col for col in sub.columns}
-                if "open" not in col_map or "close" not in col_map:
-                    continue
-
-                open_col = col_map["open"]
-                high_col = col_map.get("high", open_col)
-                low_col = col_map.get("low", open_col)
-                close_col = col_map["close"]
-                vol_col = col_map.get("volume")
-
-                for dt_idx, row in sub.iterrows():
-                    o_val = row[open_col]
-                    c_val = row[close_col]
-                    if pd.isna(o_val) or pd.isna(c_val):
-                        continue
-                    o = round(float(o_val), 2)
-                    c = round(float(c_val), 2)
-                    h = round(float(row[high_col]), 2) if not pd.isna(row[high_col]) else max(o, c)
-                    l = round(float(row[low_col]), 2) if not pd.isna(row[low_col]) else min(o, c)
-                    v = int(row[vol_col]) if vol_col and not pd.isna(row[vol_col]) and row[vol_col] > 0 else 0
-
-                    # Strict OHLC & Volume invariant validation: reject corrupt or zero-volume holiday placeholder bars
-                    if v <= 0 or h < max(o, c) or l > min(o, c) or o <= 0 or c <= 0 or l <= 0 or h <= 0:
-                        continue
-
-                    d_str = dt_idx.strftime("%Y-%m-%d") if hasattr(dt_idx, "strftime") else str(dt_idx)[:10]
-
-                    chunk_bars.append({
-                        "symbol": orig_sym,
-                        "trading_date": d_str,
-                        "series": "EQ",
-                        "open": o,
-                        "high": h,
-                        "low": l,
-                        "close": c,
-                        "volume": v,
-                        "turnover": round(float(c * v), 2),
-                        "source": "yfinance_expander",
-                        "retrieval_timestamp": now_iso,
-                        "auto_adjust": False,
-                    })
+                    dl_kwargs["period"] = period
+                df = yf.download(
+                    tickers=chunk_tickers,
+                    threads=True,
+                    group_by="ticker",
+                    progress=False,
+                    auto_adjust=False,
+                    **dl_kwargs,
+                )
             except Exception as e:
-                logger.debug(f"Failed parsing bars for {mapped_ticker}: {e}")
-                continue
+                err_str = str(e)
+                err_kind = (
+                    "YFINANCE_401_CRUMB" if ("401" in err_str or "Invalid Crumb" in err_str)
+                    else "YFINANCE_429_RATE_LIMIT" if ("429" in err_str or "Too Many Requests" in err_str or "Rate" in err_str)
+                    else "YFINANCE_FETCH_ERROR"
+                )
+                logger.warning(f"Batch download failed ({err_kind}) for chunk {chunk_tickers[:3]}...: {e}")
+                return [], f"{err_kind}: {err_str[:160]}"
 
-        return chunk_bars, None
+            if deadline_event.is_set():
+                return [], None
+
+            if df is None or df.empty:
+                return [], "YFINANCE_EMPTY_RESPONSE"
+
+            chunk_bars = []
+            is_multi = isinstance(df.columns, pd.MultiIndex)
+
+            for mapped_ticker in chunk_tickers:
+                orig_sym = ticker_to_orig.get(mapped_ticker, mapped_ticker.replace(".NS", ""))
+                try:
+                    if is_multi:
+                        if mapped_ticker not in df:
+                            continue
+                        sub = df[mapped_ticker].dropna(how="all")
+                    else:
+                        sub = df.dropna(how="all")
+
+                    if sub.empty:
+                        continue
+
+                    col_map = {str(col).lower(): col for col in sub.columns}
+                    if "open" not in col_map or "close" not in col_map:
+                        continue
+
+                    open_col = col_map["open"]
+                    high_col = col_map.get("high", open_col)
+                    low_col = col_map.get("low", open_col)
+                    close_col = col_map["close"]
+                    vol_col = col_map.get("volume")
+
+                    for dt_idx, row in sub.iterrows():
+                        o_val = row[open_col]
+                        c_val = row[close_col]
+                        if pd.isna(o_val) or pd.isna(c_val):
+                            continue
+                        o = round(float(o_val), 2)
+                        c = round(float(c_val), 2)
+                        h = round(float(row[high_col]), 2) if not pd.isna(row[high_col]) else max(o, c)
+                        l = round(float(row[low_col]), 2) if not pd.isna(row[low_col]) else min(o, c)
+                        v = int(row[vol_col]) if vol_col and not pd.isna(row[vol_col]) and row[vol_col] > 0 else 0
+
+                        # Strict OHLC & Volume invariant validation: reject corrupt or zero-volume holiday placeholder bars
+                        if v <= 0 or h < max(o, c) or l > min(o, c) or o <= 0 or c <= 0 or l <= 0 or h <= 0:
+                            continue
+
+                        d_str = dt_idx.strftime("%Y-%m-%d") if hasattr(dt_idx, "strftime") else str(dt_idx)[:10]
+
+                        chunk_bars.append({
+                            "symbol": orig_sym,
+                            "trading_date": d_str,
+                            "series": "EQ",
+                            "open": o,
+                            "high": h,
+                            "low": l,
+                            "close": c,
+                            "volume": v,
+                            "turnover": round(float(c * v), 2),
+                            "source": "yfinance_expander",
+                            "retrieval_timestamp": now_iso,
+                            "auto_adjust": False,
+                        })
+                except Exception as e:
+                    logger.debug(f"Failed parsing bars for {mapped_ticker}: {e}")
+                    continue
+
+            return chunk_bars, None
+        finally:
+            with _PROVIDER_INFLIGHT_LOCK:
+                _PROVIDER_INFLIGHT_COUNT = max(0, _PROVIDER_INFLIGHT_COUNT - 1)
+            _PROVIDER_INFLIGHT_SEMAPHORE.release()
 
     all_bars: List[Dict[str, Any]] = []
     provider_errors: List[str] = []
@@ -487,34 +525,56 @@ def ingest_symbols_parallel(
         # Do not block waiting for hung vendor threads after batch deadline expires
         executor.shutdown(wait=not timed_out, cancel_futures=True)
 
-    # Dedicated single database writer flushing records in one write_transaction
-    persisted_symbols = 0
+    # Dedicated single database writer flushing records in one write_transaction using actual stats
+    accepted_bars = 0
+    quarantined_bars = 0
+    ignored_by_conflict_bars = 0
+    persisted_symbol_set: set[str] = set()
     if all_bars:
         with db.write_transaction() as conn:
-            upsert_ohlcv_records(conn, all_bars, default_source="yfinance_expander", auto_adjust=False)
-        persisted_symbols = len({b["symbol"] for b in all_bars})
+            upsert_stats = upsert_ohlcv_records_with_stats(
+                conn, all_bars, default_source="yfinance_expander", auto_adjust=False
+            )
+            accepted_bars = int(upsert_stats.get("inserted_or_updated", 0))
+            quarantined_bars = int(upsert_stats.get("quarantined", 0))
+            ignored_by_conflict_bars = int(upsert_stats.get("ignored_by_conflict", 0))
+            if accepted_bars > 0:
+                if quarantined_bars == 0 and ignored_by_conflict_bars == 0:
+                    persisted_symbol_set = {b["symbol"] for b in all_bars}
+                else:
+                    sym_list = sorted({b["symbol"] for b in all_bars})
+                    placeholders = ",".join("?" for _ in sym_list)
+                    rows = conn.execute(
+                        f"SELECT DISTINCT symbol FROM ohlcv_daily WHERE symbol IN ({placeholders}) AND retrieval_timestamp = ?",
+                        (*sym_list, now_iso),
+                    ).fetchall()
+                    persisted_symbol_set = {r[0] for r in rows}
 
     duration = round(time.time() - t0, 3)
     fetched_symbols = {b["symbol"] for b in all_bars}
-    distinct_symbols = len(fetched_symbols)
+    distinct_fetched = len(fetched_symbols)
+    persisted_symbols = len(persisted_symbol_set)
     requested_clean = {orig for orig, _ in clean_symbols}
     unavailable_symbols = sorted(requested_clean - fetched_symbols)
     status = "SUCCESS"
-    if len(all_bars) == 0 and (provider_errors or unavailable_symbols):
+    if accepted_bars == 0 and (provider_errors or unavailable_symbols or quarantined_bars > 0):
         status = "VENDOR_FETCH_FAILED"
-    elif provider_errors or unavailable_symbols:
+    elif provider_errors or unavailable_symbols or quarantined_bars > 0:
         status = "PARTIAL_VENDOR_FAILURE"
 
     logger.info(
-        f"Ingested {len(all_bars)} bars for {distinct_symbols} symbols in {duration}s via {max_workers} threads "
-        f"(status={status}, timed_out={timed_out}, unavailable={len(unavailable_symbols)}, provider_errors={len(provider_errors)})."
+        f"Ingested {accepted_bars} accepted / {quarantined_bars} quarantined bars for {persisted_symbols}/{distinct_fetched} symbols "
+        f"in {duration}s via {max_workers} threads (status={status}, timed_out={timed_out}, unavailable={len(unavailable_symbols)}, provider_errors={len(provider_errors)})."
     )
     return {
         "status": status,
-        "bars_inserted": len(all_bars),
-        "symbols_processed": distinct_symbols,
+        "bars_inserted": accepted_bars,
+        "accepted_bars": accepted_bars,
+        "quarantined_bars": quarantined_bars,
+        "ignored_by_conflict_bars": ignored_by_conflict_bars,
+        "symbols_processed": distinct_fetched,
         "attempted_symbols": len(clean_symbols),
-        "fetched_symbols": distinct_symbols,
+        "fetched_symbols": distinct_fetched,
         "persisted_symbols": persisted_symbols,
         "requested_symbols": len(symbols),
         "timed_out": timed_out,

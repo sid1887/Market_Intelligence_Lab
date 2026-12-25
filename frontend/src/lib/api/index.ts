@@ -877,6 +877,7 @@ export interface IngestResponse {
 export type IngestLifecycleStatus =
   | "idle"
   | "running"
+  | "dispatched"
   | "completed"
   | "partial"
   | "failed"
@@ -884,6 +885,7 @@ export type IngestLifecycleStatus =
   | "error";
 
 export const TERMINAL_INGEST_STATUSES: ReadonlySet<IngestLifecycleStatus> = new Set<IngestLifecycleStatus>([
+  "dispatched",
   "completed",
   "partial",
   "failed",

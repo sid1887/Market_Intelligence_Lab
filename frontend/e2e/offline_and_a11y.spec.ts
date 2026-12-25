@@ -997,10 +997,10 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
         message: "Market ingestion failed: 0 bars inserted.",
       },
       {
-        status: "completed",
+        status: "dispatched",
         stage: "DISPATCH_ACCEPTED",
         expectedLabel: /Queued/i,
-        message: "EOD ingestion workflow cloud_eod_sync.yml dispatch accepted by GitHub Actions.",
+        message: "EOD workflow cloud_eod_sync.yml dispatch accepted by GitHub Actions.",
       },
     ];
 

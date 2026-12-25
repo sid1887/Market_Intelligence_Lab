@@ -5134,8 +5134,122 @@ def test_cloud_ingest_slow_second_batch_live_elapsed_and_eod_workflow_dispatch(t
     assert "cloud_eod_sync.yml" in dispatched_urls[0]
     assert "cloud_ml_tournament.yml" not in dispatched_urls[0]
     st_disp = client.get("/api/v1/ingest/status").json()
-    assert st_disp["status"] == "completed"
+    assert st_disp["status"] == "dispatched"
     assert st_disp["stage"] == "DISPATCH_ACCEPTED"
     assert st_disp["dispatch_accepted"] is True
     assert st_disp["data_ready"] is False
     assert st_disp["ml_promoted"] is False
+    assert "not yet verified" in st_disp["message"]
+
+    # Verify dispatch failure (HTTP 500) falls back to bounded local ingest and records dispatch_error
+    class _FakeFailResp:
+        status_code = 500
+        text = "GitHub dispatch unavailable"
+    monkeypatch.setattr("requests.post", lambda url, **kw: _FakeFailResp())
+    routes_market.run_cloud_safe_ingestion()
+    st_fb = client.get("/api/v1/ingest/status").json()
+    assert st_fb["dispatch_attempted"] is True
+    assert st_fb["dispatch_accepted"] is False
+    assert "500" in (st_fb.get("dispatch_error") or "")
+    assert st_fb["status"] == "completed"
+    assert st_fb["exchange_official_ready"] is False
+
+    # Verify duplicate POST /api/v1/system/ingest during startup cannot queue duplicate jobs
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    queued_calls = []
+    monkeypatch.setattr(routes_market, "run_cloud_safe_ingestion", lambda target_symbols=None: queued_calls.append(target_symbols))
+    try:
+        with routes_market._CLOUD_INGEST_TRIGGER_LOCK:
+            routes_market._CLOUD_INGEST_STATUS.clear()
+            routes_market._CLOUD_INGEST_STATUS.update({"status": "idle", "progress": 0, "total": 0})
+        api_main.app.dependency_overrides[routes_market.verify_admin_or_sync_auth] = lambda: "test"
+        r1 = client.post("/api/v1/system/ingest")
+        r2 = client.post("/api/v1/system/ingest")
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+        assert r2.json().get("already_running") is True
+        assert len(queued_calls) == 1
+    finally:
+        api_main.app.dependency_overrides.pop(routes_market.verify_admin_or_sync_auth, None)
+
+
+def test_ingest_repeated_timeouts_bound_inflight_workers_and_quarantined_stats(tmp_path, monkeypatch):
+    """Repeated permanently stalled provider calls cannot accumulate unbounded workers; quarantined rows report 0 accepted."""
+    import threading
+    import time
+    import pandas as pd
+    from src.storage.database import DatabaseManager
+    import src.data.universe_expander as ue
+
+    db_file = tmp_path / "bounded_workers_and_quarantine.db"
+    db = DatabaseManager(str(db_file))
+    release_hung = threading.Event()
+    entered_hung = threading.Event()
+
+    def _mock_yf_hung(*args, **kwargs):
+        entered_hung.set()
+        release_hung.wait(timeout=5.0)
+        return pd.DataFrame()
+
+    monkeypatch.setattr("src.data.universe_expander.yf.download", _mock_yf_hung)
+    try:
+        # Run 2 repeated 2-chunk timeouts (= 4 stalled slots = MAX_OUTSTANDING_PROVIDER_WORKERS)
+        for _ in range(2):
+            res = ue.ingest_symbols_parallel(
+                db, ["SYM1", "SYM2"], max_workers=2, chunk_size=1, period="5d", batch_timeout_seconds=0.05
+            )
+            assert res["timed_out"] is True
+        assert entered_hung.wait(timeout=2.0)
+        assert ue.get_inflight_provider_count() <= ue.MAX_OUTSTANDING_PROVIDER_WORKERS
+
+        # 3rd call must fail fast with PROVIDER_CAPACITY_EXHAUSTED instead of leaking more hung threads
+        res_cap = ue.ingest_symbols_parallel(
+            db, ["SYM3"], max_workers=1, chunk_size=1, period="5d", batch_timeout_seconds=0.05
+        )
+        assert res_cap["status"] == "VENDOR_FETCH_FAILED"
+        assert any("PROVIDER_CAPACITY_EXHAUSTED" in e for e in res_cap["provider_errors"])
+    finally:
+        release_hung.set()
+
+    # Wait briefly for released threads to exit semaphore, then verify recovery succeeds
+    deadline = time.monotonic() + 2.0
+    while ue.get_inflight_provider_count() > 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ue.get_inflight_provider_count() == 0
+
+    def _mock_yf_ok(*args, **kwargs):
+        idx = pd.to_datetime(["2026-12-11"])
+        cols = pd.MultiIndex.from_tuples([("ITC.NS", "Open"), ("ITC.NS", "High"), ("ITC.NS", "Low"), ("ITC.NS", "Close"), ("ITC.NS", "Volume")])
+        return pd.DataFrame([[450.0, 455.0, 448.0, 454.0, 10000]], index=idx, columns=cols)
+
+    monkeypatch.setattr("src.data.universe_expander.yf.download", _mock_yf_ok)
+    res_rec = ue.ingest_symbols_parallel(db, ["ITC"], max_workers=1, chunk_size=1, period="5d", batch_timeout_seconds=2.0)
+    assert res_rec["status"] == "SUCCESS"
+    assert res_rec["accepted_bars"] == 1
+    assert res_rec["persisted_symbols"] == 1
+
+    # Conflict-ignored observation: seed EXCHANGE_OFFICIAL on same date -> 0 accepted, 0 persisted, 1 ignored_by_conflict
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+            "source, provenance_class, data_status) VALUES ('ITC', '2026-12-11', 'EQ', 450.0, 455.0, 448.0, 454.0, 454.0, 1000000, "
+            "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')"
+        )
+    res_q = ue.ingest_symbols_parallel(db, ["ITC"], max_workers=1, chunk_size=1, period="5d", batch_timeout_seconds=2.0)
+    assert res_q["accepted_bars"] == 0
+    assert res_q["bars_inserted"] == 0
+    assert res_q["ignored_by_conflict_bars"] == 1
+    assert res_q["persisted_symbols"] == 0
+
+    # Quarantined observation: upsert_ohlcv_records_with_stats with auto_adjust=True quarantines & accepts 0
+    monkeypatch.setattr(
+        "src.data.universe_expander.upsert_ohlcv_records_with_stats",
+        lambda conn, recs, **kw: {"attempted": len(recs), "inserted_or_updated": 0, "ignored_by_conflict": 0, "quarantined": len(recs)},
+    )
+    res_quar = ue.ingest_symbols_parallel(db, ["ITC"], max_workers=1, chunk_size=1, period="5d", batch_timeout_seconds=2.0)
+    assert res_quar["accepted_bars"] == 0
+    assert res_quar["bars_inserted"] == 0
+    assert res_quar["quarantined_bars"] == 1
+    assert res_quar["persisted_symbols"] == 0
+    assert res_quar["status"] == "VENDOR_FETCH_FAILED"

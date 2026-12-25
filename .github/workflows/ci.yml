@@ -108,11 +108,11 @@ jobs:
           - name: phase4-recovery-a2
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase4_recovery_and_freshness.py -k "workstream and not (c04_worker_lifespan or a14_regime_analogs)"
+            files: tests/test_phase4_recovery_and_freshness.py -k "(workstream or test_screener_ttl_ or test_ingest_ or test_cloud_ingest_) and not (c04_worker_lifespan or a14_regime_analogs)"
           - name: phase4-recovery-b
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase4_recovery_and_freshness.py -k "not workstream"
+            files: tests/test_phase4_recovery_and_freshness.py -k "not workstream and not test_screener_ttl_ and not test_ingest_ and not test_cloud_ingest_"
           - name: phase7-flow-pead
             needs_next_build: false
             run_invariants: false

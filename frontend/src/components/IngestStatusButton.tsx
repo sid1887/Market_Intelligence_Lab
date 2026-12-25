@@ -138,8 +138,9 @@ export default function IngestStatusButton({
   const isWarningTerminal = status === "partial" || status === "incomplete";
   const isErrorTerminal = status === "failed" || status === "error";
   const isDispatchedOnly =
-    status === "completed" &&
-    (statusStage === "DISPATCH_ACCEPTED" || statusStage === "DISPATCHED_TO_GITHUB_ACTIONS");
+    status === "dispatched" ||
+    (status === "completed" &&
+      (statusStage === "DISPATCH_ACCEPTED" || statusStage === "DISPATCHED_TO_GITHUB_ACTIONS"));
 
   const resolvedTitle = isRunning
     ? `Syncing ${progress}/${total || 35} (Batch ${currentBatch}/${totalBatches || 4})`
@@ -177,7 +178,7 @@ export default function IngestStatusButton({
           <Loader2 className="w-4 h-4 mb-0.5 animate-spin text-cyan-400" />
         ) : status === "running" ? (
           <Loader2 className="w-4 h-4 mb-0.5 animate-spin text-cyan-400" />
-        ) : status === "completed" ? (
+        ) : status === "completed" || isDispatchedOnly ? (
           <CheckCircle2 className={cn("w-4 h-4 mb-0.5", isDispatchedOnly ? "text-cyan-400" : "text-emerald-400")} />
         ) : isWarningTerminal ? (
           <AlertCircle className="w-4 h-4 mb-0.5 text-amber-400" />

@@ -257,6 +257,19 @@ def test_cloud_safe_ingestion_universe_selection(tmp_path):
          patch("src.tasks.catalyst_engine.catalyst_engine.run_intraday_scan") as mock_cat, \
          patch("src.api.main.invalidate_screener_cache") as mock_inv:
 
+        mock_ingest.side_effect = lambda conn, batch, **kwargs: {
+            "attempted_symbols": len(batch),
+            "fetched_symbols": len(batch),
+            "persisted_symbols": len(batch),
+            "accepted_bars": len(batch),
+            "quarantined_bars": 0,
+            "ignored_by_conflict_bars": 0,
+            "bars_inserted": len(batch),
+            "errors": 0,
+            "unavailable": [],
+            "timed_out": False,
+        }
+
         run_cloud_safe_ingestion()
 
         assert mock_ingest.called
