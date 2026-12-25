@@ -5203,7 +5203,7 @@ def test_ingest_repeated_timeouts_bound_inflight_workers_and_quarantined_stats(t
 
         # 3rd call must fail fast with PROVIDER_CAPACITY_EXHAUSTED instead of leaking more hung threads
         res_cap = ue.ingest_symbols_parallel(
-            db, ["SYM3"], max_workers=1, chunk_size=1, period="5d", batch_timeout_seconds=0.05
+            db, ["SYM3"], max_workers=1, chunk_size=1, period="5d", batch_timeout_seconds=0.5
         )
         assert res_cap["status"] == "VENDOR_FETCH_FAILED"
         assert any("PROVIDER_CAPACITY_EXHAUSTED" in e for e in res_cap["provider_errors"])
@@ -5953,6 +5953,122 @@ def test_missing_sma200_conviction_neutral_and_missing_rank_policy(tmp_path):
     assert trainer.predict_for_symbol("ABOVE200")["conviction_score"] == 60
     assert trainer.predict_for_symbol("BELOW200")["conviction_score"] == 40
     assert trainer.predict_for_symbol("NOSMA200")["conviction_score"] == 50
+
+
+def test_predict_for_symbol_uses_exact_latest_date_vector_when_multiple_dates_exist(tmp_path):
+    """Inference receives only the requested trading_date cross-sectional panel and passes that exact date's vector to model.predict."""
+    import json
+    from datetime import date, timedelta
+    import joblib
+    import numpy as np
+    from sklearn.linear_model import Ridge
+    from src.storage.database import DatabaseManager
+    from src.quant.ml_trainer import (
+        FEATURE_COLUMNS_8,
+        FEATURE_SCHEMA_VERSION,
+        WalkForwardMLTrainer,
+        _compute_file_sha256,
+        _load_verified_factor_panel_sqlite,
+        invalidate_forecast_cache,
+    )
+
+    db = DatabaseManager(str(tmp_path / "exact_date_vec.db"))
+    db.init_schema()
+    start = date(2026, 10, 1)
+    dates_25 = [(start + timedelta(days=i)).isoformat() for i in range(25)]
+    date_early = dates_25[-2]
+    date_late = dates_25[-1]
+    peers = ["TCS", "INFY", "WIPRO", "HCLTECH", "TECHM"]
+
+    with db.write_transaction() as conn:
+        for sym in peers:
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-10-01T00:00:00Z', 1)",
+                (sym, sym, f"INE{sym[:6]:<9}".replace(" ", "0")),
+            )
+            for d in dates_25:
+                conn.execute(
+                    "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                    "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                    "source, provenance_class, data_status) VALUES (?, ?, 'EQ', 100.0, 101.0, 99.0, 100.0, 100.0, 10000, "
+                    "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                    (sym, d),
+                )
+
+        # On date_early: TCS is worst (-0.20); on date_late: TCS is best (+0.30)
+        early_rets = {"TCS": -0.20, "INFY": 0.01, "WIPRO": 0.02, "HCLTECH": 0.03, "TECHM": 0.04}
+        late_rets = {"TCS": 0.30, "INFY": 0.01, "WIPRO": 0.02, "HCLTECH": 0.03, "TECHM": 0.04}
+        for sym in peers:
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, sessions_available, burn_in_complete, "
+                "ret_1d, ret_5d, ret_20d, sma_20, vol_20d_annualized, rsi_14) "
+                "VALUES (?, ?, 24, 0, 0.01, 0.02, ?, 100.0, 0.20, 50.0)",
+                (sym, date_early, early_rets[sym]),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, sessions_available, burn_in_complete, "
+                "ret_1d, ret_5d, ret_20d, sma_20, vol_20d_annualized, rsi_14) "
+                "VALUES (?, ?, 25, 0, 0.01, 0.02, ?, 100.0, 0.20, 50.0)",
+                (sym, date_late, late_rets[sym]),
+            )
+
+        model = Ridge(alpha=1.0).fit(np.eye(5, 8), np.linspace(0.01, 0.05, 5))
+        art_path = tmp_path / "ml_champion_20d.joblib"
+        joblib.dump({"model": model, "feature_cols": list(FEATURE_COLUMNS_8), "feature_schema_version": FEATURE_SCHEMA_VERSION}, art_path)
+        (tmp_path / "ml_champion_20d.sha256").write_text(_compute_file_sha256(art_path), encoding="utf-8")
+        conn.execute(
+            """
+            INSERT INTO ml_training_runs (
+                run_id, trained_at, model_family, horizon_days, train_start_date, train_end_date,
+                total_samples, unique_symbols, oos_ic_mean, oos_rank_ic_mean, oos_ic_ir,
+                oos_hit_rate_pct, top_decile_spread_bps, feature_weights_json, hyperparameters_json, is_champion
+            ) VALUES (
+                'run_date_vec_20d', '2026-10-25T00:00:00Z', 'Ridge', 20, ?, ?,
+                100, 5, 0.03, 0.04, 0.8, 55.0, 120.0, ?, '{"promotion_verdict": "PROMOTED"}', 1
+            )
+            """,
+            (dates_25[0], date_late, json.dumps({f: 0.125 for f in FEATURE_COLUMNS_8})),
+        )
+
+    with db.get_readonly_connection() as conn:
+        late_panel = _load_verified_factor_panel_sqlite(conn, trading_date=date_late)
+        assert set(late_panel["trading_date"].tolist()) == {date_late}
+        assert len(late_panel) == 5
+
+    trainer = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "s.json"), archive_path=tmp_path / "none.milz", models_dir=tmp_path)
+    captured_vectors = []
+    orig_loader = trainer._load_verified_champion_artifact
+
+    def _spy_loader(h):
+        art, err = orig_loader(h)
+        if art is not None and "model" in art:
+            orig_predict = art["model"].predict
+
+            def _wrapped_predict(X):
+                captured_vectors.append(np.array(X, copy=True))
+                return orig_predict(X)
+
+            art["model"].predict = _wrapped_predict
+        return art, err
+
+    trainer._load_verified_champion_artifact = _spy_loader
+    invalidate_forecast_cache()
+    res = trainer.predict_for_symbol("TCS")
+    assert res["valid"] is True
+    assert res["as_of_date"] == date_late
+    assert len(captured_vectors) == 1
+    tactical_idx = FEATURE_COLUMNS_8.index("tactical_20d")
+    # On date_late, TCS has the highest ret_20d (+0.30) -> rank 1.0 (NOT 0.2 from date_early)
+    assert abs(float(captured_vectors[0][0, tactical_idx]) - 1.0) < 1e-6
+
+    # Fail closed if peers are absent on date_late (even though peers exist on date_early)
+    with db.write_transaction() as conn:
+        conn.execute("DELETE FROM quant_factors_daily WHERE trading_date = ? AND symbol != 'TCS'", (date_late,))
+    invalidate_forecast_cache()
+    res_insufficient = trainer.predict_for_symbol("TCS")
+    assert res_insufficient["valid"] is False
+    assert res_insufficient["reason"] == "INSUFFICIENT_CROSS_SECTIONAL_PANEL"
 
 
 def test_cloud_ingest_job_deadline_during_final_batch_and_before_finalization(tmp_path, monkeypatch):

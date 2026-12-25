@@ -364,7 +364,7 @@ def _load_verified_factor_panel_sqlite(
     has_50d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=50)
     has_61d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=61)
     has_200d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=200)
-    date_clause = "AND q.trading_date <= ?" if trading_date else ""
+    date_clause = "AND q.trading_date = ?" if trading_date else ""
     params: Tuple[Any, ...] = (trading_date,) if trading_date else ()
     sql = f"""
     WITH verified_ohlcv AS (
@@ -416,8 +416,6 @@ def _load_verified_factor_panel_sqlite(
     ORDER BY q.symbol, q.trading_date ASC
     """
     df = pd.read_sql_query(sql, conn, params=params)
-    if trading_date and not df.empty:
-        df = df[df["trading_date"] == trading_date].reset_index(drop=True)
     return df
 
 
@@ -1511,7 +1509,12 @@ class WalkForwardMLTrainer:
                 if (now - ts) < FORECAST_CACHE_TTL_SECONDS:
                     return cached_res
 
-        if panel_df.empty or len(panel_df) < MIN_XS_PANEL_SIZE:
+        distinct_syms = (
+            int(panel_df.loc[panel_df["trading_date"] == trading_date, "symbol"].nunique())
+            if not panel_df.empty
+            else 0
+        )
+        if panel_df.empty or distinct_syms < MIN_XS_PANEL_SIZE:
             return {
                 "symbol": sym,
                 "as_of_date": trading_date,
@@ -1520,7 +1523,7 @@ class WalkForwardMLTrainer:
                 "valid": False,
                 "status": "UNAVAILABLE",
                 "reason": "INSUFFICIENT_CROSS_SECTIONAL_PANEL",
-                "error": f"Cross-sectional panel has {len(panel_df)} symbols (< {MIN_XS_PANEL_SIZE} required for rank parity).",
+                "error": f"Cross-sectional panel has {distinct_syms} distinct symbols on {trading_date} (< {MIN_XS_PANEL_SIZE} required for rank parity).",
                 "feature_schema_version": FEATURE_SCHEMA_VERSION,
                 "forecasts": {},
             }
@@ -1528,7 +1531,7 @@ class WalkForwardMLTrainer:
         panel_with_sent = _attach_news_sentiment_feature(panel_df, self.db)
         panel_raw = build_raw_ml_features_df(panel_with_sent)
         panel_ranked = apply_cross_sectional_rank_transform(panel_raw, FEATURE_COLUMNS_8)
-        sym_rows = panel_ranked[panel_ranked["symbol"] == sym]
+        sym_rows = panel_ranked[(panel_ranked["symbol"] == sym) & (panel_ranked["trading_date"] == trading_date)]
         if sym_rows.empty:
             return {
                 "symbol": sym,
