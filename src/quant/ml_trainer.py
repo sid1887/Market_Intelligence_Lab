@@ -113,7 +113,12 @@ def apply_cross_sectional_rank_transform(
     df: pd.DataFrame,
     feature_cols: List[str] = FEATURE_COLUMNS_8,
 ) -> pd.DataFrame:
-    """Applies cross-sectional percentile ranking in [0, 1] per trading_date."""
+    """
+    Applies cross-sectional percentile ranking in [0, 1] per trading_date.
+    Missing-value policy: NaN raw features (e.g. unavailable ret_60d or sma_200)
+    are excluded from the observed percentile ranking and assigned the neutral
+    cross-sectional median rank 0.5 (float32) identically in training and serving.
+    """
     out = df.copy()
     for feat in feature_cols:
         if "trading_date" in out.columns:
@@ -347,16 +352,33 @@ def _load_verified_factor_panel_sqlite(
     trading_date: Optional[str] = None,
 ) -> pd.DataFrame:
     """Shared SQLite panel loader enforcing identical eligible population & columns for train and serve."""
-    from src.data.price_policy import sql_verified_research_lookback_filter, sql_has_pure_official_lookback
+    from src.data.price_policy import (
+        sql_verified_research_lookback_filter,
+        sql_verified_research_filter,
+        sql_has_pure_official_lookback,
+    )
     tr_filter = sql_verified_research_lookback_filter(
         alias="o", factor_alias="q", eligibility_col="is_eligible_for_training", lookback_sessions=21
     )
+    tr_ohlcv_filter = sql_verified_research_filter(alias="o_v", eligibility_col="is_eligible_for_training")
     has_50d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=50)
     has_61d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=61)
     has_200d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=200)
     date_clause = "AND q.trading_date <= ?" if trading_date else ""
     params: Tuple[Any, ...] = (trading_date,) if trading_date else ()
     sql = f"""
+    WITH verified_ohlcv AS (
+        SELECT
+            o_v.symbol,
+            o_v.trading_date,
+            COALESCE(NULLIF(o_v.adj_close, 0), o_v.close) AS eff_adj_close,
+            LAG(COALESCE(NULLIF(o_v.adj_close, 0), o_v.close), 60) OVER (
+                PARTITION BY o_v.symbol ORDER BY o_v.trading_date ASC
+            ) AS lag_60_adj_close
+        FROM ohlcv_daily o_v
+        WHERE {tr_ohlcv_filter}
+          AND COALESCE(NULLIF(o_v.adj_close, 0), o_v.close) > 0
+    )
     SELECT
         q.symbol,
         q.trading_date,
@@ -365,7 +387,7 @@ def _load_verified_factor_panel_sqlite(
         o.low,
         o.close,
         o.volume,
-        COALESCE(o.adj_close, o.close) AS adj_close,
+        COALESCE(NULLIF(o.adj_close, 0), o.close) AS adj_close,
         o.source AS price_source,
         q.sma_20,
         CASE WHEN {has_50d_official} THEN q.sma_50 ELSE NULL END AS sma_50,
@@ -373,15 +395,15 @@ def _load_verified_factor_panel_sqlite(
         q.ret_20d AS ret_20d,
         COALESCE(q.ret_5d, 0.0) AS ret_5d,
         CASE
-            WHEN {has_61d_official} THEN (
-                (o.close / NULLIF(LAG(o.close, 60) OVER (PARTITION BY q.symbol ORDER BY q.trading_date ASC), 0)) - 1.0
-            )
+            WHEN {has_61d_official} AND vo.lag_60_adj_close IS NOT NULL AND vo.lag_60_adj_close > 0
+            THEN (vo.eff_adj_close / vo.lag_60_adj_close) - 1.0
             ELSE NULL
         END AS ret_60d,
         COALESCE(q.vol_20d_annualized / 15.87, q.volatility_annualized / 15.87) AS volatility_20d,
         q.rsi_14 AS rsi_14
     FROM quant_factors_daily q
     JOIN ohlcv_daily o ON q.symbol = o.symbol AND q.trading_date = o.trading_date
+    LEFT JOIN verified_ohlcv vo ON vo.symbol = q.symbol AND vo.trading_date = q.trading_date
     WHERE COALESCE(q.is_orphaned, 0) = 0
       AND COALESCE(q.sessions_available, 21) >= 21
       AND q.ret_20d IS NOT NULL
@@ -1591,7 +1613,11 @@ class WalkForwardMLTrainer:
         is_above_200 = (close > sma200) if sma200 is not None else None
         base_conviction = 50.0
         conviction_val = base_conviction + np.clip(float(pred_20d_bps) / 5.0, -35.0, 35.0)
-        conviction_val += 10.0 if is_above_200 else -10.0
+        if is_above_200 is True:
+            conviction_val += 10.0
+        elif is_above_200 is False:
+            conviction_val -= 10.0
+        # When is_above_200 is None (SMA200 unavailable), apply 0.0 directional adjustment.
         conviction_score = int(round(np.clip(conviction_val, 10.0, 95.0))) if valid_horizons > 0 else 0
 
         if valid_horizons == 0:

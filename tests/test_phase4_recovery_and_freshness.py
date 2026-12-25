@@ -5782,6 +5782,179 @@ def test_sql_has_pure_official_lookback_25_vs_mixed_vs_200_and_no_fabricated_raw
         assert pd.notna(f_row["trend_60d"]) and pd.notna(f_row["structural_200d"])
 
 
+def test_ret60d_uses_adjusted_ohlcv_history_with_sparse_factors_and_splits(tmp_path):
+    """ret_60d is computed over verified adj_close OHLCV history (immune to sparse factor rows and splits), identical in train & serve."""
+    from datetime import date, timedelta
+    import pandas as pd
+    from src.storage.database import DatabaseManager
+    from src.quant.ml_trainer import _load_verified_factor_panel_sqlite
+
+    db = DatabaseManager(str(tmp_path / "ret60d_ohlcv.db"))
+    db.init_schema()
+    start = date(2026, 4, 1)
+    dates_200 = [(start + timedelta(days=i)).isoformat() for i in range(200)]
+
+    with db.write_transaction() as conn:
+        for sym in ("SPARSE200", "SHORT40"):
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-04-01T00:00:00Z', 1)",
+                (sym, sym, f"INE{sym[:6]:<9}".replace(" ", "0")),
+            )
+
+        # SPARSE200: 200 official OHLCV bars with 2:1 split at index 170, but ONLY 5 sparse quant_factors_daily rows
+        for i, d in enumerate(dates_200):
+            adj_c = 500.0 + i * 0.5
+            raw_c = adj_c * 2.0 if i < 170 else adj_c
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('SPARSE200', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, raw_c, raw_c + 1, raw_c - 1, raw_c, adj_c),
+            )
+            if i in (10, 50, 100, 150, 199):
+                conn.execute(
+                    "INSERT INTO quant_factors_daily (symbol, trading_date, sessions_available, burn_in_complete, "
+                    "ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, vol_20d_annualized, rsi_14) "
+                    "VALUES ('SPARSE200', ?, ?, ?, 0.01, 0.03, 0.10, ?, ?, ?, 0.20, 55.0)",
+                    (d, i + 1, 1 if i + 1 >= 200 else 0, adj_c, adj_c, adj_c),
+                )
+
+        # SHORT40: only 40 official OHLCV bars -> ret_60d MUST be NaN
+        for i, d in enumerate(dates_200[-40:]):
+            px = 100.0 + i
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('SHORT40', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, px, px + 1, px - 1, px, px),
+            )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, sessions_available, burn_in_complete, "
+            "ret_1d, ret_5d, ret_20d, sma_20, vol_20d_annualized, rsi_14) "
+            "VALUES ('SHORT40', ?, 40, 0, 0.01, 0.03, 0.10, 130.0, 0.20, 55.0)",
+            (dates_200[-1],),
+        )
+
+    expected_ret60 = (500.0 + 199 * 0.5) / (500.0 + (199 - 60) * 0.5) - 1.0
+    with db.get_readonly_connection() as conn:
+        train_df = _load_verified_factor_panel_sqlite(conn)
+        serve_df = _load_verified_factor_panel_sqlite(conn, trading_date=dates_200[-1])
+
+    tr_sp = train_df[(train_df["symbol"] == "SPARSE200") & (train_df["trading_date"] == dates_200[-1])].iloc[0]
+    sv_sp = serve_df[(serve_df["symbol"] == "SPARSE200") & (serve_df["trading_date"] == dates_200[-1])].iloc[0]
+    assert abs(float(tr_sp["ret_60d"]) - expected_ret60) < 1e-9
+    assert abs(float(sv_sp["ret_60d"]) - expected_ret60) < 1e-9
+
+    tr_sh = train_df[(train_df["symbol"] == "SHORT40") & (train_df["trading_date"] == dates_200[-1])].iloc[0]
+    sv_sh = serve_df[(serve_df["symbol"] == "SHORT40") & (serve_df["trading_date"] == dates_200[-1])].iloc[0]
+    assert pd.isna(tr_sh["ret_60d"]) and pd.isna(sv_sh["ret_60d"])
+
+
+def test_missing_sma200_conviction_neutral_and_missing_rank_policy(tmp_path):
+    """Unavailable SMA200 contributes 0 directional adjustment (not -10), and missing ranks map to 0.5."""
+    import json
+    from datetime import date, timedelta
+    import joblib
+    import numpy as np
+    import pandas as pd
+    from sklearn.linear_model import Ridge
+    from src.storage.database import DatabaseManager
+    from src.quant.ml_trainer import (
+        FEATURE_COLUMNS_8,
+        FEATURE_SCHEMA_VERSION,
+        WalkForwardMLTrainer,
+        _compute_file_sha256,
+        apply_cross_sectional_rank_transform,
+        invalidate_forecast_cache,
+    )
+
+    # 1. Explicit missing-rank policy test: NaN -> 0.5 float32
+    rank_in = pd.DataFrame([
+        {"trading_date": "2026-11-20", **{f: (np.nan if f == "structural_200d" else 0.1) for f in FEATURE_COLUMNS_8}},
+        {"trading_date": "2026-11-20", **{f: (0.2 if f == "structural_200d" else 0.2) for f in FEATURE_COLUMNS_8}},
+        {"trading_date": "2026-11-20", **{f: (0.4 if f == "structural_200d" else 0.3) for f in FEATURE_COLUMNS_8}},
+    ])
+    ranked = apply_cross_sectional_rank_transform(rank_in, FEATURE_COLUMNS_8)
+    assert ranked.iloc[0]["structural_200d"] == np.float32(0.5)
+    assert abs(float(ranked.iloc[1]["structural_200d"]) - 0.5) < 1e-6
+    assert abs(float(ranked.iloc[2]["structural_200d"]) - 1.0) < 1e-6
+
+    # 2. Conviction check: Above SMA200 (+10 -> 60), Below SMA200 (-10 -> 40), Unavailable SMA200 (0 -> 50)
+    db = DatabaseManager(str(tmp_path / "sma200_conv.db"))
+    db.init_schema()
+    start = date(2026, 4, 1)
+    dates_200 = [(start + timedelta(days=i)).isoformat() for i in range(200)]
+    target_date = dates_200[-1]
+
+    with db.write_transaction() as conn:
+        for sym in ("ABOVE200", "BELOW200", "NOSMA200", "PEER1", "PEER2"):
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-04-01T00:00:00Z', 1)",
+                (sym, sym, f"INE{sym[:6]:<9}".replace(" ", "0")),
+            )
+
+        for sym in ("ABOVE200", "BELOW200", "PEER1", "PEER2"):
+            for d in dates_200:
+                conn.execute(
+                    "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                    "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                    "source, provenance_class, data_status) VALUES (?, ?, 'EQ', 100.0, 101.0, 99.0, 100.0, 100.0, 10000, "
+                    "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                    (sym, d),
+                )
+        for d in dates_200[-25:]:
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('NOSMA200', ?, 'EQ', 100.0, 101.0, 99.0, 100.0, 100.0, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d,),
+            )
+
+        for sym, sma200_val, sess in [
+            ("ABOVE200", 90.0, 200),
+            ("BELOW200", 110.0, 200),
+            ("NOSMA200", 95.0, 25),
+            ("PEER1", 100.0, 200),
+            ("PEER2", 100.0, 200),
+        ]:
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, sessions_available, burn_in_complete, "
+                "ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, vol_20d_annualized, rsi_14) "
+                "VALUES (?, ?, ?, ?, 0.0, 0.0, 0.0, 100.0, 100.0, ?, 0.20, 50.0)",
+                (sym, target_date, sess, 1 if sess >= 200 else 0, sma200_val),
+            )
+
+        # Constant-zero target Ridge model so pred_20d_bps == 0.0 for all 3 symbols
+        model = Ridge(alpha=1.0).fit(np.zeros((5, 8)), np.zeros(5))
+        art_path = tmp_path / "ml_champion_20d.joblib"
+        joblib.dump({"model": model, "feature_cols": list(FEATURE_COLUMNS_8), "feature_schema_version": FEATURE_SCHEMA_VERSION}, art_path)
+        (tmp_path / "ml_champion_20d.sha256").write_text(_compute_file_sha256(art_path), encoding="utf-8")
+        conn.execute(
+            """
+            INSERT INTO ml_training_runs (
+                run_id, trained_at, model_family, horizon_days, train_start_date, train_end_date,
+                total_samples, unique_symbols, oos_ic_mean, oos_rank_ic_mean, oos_ic_ir,
+                oos_hit_rate_pct, top_decile_spread_bps, feature_weights_json, hyperparameters_json, is_champion
+            ) VALUES (
+                'run_conv_20d', '2026-11-20T00:00:00Z', 'Ridge', 20, ?, ?,
+                100, 5, 0.03, 0.04, 0.8, 55.0, 120.0, ?, '{"promotion_verdict": "PROMOTED"}', 1
+            )
+            """,
+            (dates_200[0], target_date, json.dumps({f: 0.125 for f in FEATURE_COLUMNS_8})),
+        )
+
+    invalidate_forecast_cache()
+    trainer = WalkForwardMLTrainer(db, summary_path=str(tmp_path / "s.json"), archive_path=tmp_path / "none.milz", models_dir=tmp_path)
+    assert trainer.predict_for_symbol("ABOVE200")["conviction_score"] == 60
+    assert trainer.predict_for_symbol("BELOW200")["conviction_score"] == 40
+    assert trainer.predict_for_symbol("NOSMA200")["conviction_score"] == 50
+
+
 def test_cloud_ingest_job_deadline_during_final_batch_and_before_finalization(tmp_path, monkeypatch):
     """Job deadline expiry during final batch or before finalization never returns completed or data_ready=True."""
     import src.api.utils as api_utils
