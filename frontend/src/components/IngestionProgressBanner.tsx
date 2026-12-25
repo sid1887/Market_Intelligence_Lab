@@ -37,6 +37,7 @@ export default function IngestionProgressBanner({
           data.status === "dispatched" ||
           data.stage === "DISPATCH_ACCEPTED" ||
           data.stage === "DISPATCHED_TO_GITHUB_ACTIONS";
+        const isProvisionalVendorSync = !isDispatchOnly && data.exchange_official_ready !== true;
         setLiveBatchJob({
           job_id: "cloud-ingest",
           status: "SUCCEEDED",
@@ -48,7 +49,9 @@ export default function IngestionProgressBanner({
             data.message ||
             (isDispatchOnly
               ? "Workflow dispatch accepted (async execution pending)."
-              : "Cloud market ingestion completed successfully."),
+              : isProvisionalVendorSync
+              ? "Provisional vendor sync completed (exchange-official EOD pending)."
+              : "Exchange-official market ingestion completed."),
         });
         setTimeout(() => setLiveBatchJob(null), 6000);
       } else if (data.status === "partial" || data.status === "incomplete") {

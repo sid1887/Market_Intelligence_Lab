@@ -23,6 +23,7 @@ export default function IngestStatusButton({
   const [status, setStatus] = useState<IngestLifecycleStatus>("idle");
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [statusStage, setStatusStage] = useState<string>("");
+  const [exchangeOfficialReady, setExchangeOfficialReady] = useState<boolean>(false);
   const [progress, setProgress] = useState(0);
   const [total, setTotal] = useState(0);
   const [currentBatch, setCurrentBatch] = useState(0);
@@ -43,6 +44,7 @@ export default function IngestStatusButton({
       setStatus(data.status);
       setStatusMessage(data.message || "");
       setStatusStage(data.stage || "");
+      setExchangeOfficialReady(Boolean(data.exchange_official_ready));
       setProgress(data.progress ?? data.total ?? 0);
       setTotal(data.total ?? 0);
       stopPolling();
@@ -59,6 +61,7 @@ export default function IngestStatusButton({
         setStatus("idle");
         setStatusMessage("");
         setStatusStage("");
+        setExchangeOfficialReady(false);
       }, 6000);
     },
     [stopPolling]
@@ -141,6 +144,8 @@ export default function IngestStatusButton({
     status === "dispatched" ||
     (status === "completed" &&
       (statusStage === "DISPATCH_ACCEPTED" || statusStage === "DISPATCHED_TO_GITHUB_ACTIONS"));
+  const isProvisionalVendorSync =
+    status === "completed" && !isDispatchedOnly && !exchangeOfficialReady;
 
   const resolvedTitle = isRunning
     ? `Syncing ${progress}/${total || 35} (Batch ${currentBatch}/${totalBatches || 4})`
@@ -149,7 +154,9 @@ export default function IngestStatusButton({
     : status === "completed"
     ? isDispatchedOnly
       ? "Workflow Dispatch Accepted (Async)"
-      : "Cloud DB Synced"
+      : isProvisionalVendorSync
+      ? "Provisional Vendor Sync Completed (Exchange-Official EOD Pending)"
+      : "Exchange-Official Cloud DB Synced"
     : "Execute Universal Dynamic Ingestion";
 
   if (compact) {
@@ -252,7 +259,7 @@ export default function IngestStatusButton({
       ) : status === "completed" ? (
         <>
           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-          <span>Cloud DB Synced</span>
+          <span>{isProvisionalVendorSync ? "Vendor Synced (Provisional)" : "Cloud DB Synced"}</span>
         </>
       ) : status === "partial" ? (
         <>

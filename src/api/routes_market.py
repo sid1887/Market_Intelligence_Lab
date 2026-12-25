@@ -1788,8 +1788,16 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
         sys.stdout.flush()
 
         from src.data.universe_expander import ingest_symbols_parallel
+        from src.data.price_policy import sql_verified_live_analytics_filter
+
+        def _remaining_job_seconds() -> float:
+            return max(0.0, job_timeout_sec - (time.monotonic() - t0_mono))
+
+        def _deadline_exceeded() -> bool:
+            return (time.monotonic() - t0_mono) >= job_timeout_sec
+
         for b_idx in range(total_batches):
-            if (time.monotonic() - t0_mono) >= job_timeout_sec:
+            if _deadline_exceeded():
                 logger.warning(f"[CLOUD-INGEST] Overall job deadline ({job_timeout_sec}s) reached before batch {b_idx + 1}. Halting.")
                 job_timed_out = True
                 break
@@ -1820,13 +1828,14 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             sys.stdout.flush()
 
             try:
+                effective_batch_timeout = min(batch_timeout_sec, max(0.05, _remaining_job_seconds()))
                 batch_res = ingest_symbols_parallel(
                     manager.db,
                     chunk,
                     max_workers=2,
                     chunk_size=len(chunk),
                     period="5d",
-                    batch_timeout_seconds=batch_timeout_sec,
+                    batch_timeout_seconds=effective_batch_timeout,
                 )
                 if isinstance(batch_res, dict):
                     all_provider_errors.extend(batch_res.get("provider_errors") or [])
@@ -1871,72 +1880,115 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                 "message": f"Batch {batches_completed}/{total_batches} • Synced {done_count}/{total_symbols} equities ({last_processed_symbol})..."
             })
             gc.collect()
+            if _deadline_exceeded():
+                logger.warning(f"[CLOUD-INGEST] Overall job deadline ({job_timeout_sec}s) reached after batch {batches_completed}/{total_batches}. Halting.")
+                job_timed_out = True
+                break
 
-        # Fast SQL/Pandas calculation over last 250 bars of updated symbols
-        _CLOUD_INGEST_STATUS["stage"] = "FACTOR_REFRESH"
-        _CLOUD_INGEST_STATUS["message"] = "Calculating technical factors and 20D returns..."
-        logger.info("[CLOUD-INGEST] Vectorized refresh of 20D returns & SMAs in quant_factors_daily...")
-        sys.stdout.flush()
+        if not job_timed_out and not rss_halted and _deadline_exceeded():
+            job_timed_out = True
 
-        try:
-            with manager.db.get_connection() as conn:
-                df = pd.read_sql_query("""
-                    SELECT symbol, trading_date, close
-                    FROM ohlcv_daily
-                    WHERE series = 'EQ' AND trading_date >= (SELECT date(MAX(trading_date), '-400 days') FROM ohlcv_daily)
-                    ORDER BY symbol, trading_date ASC
-                """, conn)
-
-            factor_updates = []
-            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            for sym, group in df.groupby("symbol"):
-                if len(group) < 2:
-                    continue
-                group = group.tail(250)
-                closes = group["close"].values
-                dates = group["trading_date"].values
-                ret_1d = (closes[-1] / closes[-2] - 1.0) if len(closes) >= 2 else 0.0
-                ret_5d = (closes[-1] / closes[-6] - 1.0) if len(closes) >= 6 else None
-                ret_20d = (closes[-1] / closes[-21] - 1.0) if len(closes) >= 21 else (ret_5d * 4.0 if ret_5d is not None else 0.0)
-                sma_20 = float(closes[-20:].mean()) if len(closes) >= 20 else None
-                sma_50 = float(closes[-50:].mean()) if len(closes) >= 50 else None
-                sma_200 = float(closes[-200:].mean()) if len(closes) >= 200 else None
-                factor_updates.append((sym, str(dates[-1]), ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, now_iso))
-
-            if factor_updates:
-                with manager.db.write_transaction() as conn:
-                    conn.executemany("""
-                        INSERT INTO quant_factors_daily (
-                            symbol, trading_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(symbol, trading_date) DO UPDATE SET
-                            ret_1d=excluded.ret_1d,
-                            ret_5d=excluded.ret_5d,
-                            ret_20d=excluded.ret_20d,
-                            sma_20=excluded.sma_20,
-                            sma_50=excluded.sma_50,
-                            sma_200=excluded.sma_200,
-                            updated_at=excluded.updated_at
-                    """, factor_updates)
-                logger.info(f"[CLOUD-INGEST] Fast vectorized factors refreshed for {len(factor_updates)} symbols.")
-                sys.stdout.flush()
-        except Exception as fe:
-            factor_refresh_error = str(fe)[:200]
-            logger.warning(f"[CLOUD-INGEST] Fast factor calculation error: {fe}")
+        # Fast SQL/Pandas calculation over last 250 verified bars (never interrupt an active SQLite write transaction)
+        if job_timed_out or rss_halted:
+            logger.warning("[CLOUD-INGEST] Skipping factor refresh because job halted early (timeout/RSS).")
+            sys.stdout.flush()
+        else:
+            _CLOUD_INGEST_STATUS["stage"] = "FACTOR_REFRESH"
+            _CLOUD_INGEST_STATUS["message"] = "Calculating technical factors and 20D returns..."
+            logger.info("[CLOUD-INGEST] Vectorized refresh of 20D returns & SMAs in quant_factors_daily...")
             sys.stdout.flush()
 
-        # Invalidate in-memory screener cache
+            try:
+                verified_filter = sql_verified_live_analytics_filter()
+                with manager.db.get_connection() as conn:
+                    df = pd.read_sql_query(f"""
+                        SELECT symbol, trading_date, COALESCE(NULLIF(adj_close, 0), close) AS effective_close
+                        FROM ohlcv_daily
+                        WHERE {verified_filter}
+                          AND COALESCE(NULLIF(adj_close, 0), close) > 0
+                          AND trading_date >= (
+                              SELECT date(MAX(trading_date), '-400 days')
+                              FROM ohlcv_daily
+                              WHERE {verified_filter}
+                          )
+                        ORDER BY symbol, trading_date ASC
+                    """, conn)
+
+                factor_updates = []
+                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                for sym, group in df.groupby("symbol"):
+                    group = group.dropna(subset=["effective_close"])
+                    group = group[group["effective_close"] > 0]
+                    if len(group) < 2:
+                        continue
+                    group = group.tail(250)
+                    closes = group["effective_close"].astype(float).values
+                    dates = group["trading_date"].values
+                    ret_1d = float(closes[-1] / closes[-2] - 1.0)
+                    ret_5d = float(closes[-1] / closes[-6] - 1.0) if len(closes) >= 6 else None
+                    ret_20d = float(closes[-1] / closes[-21] - 1.0) if len(closes) >= 21 else None
+                    sma_20 = float(closes[-20:].mean()) if len(closes) >= 20 else None
+                    sma_50 = float(closes[-50:].mean()) if len(closes) >= 50 else None
+                    sma_200 = float(closes[-200:].mean()) if len(closes) >= 200 else None
+                    factor_updates.append((sym, str(dates[-1]), ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, now_iso))
+
+                if _deadline_exceeded():
+                    logger.warning(f"[CLOUD-INGEST] Job deadline ({job_timeout_sec}s) reached before factor persistence; skipping write transaction.")
+                    job_timed_out = True
+                elif factor_updates:
+                    with manager.db.write_transaction() as conn:
+                        conn.executemany("""
+                            INSERT INTO quant_factors_daily (
+                                symbol, trading_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(symbol, trading_date) DO UPDATE SET
+                                ret_1d=excluded.ret_1d,
+                                ret_5d=excluded.ret_5d,
+                                ret_20d=excluded.ret_20d,
+                                sma_20=excluded.sma_20,
+                                sma_50=excluded.sma_50,
+                                sma_200=excluded.sma_200,
+                                updated_at=excluded.updated_at
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM ohlcv_daily o
+                                WHERE o.symbol = excluded.symbol
+                                  AND o.trading_date = excluded.trading_date
+                                  AND COALESCE(o.provenance_class, '') = 'EXCHANGE_OFFICIAL'
+                                  AND quant_factors_daily.ret_20d IS NOT NULL
+                                  AND quant_factors_daily.vol_20d_annualized IS NOT NULL
+                            )
+                        """, factor_updates)
+                    logger.info(f"[CLOUD-INGEST] Fast vectorized factors refreshed for {len(factor_updates)} symbols.")
+                    sys.stdout.flush()
+                    if _deadline_exceeded():
+                        logger.warning(f"[CLOUD-INGEST] Job deadline ({job_timeout_sec}s) exceeded after factor write transaction committed.")
+                        job_timed_out = True
+            except Exception as fe:
+                factor_refresh_error = str(fe)[:200]
+                logger.warning(f"[CLOUD-INGEST] Fast factor calculation error: {fe}")
+                sys.stdout.flush()
+
+        # Invalidate in-memory screener cache (O(1) safe cleanup even if job timed out)
         try:
             from src.api.main import invalidate_screener_cache
             invalidate_screener_cache()
         except Exception:
             pass
-            
+
+        if not job_timed_out and not rss_halted and _deadline_exceeded():
+            job_timed_out = True
+
         # Scan for real-time catalysts and dispatch burst-capped push (max 2 individual + 1 digest)
-        try:
-            catalyst_engine.run_intraday_scan(max_push_alerts=2)
-        except Exception as e:
-            logger.warning(f"Catalyst scan post-ingest error: {e}")
+        if job_timed_out or rss_halted:
+            logger.warning("[CLOUD-INGEST] Skipping post-ingest catalyst scan because job halted early (timeout/RSS).")
+        else:
+            try:
+                catalyst_engine.run_intraday_scan(max_push_alerts=2)
+            except Exception as e:
+                logger.warning(f"Catalyst scan post-ingest error: {e}")
+            if _deadline_exceeded():
+                logger.warning(f"[CLOUD-INGEST] Job deadline ({job_timeout_sec}s) exceeded during post-ingest catalyst scan.")
+                job_timed_out = True
             
         elapsed = round(time.monotonic() - t0_mono, 1)
         unique_unavailable = sorted(set(all_unavailable))
@@ -1967,7 +2019,7 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
         else:
             final_status = "completed"
             final_stage = "COMPLETED"
-            final_msg = f"Market ingestion completed successfully in {elapsed}s."
+            final_msg = f"Provisional vendor sync completed in {elapsed}s (exchange-official EOD pending)."
 
         data_ready = bool(
             total_symbols > 0
@@ -1999,7 +2051,9 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             "rss_halted": rss_halted,
             "job_timed_out": job_timed_out,
             "data_ready": data_ready,
+            "vendor_sync_ready": data_ready,
             "exchange_official_ready": False,
+            "readiness_scope": "PROVISIONAL_VENDOR_SYNC" if data_ready else "NOT_READY",
             "ml_promoted": False,
             "dispatch_attempted": dispatch_attempted,
             "dispatch_accepted": False if dispatch_attempted else None,
@@ -2044,6 +2098,9 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             "bars_inserted": bars_inserted_total,
             "rss_halted": rss_halted,
             "data_ready": False,
+            "vendor_sync_ready": False,
+            "exchange_official_ready": False,
+            "readiness_scope": "NOT_READY",
             "ml_promoted": False,
             "factor_refresh_error": factor_refresh_error,
             "provider_errors": all_provider_errors[:25],

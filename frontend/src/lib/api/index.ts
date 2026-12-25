@@ -907,6 +907,9 @@ export interface IngestStatusResponse {
   bars_inserted?: number;
   rss_halted?: boolean;
   data_ready?: boolean;
+  vendor_sync_ready?: boolean;
+  exchange_official_ready?: boolean;
+  readiness_scope?: string;
   ml_promoted?: boolean;
   workflow?: string;
   workflow_purpose?: string;

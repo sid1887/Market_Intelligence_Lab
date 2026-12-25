@@ -1002,6 +1002,13 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
         expectedLabel: /Queued/i,
         message: "EOD workflow cloud_eod_sync.yml dispatch accepted by GitHub Actions.",
       },
+      {
+        status: "completed",
+        stage: "COMPLETED",
+        exchange_official_ready: false,
+        expectedLabel: /Vendor Synced \(Provisional\)/i,
+        message: "Provisional vendor sync completed in 1.2s (exchange-official EOD pending).",
+      },
     ];
 
     for (const tc of terminalCases) {
@@ -1050,6 +1057,7 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
             total: 35,
             persisted_count: 10,
             bars_inserted: tc.status === "failed" ? 0 : 10,
+            exchange_official_ready: (tc as { exchange_official_ready?: boolean }).exchange_official_ready ?? false,
             elapsed_sec: 16.5,
             message: tc.message,
           }),

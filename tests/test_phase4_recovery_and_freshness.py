@@ -5253,3 +5253,254 @@ def test_ingest_repeated_timeouts_bound_inflight_workers_and_quarantined_stats(t
     assert res_quar["quarantined_bars"] == 1
     assert res_quar["persisted_symbols"] == 0
     assert res_quar["status"] == "VENDOR_FETCH_FAILED"
+
+
+def test_cloud_ingest_factor_refresh_truth_short_history_splits_provisional_and_verified_preservation(tmp_path, monkeypatch):
+    """Factor refresh in run_cloud_safe_ingestion uses verified/adj_close prices, never fabricates ret_20d, and preserves verified factors."""
+    from datetime import date, timedelta
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
+    from src.storage.database import DatabaseManager
+    from src.data.price_policy import sql_verified_research_filter
+
+    db_file = str(tmp_path / "factor_truth.db")
+    db = DatabaseManager(db_file)
+    db.init_schema()
+
+    start = date(2026, 11, 1)
+    dates_25 = [(start + timedelta(days=i)).isoformat() for i in range(25)]
+
+    with db.write_transaction() as conn:
+        for sym in ("SHORT20", "SPLITCO", "PROVCO", "VERIFIEDCO", "SYNTHCO"):
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-11-01T00:00:00Z', 1)",
+                (sym, sym, f"INE{sym[:6]:<9}".replace(" ", "0")),
+            )
+
+        # 1. SHORT20: only 8 bars (ret_5d valid, ret_20d MUST be None, NOT ret_5d*4 or 0.0)
+        for i, d in enumerate(dates_25[-8:]):
+            px = 100.0 + i * 2.0
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('SHORT20', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, px, px + 1, px - 1, px, px),
+            )
+
+        # 2. SPLITCO: 25 bars with 2:1 split at index 15 (raw close drops 1000 -> 500, adj_close stays continuous at 500 -> ret_20d == 0.0)
+        for i, d in enumerate(dates_25):
+            raw_c = 1000.0 if i < 15 else 500.0
+            adj_c = 500.0
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('SPLITCO', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, raw_c, raw_c + 1, raw_c - 1, raw_c, adj_c),
+            )
+
+        # 3. PROVCO: 25 provisional vendor bars (excluded from sql_verified_research_filter)
+        for i, d in enumerate(dates_25):
+            px = 200.0 + i
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('PROVCO', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 0, 0, 'yfinance', 'VENDOR_OBSERVED', 'provisional_vendor')",
+                (d, px, px + 1, px - 1, px, px),
+            )
+
+        # 4. VERIFIEDCO: 25 EXCHANGE_OFFICIAL bars + pre-existing full verified factor row on latest date
+        for i, d in enumerate(dates_25):
+            px = 300.0 + i
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('VERIFIEDCO', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, px, px + 1, px - 1, px, px),
+            )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, ret_1d, ret_5d, ret_20d, vol_20d_annualized, updated_at) "
+            "VALUES ('VERIFIEDCO', ?, 0.1234, 0.2345, 0.3456, 0.22, '2026-11-25T00:00:00Z')",
+            (dates_25[-1],),
+        )
+
+        # 5. SYNTHCO: synthetic/quarantined rows must never enter quant_factors_daily
+        for i, d in enumerate(dates_25):
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('SYNTHCO', ?, 'EQ', 100, 101, 99, 100, 100, 1000, "
+                "'RAW_EXCHANGE', 1, 0, 0, 0, 'SYNTHETIC', 'SYNTHETIC', 'QUARANTINED')",
+                (d,),
+            )
+
+    def _mock_ingest(conn, batch, **kwargs):
+        return {
+            "attempted_symbols": len(batch),
+            "fetched_symbols": len(batch),
+            "persisted_symbols": len(batch),
+            "accepted_bars": len(batch),
+            "quarantined_bars": 0,
+            "ignored_by_conflict_bars": 0,
+            "bars_inserted": len(batch),
+            "errors": 0,
+            "unavailable_symbols": [],
+            "provider_errors": [],
+            "timed_out": False,
+        }
+
+    with monkeypatch.context() as m:
+        m.setattr(api_utils, "DATABASE_PATH", db_file)
+        m.setattr(routes_market, "DATABASE_PATH", db_file)
+        m.setattr("src.data.universe_expander.ingest_symbols_parallel", _mock_ingest)
+        m.setattr("src.tasks.catalyst_engine.catalyst_engine.run_intraday_scan", lambda **kw: None)
+        m.setattr("src.api.main.invalidate_screener_cache", lambda: None)
+        routes_market.run_cloud_safe_ingestion()
+
+    with db.get_readonly_connection() as conn:
+        short_row = conn.execute(
+            "SELECT ret_1d, ret_5d, ret_20d, sma_20 FROM quant_factors_daily WHERE symbol = 'SHORT20' ORDER BY trading_date DESC LIMIT 1"
+        ).fetchone()
+        assert short_row is not None
+        assert short_row[0] is not None and short_row[1] is not None
+        assert short_row[2] is None  # Never ret_5d * 4.0 or 0.0
+        assert short_row[3] is None  # < 20 bars
+
+        split_row = conn.execute(
+            "SELECT ret_20d FROM quant_factors_daily WHERE symbol = 'SPLITCO' ORDER BY trading_date DESC LIMIT 1"
+        ).fetchone()
+        assert split_row is not None
+        assert abs(split_row[0]) < 1e-9  # Split-adjusted continuity (not -0.50)
+
+        verified_row = conn.execute(
+            "SELECT ret_1d, ret_20d, vol_20d_annualized FROM quant_factors_daily WHERE symbol = 'VERIFIEDCO' AND trading_date = ?",
+            (dates_25[-1],),
+        ).fetchone()
+        assert tuple(verified_row) == (0.1234, 0.3456, 0.22)  # Preserved untouched
+
+        synth_cnt = conn.execute("SELECT COUNT(*) FROM quant_factors_daily WHERE symbol = 'SYNTHCO'").fetchone()[0]
+        assert synth_cnt == 0
+
+        # Provisional vendor rows remain excluded from verified research / trusted provenance
+        prov_research_cnt = conn.execute(
+            f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'PROVCO' AND {sql_verified_research_filter()}"
+        ).fetchone()[0]
+        assert prov_research_cnt == 0
+
+    assert routes_market._CLOUD_INGEST_STATUS["exchange_official_ready"] is False
+    assert routes_market._CLOUD_INGEST_STATUS["readiness_scope"] == "PROVISIONAL_VENDOR_SYNC"
+
+
+def test_cloud_ingest_job_deadline_during_final_batch_and_before_finalization(tmp_path, monkeypatch):
+    """Job deadline expiry during final batch or before finalization never returns completed or data_ready=True."""
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
+    from src.storage.database import DatabaseManager
+
+    db_file = str(tmp_path / "deadline_test.db")
+    db = DatabaseManager(db_file)
+    db.init_schema()
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+            "VALUES ('ITC', 'ITC', 'INE154A01025', 'FMCG', 'FMCG', 'FMCG', '2026-11-01T00:00:00Z', 1)"
+        )
+
+    # Case A: Deadline expires while executing the final (only) batch
+    clock = {"t": 100.0}
+
+    def _fake_mono():
+        return clock["t"]
+
+    def _slow_final_batch(conn, batch, **kwargs):
+        clock["t"] += 200.0  # Exceeds 180s deadline during final batch
+        return {
+            "attempted_symbols": len(batch),
+            "fetched_symbols": len(batch),
+            "persisted_symbols": len(batch),
+            "accepted_bars": len(batch),
+            "quarantined_bars": 0,
+            "ignored_by_conflict_bars": 0,
+            "bars_inserted": len(batch),
+            "provider_errors": [],
+            "unavailable_symbols": [],
+            "timed_out": False,
+        }
+
+    catalyst_calls = {"n": 0}
+    with monkeypatch.context() as m:
+        m.setenv("MIL_INGEST_JOB_TIMEOUT_SECONDS", "180")
+        m.setattr(api_utils, "DATABASE_PATH", db_file)
+        m.setattr(routes_market, "DATABASE_PATH", db_file)
+        m.setattr(routes_market.time, "monotonic", _fake_mono)
+        m.setattr("src.data.universe_expander.ingest_symbols_parallel", _slow_final_batch)
+        m.setattr("src.tasks.catalyst_engine.catalyst_engine.run_intraday_scan", lambda **kw: catalyst_calls.__setitem__("n", catalyst_calls["n"] + 1))
+        m.setattr("src.api.main.invalidate_screener_cache", lambda: None)
+        routes_market.run_cloud_safe_ingestion()
+
+    assert routes_market._CLOUD_INGEST_STATUS["status"] == "incomplete"
+    assert routes_market._CLOUD_INGEST_STATUS["stage"] == "JOB_TIMEOUT"
+    assert routes_market._CLOUD_INGEST_STATUS["job_timed_out"] is True
+    assert routes_market._CLOUD_INGEST_STATUS["data_ready"] is False
+    assert routes_market._CLOUD_INGEST_STATUS["exchange_official_ready"] is False
+    assert catalyst_calls["n"] == 0
+
+    # Case B: Batch finishes within deadline, but deadline expires right before catalyst scan / finalization
+    clock["t"] = 100.0
+    def _fast_batch(conn, batch, **kwargs):
+        return {
+            "attempted_symbols": len(batch),
+            "fetched_symbols": len(batch),
+            "persisted_symbols": len(batch),
+            "accepted_bars": len(batch),
+            "quarantined_bars": 0,
+            "ignored_by_conflict_bars": 0,
+            "bars_inserted": len(batch),
+            "provider_errors": [],
+            "unavailable_symbols": [],
+            "timed_out": False,
+        }
+
+    def _advance_clock_on_cache_inv():
+        clock["t"] += 200.0  # Expires right before catalyst scan / finalization
+
+    with monkeypatch.context() as m:
+        m.setenv("MIL_INGEST_JOB_TIMEOUT_SECONDS", "180")
+        m.setattr(api_utils, "DATABASE_PATH", db_file)
+        m.setattr(routes_market, "DATABASE_PATH", db_file)
+        m.setattr(routes_market.time, "monotonic", _fake_mono)
+        m.setattr("src.data.universe_expander.ingest_symbols_parallel", _fast_batch)
+        m.setattr("src.tasks.catalyst_engine.catalyst_engine.run_intraday_scan", lambda **kw: catalyst_calls.__setitem__("n", catalyst_calls["n"] + 1))
+        m.setattr("src.api.main.invalidate_screener_cache", _advance_clock_on_cache_inv)
+        routes_market.run_cloud_safe_ingestion()
+
+    assert routes_market._CLOUD_INGEST_STATUS["status"] == "incomplete"
+    assert routes_market._CLOUD_INGEST_STATUS["stage"] == "JOB_TIMEOUT"
+    assert routes_market._CLOUD_INGEST_STATUS["data_ready"] is False
+    assert catalyst_calls["n"] == 0
+
+
+def test_ingest_cloud_concurrency_bounds_internal_yf_threads_and_exhausted_state(tmp_path, monkeypatch):
+    """Bounded-timeout / cloud ingestion disables yfinance internal threads=True fan-out."""
+    import pandas as pd
+    from src.storage.database import DatabaseManager
+    import src.data.universe_expander as ue
+
+    db = DatabaseManager(str(tmp_path / "yf_threads.db"))
+    seen_threads = []
+
+    def _mock_yf(*args, **kwargs):
+        seen_threads.append(kwargs.get("threads"))
+        idx = pd.to_datetime(["2026-12-11"])
+        cols = pd.MultiIndex.from_tuples([("ITC.NS", "Open"), ("ITC.NS", "High"), ("ITC.NS", "Low"), ("ITC.NS", "Close"), ("ITC.NS", "Volume")])
+        return pd.DataFrame([[450.0, 455.0, 448.0, 454.0, 10000]], index=idx, columns=cols)
+
+    monkeypatch.setattr("src.data.universe_expander.yf.download", _mock_yf)
+    res = ue.ingest_symbols_parallel(db, ["ITC"], max_workers=2, chunk_size=1, period="5d", batch_timeout_seconds=5.0)
+    assert res["status"] == "SUCCESS"
+    assert res["yf_internal_threads"] is False
+    assert seen_threads == [False]

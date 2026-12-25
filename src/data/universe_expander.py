@@ -335,21 +335,29 @@ def ingest_symbols_parallel(
     period: str = "5d",
     start_date: Optional[str] = None,
     batch_timeout_seconds: Optional[float] = None,
+    internal_threads: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Multi-Threaded Concurrent EOD Ingestion Engine (Milestone B6 / P0).
-    Downloads multi-ticker OHLCV frames via yfinance.download(tickers=chunk, threads=True, group_by='ticker')
-    in parallel across worker threads, maps ticker aliases, skips blacklisted symbols,
+    Downloads multi-ticker OHLCV frames via yfinance.download(tickers=chunk, threads=..., group_by='ticker')
+    in parallel across bounded worker slots, maps ticker aliases, skips blacklisted symbols,
     and commits valid records in a single bulk transaction using SQLite WAL mode.
     Enforces optional batch_timeout_seconds so timed-out vendor calls cannot write later.
+    In cloud or bounded-timeout mode, disables yfinance internal thread fan-out (threads=False)
+    so total provider concurrency stays strictly within MAX_OUTSTANDING_PROVIDER_WORKERS.
     """
     import threading
     from concurrent.futures import wait
 
     t0 = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
-    if os.getenv("RENDER", "").lower() in ("true", "1") or os.getenv("CLOUD_LIGHTWEIGHT_MODE", "").lower() in ("true", "1"):
+    is_cloud_env = os.getenv("RENDER", "").lower() in ("true", "1") or os.getenv("CLOUD_LIGHTWEIGHT_MODE", "").lower() in ("true", "1")
+    if is_cloud_env:
         max_workers = min(max_workers, 2)
+    if internal_threads is None:
+        use_yf_threads = False if (is_cloud_env or batch_timeout_seconds is not None) else True
+    else:
+        use_yf_threads = bool(internal_threads)
 
     # Filter blacklisted and map aliases
     clean_symbols: List[Tuple[str, str]] = []  # (original_sym, mapped_ticker)
@@ -407,7 +415,7 @@ def ingest_symbols_parallel(
                     dl_kwargs["period"] = period
                 df = yf.download(
                     tickers=chunk_tickers,
-                    threads=True,
+                    threads=use_yf_threads,
                     group_by="ticker",
                     progress=False,
                     auto_adjust=False,
@@ -566,6 +574,7 @@ def ingest_symbols_parallel(
         f"Ingested {accepted_bars} accepted / {quarantined_bars} quarantined bars for {persisted_symbols}/{distinct_fetched} symbols "
         f"in {duration}s via {max_workers} threads (status={status}, timed_out={timed_out}, unavailable={len(unavailable_symbols)}, provider_errors={len(provider_errors)})."
     )
+    provider_capacity_exhausted = any("PROVIDER_CAPACITY_EXHAUSTED" in e for e in provider_errors)
     return {
         "status": status,
         "bars_inserted": accepted_bars,
@@ -578,6 +587,8 @@ def ingest_symbols_parallel(
         "persisted_symbols": persisted_symbols,
         "requested_symbols": len(symbols),
         "timed_out": timed_out,
+        "provider_capacity_exhausted": provider_capacity_exhausted,
+        "yf_internal_threads": use_yf_threads,
         "unavailable_symbols": unavailable_symbols,
         "provider_errors": provider_errors,
         "duration_seconds": duration,
