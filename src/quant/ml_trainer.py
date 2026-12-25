@@ -85,9 +85,10 @@ def build_raw_ml_features_df(df: pd.DataFrame) -> pd.DataFrame:
     safe_vol = np.maximum(pd.to_numeric(out["volatility_20d"], errors="coerce").fillna(0.20), 0.05)
     ret_20d = pd.to_numeric(out["ret_20d"], errors="coerce").fillna(0.0)
     ret_5d = pd.to_numeric(out["ret_5d"], errors="coerce").fillna(0.0)
-    ret_60d = pd.to_numeric(out["ret_60d"], errors="coerce").fillna(ret_20d * 3.0)
+    ret_60d = pd.to_numeric(out["ret_60d"], errors="coerce")
     close = pd.to_numeric(out["close"], errors="coerce").fillna(1.0)
-    sma200 = np.maximum(pd.to_numeric(out.get("sma_200"), errors="coerce").fillna(close), 1.0)
+    sma200_raw = pd.to_numeric(out.get("sma_200"), errors="coerce")
+    sma200 = sma200_raw.where(sma200_raw > 0)
     rsi_series = pd.to_numeric(out["rsi_14"], errors="coerce").fillna(50.0) if "rsi_14" in out.columns else pd.Series(50.0, index=out.index)
 
     out["tactical_20d"] = ret_20d / safe_vol
@@ -372,11 +373,10 @@ def _load_verified_factor_panel_sqlite(
         q.ret_20d AS ret_20d,
         COALESCE(q.ret_5d, 0.0) AS ret_5d,
         CASE
-            WHEN {has_61d_official} THEN COALESCE(
-                (o.close / NULLIF(LAG(o.close, 60) OVER (PARTITION BY q.symbol ORDER BY q.trading_date ASC), 0)) - 1.0,
-                q.ret_20d * 3.0
+            WHEN {has_61d_official} THEN (
+                (o.close / NULLIF(LAG(o.close, 60) OVER (PARTITION BY q.symbol ORDER BY q.trading_date ASC), 0)) - 1.0
             )
-            ELSE q.ret_20d * 3.0
+            ELSE NULL
         END AS ret_60d,
         COALESCE(q.vol_20d_annualized / 15.87, q.volatility_annualized / 15.87) AS volatility_20d,
         q.rsi_14 AS rsi_14
@@ -668,7 +668,7 @@ class WalkForwardMLTrainer:
 
                         # Moving averages
                         chunk_df["sma_50"] = chunk_df.groupby("symbol")["close"].rolling(50).mean().reset_index(0, drop=True).fillna(chunk_df["close"])
-                        chunk_df["sma_200"] = chunk_df.groupby("symbol")["close"].rolling(200).mean().reset_index(0, drop=True).fillna(chunk_df["close"])
+                        chunk_df["sma_200"] = chunk_df.groupby("symbol")["close"].rolling(200).mean().reset_index(0, drop=True)
 
                         # Microstructure features (preserve NaN when unobserved; never fabricate 0.5 or close proxy)
                         vwap_vals = pd.to_numeric(chunk_df["vwap"], errors="coerce").to_numpy(dtype=np.float32)
@@ -723,7 +723,11 @@ class WalkForwardMLTrainer:
                 factors_daily_rows = conn.execute("SELECT count(*) FROM factors_daily").fetchone()[0]
 
             if factors_daily_rows >= 100:
+                from src.data.price_policy import sql_has_pure_official_lookback
                 tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+                has_50d_f = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=50)
+                has_61d_f = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=61)
+                has_200d_f = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=200)
                 sql = f"""
                 WITH ranked_factors AS (
                     SELECT
@@ -734,11 +738,11 @@ class WalkForwardMLTrainer:
                         o.low,
                         f.close,
                         o.volume,
-                        f.sma_50,
-                        f.sma_200,
+                        CASE WHEN {has_50d_f} THEN f.sma_50 ELSE NULL END AS sma_50,
+                        CASE WHEN {has_200d_f} THEN f.sma_200 ELSE NULL END AS sma_200,
                         f.ret_20d AS ret_20d,
                         COALESCE(f.ret_5d, 0.0) AS ret_5d,
-                        COALESCE(f.momentum_1y, f.ret_20d * 3.0) AS ret_60d,
+                        CASE WHEN {has_61d_f} THEN f.momentum_1y ELSE NULL END AS ret_60d,
                         f.volatility_20d AS volatility_20d,
                         f.rsi_14 AS rsi_14,
                         ROW_NUMBER() OVER (PARTITION BY f.symbol ORDER BY f.trading_date ASC) AS sess_rn
@@ -1441,7 +1445,7 @@ class WalkForwardMLTrainer:
             trading_date = str(row["trading_date"])
             close = float(row["close"])
             price_source = str(row["price_source"] or "EXCHANGE_OFFICIAL")
-            sma200 = float(row["sma_200"]) if row["sma_200"] else close
+            sma200 = float(row["sma_200"]) if row["sma_200"] is not None else None
 
             # Active champions (must pass executable promotion gate, not Rank IC alone)
             raw_champs = conn.execute(
@@ -1584,7 +1588,7 @@ class WalkForwardMLTrainer:
             }
 
         pred_20d_bps = (forecasts.get("20D") or {}).get("expected_excess_bps") or 0.0
-        is_above_200 = close > sma200
+        is_above_200 = (close > sma200) if sma200 is not None else None
         base_conviction = 50.0
         conviction_val = base_conviction + np.clip(float(pred_20d_bps) / 5.0, -35.0, 35.0)
         conviction_val += 10.0 if is_above_200 else -10.0

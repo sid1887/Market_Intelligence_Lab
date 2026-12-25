@@ -143,18 +143,26 @@ def sql_has_pure_official_lookback(
     sessions: int = 200,
 ) -> str:
     """
-    Returns a SQL boolean expression that is TRUE only when there are zero
-    provisional/non-research bars in the trailing `sessions` live-analytics window
-    up to `{alias}.trading_date`.
-    Used to gate longer-horizon features (sma_50, ret_60d, sma_200) per feature
-    without breaking pure-official synthetic parity fixtures.
+    Returns a SQL boolean expression that is TRUE only when at least `sessions`
+    research-eligible official bars exist up to `{alias}.trading_date` AND there are
+    zero provisional/non-research bars in that trailing `sessions` live-analytics window.
     """
     p = f"{alias}." if alias else ""
     n = max(1, int(sessions))
     live_lb_filter = sql_verified_live_analytics_filter(alias="o_lb2")
     research_lb_filter = sql_verified_research_filter(alias="lb2", eligibility_col=eligibility_col)
+    research_cnt_filter = sql_verified_research_filter(alias="o_cnt2", eligibility_col=eligibility_col)
     return (
-        f"NOT EXISTS ("
+        f"(("
+        f"SELECT COUNT(*) FROM ("
+        f"SELECT 1 FROM ohlcv_daily o_cnt2 "
+        f"WHERE o_cnt2.symbol = {p}symbol "
+        f"AND o_cnt2.trading_date <= {p}trading_date "
+        f"AND {research_cnt_filter} "
+        f"ORDER BY o_cnt2.trading_date DESC "
+        f"LIMIT {n}"
+        f")) >= {n} "
+        f"AND NOT EXISTS ("
         f"SELECT 1 FROM ("
         f"SELECT o_lb2.symbol, o_lb2.trading_date, o_lb2.series, o_lb2.is_synthetic, "
         f"o_lb2.{eligibility_col}, o_lb2.price_basis, o_lb2.provenance_class, o_lb2.data_status, o_lb2.source "
@@ -166,7 +174,7 @@ def sql_has_pure_official_lookback(
         f"LIMIT {n}"
         f") lb2 "
         f"WHERE NOT ({research_lb_filter})"
-        f")"
+        f"))"
     )
 
 

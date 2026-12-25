@@ -1127,18 +1127,9 @@ def test_ml_train_serve_parity_artifact_roundtrip_and_fail_closed_gates(tmp_path
     assert res_no_art["forecasts"]["20D"]["reason"] == "ARTIFACT_MISSING"
 
     # 4. Fit & serialize Ridge artifact using exact same train feature builder -> valid round-trip
-    panel_df = pd.read_sql_query(
-        """
-        SELECT q.symbol, q.trading_date, o.close, q.sma_200,
-               COALESCE(q.ret_20d, 0.0) AS ret_20d, COALESCE(q.ret_5d, 0.0) AS ret_5d,
-               COALESCE(q.ret_20d * 3.0, 0.0) AS ret_60d,
-               COALESCE(q.vol_20d_annualized / 15.87, 0.20) AS volatility_20d, 50.0 AS rsi_14
-        FROM quant_factors_daily q
-        JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
-        WHERE q.trading_date = '2026-11-20'
-        """,
-        db.get_connection(),
-    )
+    from src.quant.ml_trainer import _compute_file_sha256, _load_verified_factor_panel_sqlite
+    with db.get_connection() as conn:
+        panel_df = _load_verified_factor_panel_sqlite(conn, trading_date="2026-11-20")
     ranked_panel = apply_cross_sectional_rank_transform(build_raw_ml_features_df(panel_df), FEATURE_COLUMNS_8)
     X = ranked_panel[FEATURE_COLUMNS_8].values
     y = np.linspace(-0.02, 0.03, len(ranked_panel))
@@ -1146,7 +1137,6 @@ def test_ml_train_serve_parity_artifact_roundtrip_and_fail_closed_gates(tmp_path
 
     art_path = tmp_path / "ml_champion_20d.joblib"
     joblib.dump({"model": model, "feature_cols": list(FEATURE_COLUMNS_8), "feature_schema_version": FEATURE_SCHEMA_VERSION}, art_path)
-    from src.quant.ml_trainer import _compute_file_sha256
     (tmp_path / "ml_champion_20d.sha256").write_text(_compute_file_sha256(art_path), encoding="utf-8")
 
     invalidate_forecast_cache()
@@ -1360,7 +1350,10 @@ def test_extract_training_dataset_matches_predict_for_symbol_feature_vector_and_
     tr_raw_row = full_raw[(full_raw["symbol"] == "TCS") & (full_raw["trading_date"] == target_date)].iloc[0]
     sv_raw_row = serve_raw[(serve_raw["symbol"] == "TCS") & (serve_raw["trading_date"] == target_date)].iloc[0]
     for feat in FEATURE_COLUMNS_8:
-        assert abs(float(tr_raw_row[feat]) - float(sv_raw_row[feat])) < 1e-6, f"Raw pre-rank mismatch on {feat}"
+        if pd.isna(tr_raw_row[feat]) or pd.isna(sv_raw_row[feat]):
+            assert pd.isna(tr_raw_row[feat]) and pd.isna(sv_raw_row[feat]), f"Raw pre-rank NaN mismatch on {feat}"
+        else:
+            assert abs(float(tr_raw_row[feat]) - float(sv_raw_row[feat])) < 1e-6, f"Raw pre-rank mismatch on {feat}"
     assert abs(float(tr_raw_row["ret_60d"]) - float(sv_raw_row["ret_60d"])) < 1e-6
     assert abs(float(tr_raw_row["ret_60d"]) - float(tr_raw_row["ret_20d"]) * 3.0) > 1e-4
 
@@ -5694,6 +5687,99 @@ def test_cloud_ingest_long_lookback_179_provisional_21_official_vs_200_official(
     screener_df = FactorScreener(db).screen(limit=50)
     assert "MIXED200" in set(screener_df["symbol"].tolist())
     assert "OFFICIAL200" in set(screener_df["symbol"].tolist())
+
+
+def test_sql_has_pure_official_lookback_25_vs_mixed_vs_200_and_no_fabricated_raw_features(tmp_path):
+    """Verify 25 official-only bars fail 50/61/200 predicates, and build_raw_ml_features_df never fabricates ret_60d or zero structural_200d."""
+    from datetime import date, timedelta
+    import pandas as pd
+    from src.storage.database import DatabaseManager
+    from src.data.price_policy import sql_has_pure_official_lookback
+    from src.quant.ml_trainer import _load_verified_factor_panel_sqlite, build_raw_ml_features_df
+
+    # 1. Direct unit check on build_raw_ml_features_df: missing sma_200 & ret_60d must stay NaN (never 0.0 or ret_20d * 3.0)
+    raw_in = pd.DataFrame([{
+        "symbol": "TEST",
+        "trading_date": "2026-11-01",
+        "close": 150.0,
+        "ret_20d": 0.10,
+        "ret_5d": 0.03,
+        "ret_60d": None,
+        "sma_200": None,
+        "volatility_20d": 0.20,
+        "rsi_14": 55.0,
+    }])
+    raw_out = build_raw_ml_features_df(raw_in)
+    assert pd.isna(raw_out.iloc[0]["trend_60d"])
+    assert pd.isna(raw_out.iloc[0]["structural_200d"])
+
+    # 2. DB check: 25 official bars (SHORT25) vs 200 official bars (FULL200)
+    db = DatabaseManager(str(tmp_path / "lookback_counts.db"))
+    db.init_schema()
+    start = date(2026, 4, 1)
+    dates_200 = [(start + timedelta(days=i)).isoformat() for i in range(200)]
+
+    with db.write_transaction() as conn:
+        for sym in ("SHORT25", "FULL200"):
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-04-01T00:00:00Z', 1)",
+                (sym, sym, f"INE{sym[:6]:<9}".replace(" ", "0")),
+            )
+        for i, d in enumerate(dates_200[-25:]):
+            px = 100.0 + i
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('SHORT25', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, px, px + 1, px - 1, px, px),
+            )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, sessions_available, burn_in_complete, "
+            "ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, vol_20d_annualized, rsi_14) "
+            "VALUES ('SHORT25', ?, 25, 0, 0.01, 0.04, 0.15, 112.0, 105.0, 95.0, 0.20, 55.0)",
+            (dates_200[-1],),
+        )
+        for i, d in enumerate(dates_200):
+            px = 200.0 + i
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('FULL200', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, px, px + 1, px - 1, px, px),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, sessions_available, burn_in_complete, "
+                "ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, vol_20d_annualized, rsi_14) "
+                "VALUES ('FULL200', ?, ?, ?, 0.01, 0.04, 0.15, 389.0, 374.0, 299.0, 0.20, 55.0)",
+                (d, i + 1, 1 if i + 1 >= 200 else 0),
+            )
+
+    with db.get_readonly_connection() as conn:
+        for sess, expect_short, expect_full in [(21, 1, 1), (50, 0, 1), (61, 0, 1), (200, 0, 1)]:
+            pred = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=sess)
+            s_ok = conn.execute(
+                f"SELECT CASE WHEN {pred} THEN 1 ELSE 0 END FROM ohlcv_daily o WHERE o.symbol = 'SHORT25' AND o.trading_date = ?",
+                (dates_200[-1],),
+            ).fetchone()[0]
+            f_ok = conn.execute(
+                f"SELECT CASE WHEN {pred} THEN 1 ELSE 0 END FROM ohlcv_daily o WHERE o.symbol = 'FULL200' AND o.trading_date = ?",
+                (dates_200[-1],),
+            ).fetchone()[0]
+            assert s_ok == expect_short, f"SHORT25 failed for {sess} sessions"
+            assert f_ok == expect_full, f"FULL200 failed for {sess} sessions"
+
+        panel_df = _load_verified_factor_panel_sqlite(conn)
+        raw_df = build_raw_ml_features_df(panel_df)
+        s_row = raw_df[raw_df["symbol"] == "SHORT25"].iloc[0]
+        assert pd.isna(s_row["sma_50"]) and pd.isna(s_row["sma_200"]) and pd.isna(s_row["ret_60d"])
+        assert pd.isna(s_row["trend_60d"]) and pd.isna(s_row["structural_200d"])
+
+        f_row = raw_df[(raw_df["symbol"] == "FULL200") & (raw_df["trading_date"] == dates_200[-1])].iloc[0]
+        assert pd.notna(f_row["sma_50"]) and pd.notna(f_row["sma_200"]) and pd.notna(f_row["ret_60d"])
+        assert pd.notna(f_row["trend_60d"]) and pd.notna(f_row["structural_200d"])
 
 
 def test_cloud_ingest_job_deadline_during_final_batch_and_before_finalization(tmp_path, monkeypatch):
