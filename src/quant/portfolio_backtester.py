@@ -236,24 +236,31 @@ class PortfolioBacktester:
         self.feature_extractor = PITFeatureExtractor(self.db)
 
     def get_available_date_bounds(self) -> Dict[str, str]:
-        """Returns the earliest and latest available trading dates with multi-stock data."""
+        """Returns the earliest and latest available trading dates with verified multi-stock data."""
+        from src.data.price_policy import sql_verified_research_filter
+        bt_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_backtest")
         with self.db.get_connection() as conn:
-            cur = conn.execute("""
-                SELECT MIN(trading_date) as min_d, MAX(trading_date) as max_d
-                FROM quant_factors_daily
-                WHERE is_orphaned = 0
+            cur = conn.execute(f"""
+                SELECT MIN(q.trading_date) as min_d, MAX(q.trading_date) as max_d
+                FROM quant_factors_daily q
+                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                WHERE COALESCE(q.is_orphaned, 0) = 0
+                  AND {bt_filter}
             """)
             row = cur.fetchone()
             min_d = str(row[0]) if row and row[0] else "2024-10-21"
             max_d = str(row[1]) if row and row[1] else "2026-11-06"
 
-            # Check where at least 10 symbols are present
-            cur = conn.execute("""
-                SELECT trading_date FROM quant_factors_daily
-                WHERE is_orphaned = 0
-                GROUP BY trading_date
+            # Check where at least 10 verified symbols are present
+            cur = conn.execute(f"""
+                SELECT q.trading_date
+                FROM quant_factors_daily q
+                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                WHERE COALESCE(q.is_orphaned, 0) = 0
+                  AND {bt_filter}
+                GROUP BY q.trading_date
                 HAVING COUNT(*) >= 10
-                ORDER BY trading_date ASC LIMIT 1
+                ORDER BY q.trading_date ASC LIMIT 1
             """)
             row_sym = cur.fetchone()
             if row_sym and row_sym[0]:
@@ -314,15 +321,20 @@ class PortfolioBacktester:
                 elif itype == "PRI":
                     pri_prices[d] = val
 
-        # 2. Pre-fetch equal-weighted daily market return for fallback (true arithmetic mean of stock returns, NOT price levels)
+        # 2. Pre-fetch equal-weighted daily market return for fallback (true arithmetic mean of verified stock returns)
+        from src.data.price_policy import sql_verified_research_filter
+        bt_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_backtest")
         with self.db.get_connection() as conn:
-            cur = conn.execute("""
-                SELECT trading_date, AVG(ret_1d) as avg_ret
-                FROM quant_factors_daily
-                WHERE trading_date >= ? AND trading_date <= ?
-                  AND ret_1d IS NOT NULL
-                GROUP BY trading_date
-                ORDER BY trading_date ASC
+            cur = conn.execute(f"""
+                SELECT q.trading_date, AVG(q.ret_1d) as avg_ret
+                FROM quant_factors_daily q
+                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                WHERE q.trading_date >= ? AND q.trading_date <= ?
+                  AND q.ret_1d IS NOT NULL
+                  AND COALESCE(q.is_orphaned, 0) = 0
+                  AND {bt_filter}
+                GROUP BY q.trading_date
+                ORDER BY q.trading_date ASC
             """, (start_d, end_d))
             univ_returns = {str(r[0]): float(r[1]) for r in cur.fetchall() if r[1] is not None}
 
@@ -425,13 +437,17 @@ class PortfolioBacktester:
             except Exception as ml_err:
                 logger.debug(f"ML extraction failed on {as_of_date}, falling back to factor ledger: {ml_err}")
 
-        # Fallback to factor database ranking (guarantees hermetic test pass without trained model pkl)
+        # Fallback to verified factor database ranking (excludes provisional/unverified vendor rows)
+        from src.data.price_policy import sql_verified_research_filter
+        bt_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_backtest")
         with self.db.get_connection() as conn:
-            cur = conn.execute("""
-                SELECT symbol, COALESCE(ret_20d, 0.0), COALESCE(ret_5d, 0.0), COALESCE(ret_1d, 0.0),
-                       COALESCE(roe_pct, 0.0), COALESCE(debt_to_equity, 0.5), COALESCE(opm_pct, 0.0)
-                FROM quant_factors_daily
-                WHERE trading_date = ? AND is_orphaned = 0
+            cur = conn.execute(f"""
+                SELECT q.symbol, COALESCE(q.ret_20d, 0.0), COALESCE(q.ret_5d, 0.0), COALESCE(q.ret_1d, 0.0),
+                       COALESCE(q.roe_pct, 0.0), COALESCE(q.debt_to_equity, 0.5), COALESCE(q.opm_pct, 0.0)
+                FROM quant_factors_daily q
+                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+                WHERE q.trading_date = ? AND COALESCE(q.is_orphaned, 0) = 0
+                  AND {bt_filter}
             """, (as_of_date,))
             rows = cur.fetchall()
 

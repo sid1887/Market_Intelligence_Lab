@@ -5184,10 +5184,16 @@ def test_ingest_repeated_timeouts_bound_inflight_workers_and_quarantined_stats(t
     db_file = tmp_path / "bounded_workers_and_quarantine.db"
     db = DatabaseManager(str(db_file))
     release_hung = threading.Event()
-    entered_hung = threading.Event()
+    entered_lock = threading.Lock()
+    entered_count = 0
+    all_four_entered = threading.Event()
 
     def _mock_yf_hung(*args, **kwargs):
-        entered_hung.set()
+        nonlocal entered_count
+        with entered_lock:
+            entered_count += 1
+            if entered_count >= ue.MAX_OUTSTANDING_PROVIDER_WORKERS:
+                all_four_entered.set()
         release_hung.wait(timeout=5.0)
         return pd.DataFrame()
 
@@ -5196,11 +5202,11 @@ def test_ingest_repeated_timeouts_bound_inflight_workers_and_quarantined_stats(t
         # Run 2 repeated 2-chunk timeouts (= 4 stalled slots = MAX_OUTSTANDING_PROVIDER_WORKERS)
         for _ in range(2):
             res = ue.ingest_symbols_parallel(
-                db, ["SYM1", "SYM2"], max_workers=2, chunk_size=1, period="5d", batch_timeout_seconds=0.05
+                db, ["SYM1", "SYM2"], max_workers=2, chunk_size=1, period="5d", batch_timeout_seconds=0.15
             )
             assert res["timed_out"] is True
-        assert entered_hung.wait(timeout=2.0)
-        assert ue.get_inflight_provider_count() <= ue.MAX_OUTSTANDING_PROVIDER_WORKERS
+        assert all_four_entered.wait(timeout=2.0)
+        assert ue.get_inflight_provider_count() == ue.MAX_OUTSTANDING_PROVIDER_WORKERS
 
         # 3rd call must fail fast with PROVIDER_CAPACITY_EXHAUSTED instead of leaking more hung threads
         res_cap = ue.ingest_symbols_parallel(
@@ -5386,10 +5392,47 @@ def test_cloud_ingest_factor_refresh_truth_short_history_splits_provisional_and_
         assert synth_cnt == 0
 
         # Provisional vendor rows remain excluded from verified research / trusted provenance
+        prov_factor = conn.execute(
+            "SELECT ret_20d, sma_20 FROM quant_factors_daily WHERE symbol = 'PROVCO' AND trading_date = ?",
+            (dates_25[-1],),
+        ).fetchone()
+        assert prov_factor is not None and prov_factor[0] is not None and prov_factor[1] is not None
+
         prov_research_cnt = conn.execute(
             f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = 'PROVCO' AND {sql_verified_research_filter()}"
         ).fetchone()[0]
         assert prov_research_cnt == 0
+
+    # Downstream research/training/backtest consumers must exclude PROVCO provisional factors
+    from src.quant.ml_trainer import WalkForwardMLTrainer, _load_verified_factor_panel_sqlite
+    from src.quant.portfolio_backtester import PortfolioBacktester
+
+    with db.get_readonly_connection() as conn:
+        panel_df = _load_verified_factor_panel_sqlite(conn)
+        assert "PROVCO" not in set(panel_df["symbol"].tolist()) if not panel_df.empty else True
+
+    trainer = WalkForwardMLTrainer(db)
+    pred_prov = trainer.predict_for_symbol("PROVCO")
+    assert pred_prov["valid"] is False
+    assert pred_prov["reason"] == "NO_VERIFIED_FACTORS"
+
+    bt = PortfolioBacktester(db)
+    bt_scores = dict(bt._score_universe_at_date(dates_25[-1], "TACTICAL_20D", {}))
+    assert "PROVCO" not in bt_scores
+    assert "SPLITCO" in bt_scores
+    assert "VERIFIEDCO" in bt_scores
+
+    # Live screener consumer may surface PROVCO only with explicit provisional provenance (never EXCHANGE_OFFICIAL)
+    from src.quant.screener import FactorScreener
+    screener_df = FactorScreener(db).screen(limit=50)
+    prov_df = screener_df[screener_df["symbol"] == "PROVCO"]
+    assert len(prov_df) == 1
+    with db.get_readonly_connection() as conn:
+        prov_meta = conn.execute(
+            "SELECT provenance_class, data_status FROM ohlcv_daily WHERE symbol = 'PROVCO' AND trading_date = ?",
+            (dates_25[-1],),
+        ).fetchone()
+        assert tuple(prov_meta) == ("VENDOR_OBSERVED", "provisional_vendor")
 
     assert routes_market._CLOUD_INGEST_STATUS["exchange_official_ready"] is False
     assert routes_market._CLOUD_INGEST_STATUS["readiness_scope"] == "PROVISIONAL_VENDOR_SYNC"
