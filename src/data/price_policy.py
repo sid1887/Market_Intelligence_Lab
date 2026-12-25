@@ -121,7 +121,6 @@ def sql_verified_research_lookback_filter(
         f"WHERE NOT ({research_lb_filter})"
         f")"
     )
-    burn_in_guard = f"AND COALESCE({qp}burn_in_complete, 1) = 1 " if factor_alias else ""
     if factor_alias and require_min_official_for_ret20:
         ret20_guard = (
             f"AND ({qp}ret_20d IS NULL OR ("
@@ -134,8 +133,41 @@ def sql_verified_research_lookback_filter(
             f"LIMIT {n}"
             f")) >= {n})"
         )
-        return f"({base_filter} {burn_in_guard}AND {no_provisional_in_lb} {ret20_guard})"
-    return f"({base_filter} {burn_in_guard}AND {no_provisional_in_lb})"
+        return f"({base_filter} AND {no_provisional_in_lb} {ret20_guard})"
+    return f"({base_filter} AND {no_provisional_in_lb})"
+
+
+def sql_has_pure_official_lookback(
+    alias: str = "o",
+    eligibility_col: str = "is_eligible_for_training",
+    sessions: int = 200,
+) -> str:
+    """
+    Returns a SQL boolean expression that is TRUE only when there are zero
+    provisional/non-research bars in the trailing `sessions` live-analytics window
+    up to `{alias}.trading_date`.
+    Used to gate longer-horizon features (sma_50, ret_60d, sma_200) per feature
+    without breaking pure-official synthetic parity fixtures.
+    """
+    p = f"{alias}." if alias else ""
+    n = max(1, int(sessions))
+    live_lb_filter = sql_verified_live_analytics_filter(alias="o_lb2")
+    research_lb_filter = sql_verified_research_filter(alias="lb2", eligibility_col=eligibility_col)
+    return (
+        f"NOT EXISTS ("
+        f"SELECT 1 FROM ("
+        f"SELECT o_lb2.symbol, o_lb2.trading_date, o_lb2.series, o_lb2.is_synthetic, "
+        f"o_lb2.{eligibility_col}, o_lb2.price_basis, o_lb2.provenance_class, o_lb2.data_status, o_lb2.source "
+        f"FROM ohlcv_daily o_lb2 "
+        f"WHERE o_lb2.symbol = {p}symbol "
+        f"AND o_lb2.trading_date <= {p}trading_date "
+        f"AND {live_lb_filter} "
+        f"ORDER BY o_lb2.trading_date DESC "
+        f"LIMIT {n}"
+        f") lb2 "
+        f"WHERE NOT ({research_lb_filter})"
+        f")"
+    )
 
 
 def is_valid_ohlcv(

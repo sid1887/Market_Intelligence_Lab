@@ -102,8 +102,10 @@ def test_live_news_routes():
 
 
 @pytest.mark.asyncio
-async def test_copilot_conversational_routing():
+async def test_copilot_conversational_routing(monkeypatch):
     """Verify copilot routes conversational queries to direct conversational guidance with live metrics."""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     engine = MultiAgentDeliberationEngine()
 
     stages = []
@@ -122,8 +124,10 @@ async def test_copilot_conversational_routing():
 
 
 @pytest.mark.asyncio
-async def test_copilot_analytical_deliberation():
+async def test_copilot_analytical_deliberation(monkeypatch):
     """Verify copilot routes analytical queries to 3-agent committee."""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     engine = MultiAgentDeliberationEngine()
 
     stages = []

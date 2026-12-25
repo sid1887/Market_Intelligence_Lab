@@ -1933,7 +1933,7 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                             trailing_official_count += 1
                         else:
                             break
-                    lookback_is_official = int(len(provs) >= 21 and all(p == "EXCHANGE_OFFICIAL" for p in provs[-21:]))
+                    lookback_is_official = int(trailing_official_count >= 200)
                     ret_1d = float(closes[-1] / closes[-2] - 1.0)
                     ret_5d = float(closes[-1] / closes[-6] - 1.0) if len(closes) >= 6 else None
                     ret_20d = float(closes[-1] / closes[-21] - 1.0) if len(closes) >= 21 else None

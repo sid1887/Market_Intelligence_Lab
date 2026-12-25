@@ -5531,7 +5531,7 @@ def test_cloud_ingest_mixed_provenance_lookback_excluded_from_research_and_full_
             (latest_date,),
         ).fetchone()
         assert official_q is not None and official_q[0] is not None
-        assert tuple(official_q[1:]) == (1, 21)
+        assert tuple(official_q[1:]) == (0, 21)  # 21 official sessions (<200 burn_in_complete threshold)
 
         # Research lookback SQL predicate excludes MIXEDCO and admits OFFICIALCO
         eligible_syms = {
@@ -5574,6 +5574,126 @@ def test_cloud_ingest_mixed_provenance_lookback_excluded_from_research_and_full_
     screener_df = FactorScreener(db).screen(limit=50)
     assert "MIXEDCO" in set(screener_df["symbol"].tolist())
     assert "OFFICIALCO" in set(screener_df["symbol"].tolist())
+
+
+def test_cloud_ingest_long_lookback_179_provisional_21_official_vs_200_official(tmp_path, monkeypatch):
+    """179 VENDOR_OBSERVED + 21 EXCHANGE_OFFICIAL: 20D features qualify, sma_50/sma_200 are masked NULL; 200 EXCHANGE_OFFICIAL exposes all."""
+    from datetime import date, timedelta
+    import pandas as pd
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
+    from src.storage.database import DatabaseManager
+    from src.quant.ml_trainer import _load_verified_factor_panel_sqlite
+    from src.quant.portfolio_backtester import PortfolioBacktester
+    from src.quant.screener import FactorScreener
+
+    db_file = str(tmp_path / "long_lookback.db")
+    db = DatabaseManager(db_file)
+    db.init_schema()
+
+    start = date(2026, 4, 1)
+    dates_200 = [(start + timedelta(days=i)).isoformat() for i in range(200)]
+
+    with db.write_transaction() as conn:
+        for sym in ("MIXED200", "OFFICIAL200"):
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-04-01T00:00:00Z', 1)",
+                (sym, sym, f"INE{sym[:6]:<9}".replace(" ", "0")),
+            )
+
+        # MIXED200: 179 VENDOR_OBSERVED bars + 21 EXCHANGE_OFFICIAL bars
+        for i, d in enumerate(dates_200):
+            px = 100.0 + i * 0.5
+            if i < 179:
+                conn.execute(
+                    "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                    "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                    "source, provenance_class, data_status) VALUES ('MIXED200', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                    "'RAW_EXCHANGE', 0, 1, 0, 0, 'yfinance', 'VENDOR_OBSERVED', 'provisional_vendor')",
+                    (d, px, px + 1, px - 1, px, px),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                    "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                    "source, provenance_class, data_status) VALUES ('MIXED200', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                    "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                    (d, px, px + 1, px - 1, px, px),
+                )
+
+        # OFFICIAL200: 200 consecutive EXCHANGE_OFFICIAL bars
+        for i, d in enumerate(dates_200):
+            px = 200.0 + i * 0.5
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('OFFICIAL200', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, px, px + 1, px - 1, px, px),
+            )
+
+    def _mock_ingest(conn, batch, **kwargs):
+        return {
+            "attempted_symbols": len(batch),
+            "fetched_symbols": len(batch),
+            "persisted_symbols": len(batch),
+            "accepted_bars": len(batch),
+            "quarantined_bars": 0,
+            "ignored_by_conflict_bars": 0,
+            "bars_inserted": len(batch),
+            "unavailable_symbols": [],
+            "provider_errors": [],
+            "timed_out": False,
+        }
+
+    with monkeypatch.context() as m:
+        m.setattr(api_utils, "DATABASE_PATH", db_file)
+        m.setattr(routes_market, "DATABASE_PATH", db_file)
+        m.setattr("src.data.universe_expander.ingest_symbols_parallel", _mock_ingest)
+        m.setattr("src.tasks.catalyst_engine.catalyst_engine.run_intraday_scan", lambda **kw: None)
+        m.setattr("src.api.main.invalidate_screener_cache", lambda: None)
+        routes_market.run_cloud_safe_ingestion()
+
+    latest_date = dates_200[-1]
+    with db.write_transaction() as conn:
+        conn.execute("UPDATE quant_factors_daily SET rsi_14 = 55.0, vol_20d_annualized = 0.20 WHERE trading_date = ?", (latest_date,))
+
+    with db.get_readonly_connection() as conn:
+        m_row = conn.execute(
+            "SELECT burn_in_complete, sessions_available, sma_20, sma_50, sma_200 FROM quant_factors_daily WHERE symbol = 'MIXED200' AND trading_date = ?",
+            (latest_date,),
+        ).fetchone()
+        assert tuple(m_row[:2]) == (0, 21)
+        assert m_row[2] is not None and m_row[4] is not None  # Live-analytics table still stores SMAs
+
+        o_row = conn.execute(
+            "SELECT burn_in_complete, sessions_available, sma_20, sma_50, sma_200 FROM quant_factors_daily WHERE symbol = 'OFFICIAL200' AND trading_date = ?",
+            (latest_date,),
+        ).fetchone()
+        assert tuple(o_row[:2]) == (1, 200)
+        assert o_row[2] is not None and o_row[3] is not None and o_row[4] is not None
+
+        # Verified ML research loader admits 20D features for MIXED200, but masks sma_50 & sma_200 to NULL
+        panel_df = _load_verified_factor_panel_sqlite(conn)
+        mixed_df = panel_df[panel_df["symbol"] == "MIXED200"]
+        official_df = panel_df[panel_df["symbol"] == "OFFICIAL200"]
+        assert len(mixed_df) == 1
+        assert pd.notna(mixed_df.iloc[0]["ret_20d"]) and pd.notna(mixed_df.iloc[0]["sma_20"])
+        assert pd.isna(mixed_df.iloc[0]["sma_50"]) and pd.isna(mixed_df.iloc[0]["sma_200"])
+
+        assert len(official_df) == 1
+        assert pd.notna(official_df.iloc[0]["ret_20d"]) and pd.notna(official_df.iloc[0]["sma_20"])
+        assert pd.notna(official_df.iloc[0]["sma_50"]) and pd.notna(official_df.iloc[0]["sma_200"])
+
+    bt = PortfolioBacktester(db)
+    bt_scores = dict(bt._score_universe_at_date(latest_date, "TACTICAL_20D", {}))
+    assert "MIXED200" in bt_scores and "OFFICIAL200" in bt_scores
+
+    # Live screener still preserves provisional live analytics for MIXED200
+    screener_df = FactorScreener(db).screen(limit=50)
+    assert "MIXED200" in set(screener_df["symbol"].tolist())
+    assert "OFFICIAL200" in set(screener_df["symbol"].tolist())
 
 
 def test_cloud_ingest_job_deadline_during_final_batch_and_before_finalization(tmp_path, monkeypatch):

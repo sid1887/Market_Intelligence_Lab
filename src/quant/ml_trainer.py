@@ -346,10 +346,13 @@ def _load_verified_factor_panel_sqlite(
     trading_date: Optional[str] = None,
 ) -> pd.DataFrame:
     """Shared SQLite panel loader enforcing identical eligible population & columns for train and serve."""
-    from src.data.price_policy import sql_verified_research_lookback_filter
+    from src.data.price_policy import sql_verified_research_lookback_filter, sql_has_pure_official_lookback
     tr_filter = sql_verified_research_lookback_filter(
         alias="o", factor_alias="q", eligibility_col="is_eligible_for_training", lookback_sessions=21
     )
+    has_50d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=50)
+    has_61d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=61)
+    has_200d_official = sql_has_pure_official_lookback(alias="o", eligibility_col="is_eligible_for_training", sessions=200)
     date_clause = "AND q.trading_date <= ?" if trading_date else ""
     params: Tuple[Any, ...] = (trading_date,) if trading_date else ()
     sql = f"""
@@ -364,20 +367,22 @@ def _load_verified_factor_panel_sqlite(
         COALESCE(o.adj_close, o.close) AS adj_close,
         o.source AS price_source,
         q.sma_20,
-        q.sma_50,
-        q.sma_200,
+        CASE WHEN {has_50d_official} THEN q.sma_50 ELSE NULL END AS sma_50,
+        CASE WHEN {has_200d_official} THEN q.sma_200 ELSE NULL END AS sma_200,
         q.ret_20d AS ret_20d,
         COALESCE(q.ret_5d, 0.0) AS ret_5d,
-        COALESCE(
-            (o.close / NULLIF(LAG(o.close, 60) OVER (PARTITION BY q.symbol ORDER BY q.trading_date ASC), 0)) - 1.0,
-            q.ret_20d * 3.0
-        ) AS ret_60d,
+        CASE
+            WHEN {has_61d_official} THEN COALESCE(
+                (o.close / NULLIF(LAG(o.close, 60) OVER (PARTITION BY q.symbol ORDER BY q.trading_date ASC), 0)) - 1.0,
+                q.ret_20d * 3.0
+            )
+            ELSE q.ret_20d * 3.0
+        END AS ret_60d,
         COALESCE(q.vol_20d_annualized / 15.87, q.volatility_annualized / 15.87) AS volatility_20d,
         q.rsi_14 AS rsi_14
     FROM quant_factors_daily q
     JOIN ohlcv_daily o ON q.symbol = o.symbol AND q.trading_date = o.trading_date
     WHERE COALESCE(q.is_orphaned, 0) = 0
-      AND q.burn_in_complete = 1
       AND COALESCE(q.sessions_available, 21) >= 21
       AND q.ret_20d IS NOT NULL
       AND q.sma_20 IS NOT NULL
@@ -1397,19 +1402,23 @@ class WalkForwardMLTrainer:
                     if all_ok:
                         return pre
 
-        from src.data.price_policy import sql_verified_research_lookback_filter
+        from src.data.price_policy import sql_verified_research_lookback_filter, sql_has_pure_official_lookback
         tr_filter = sql_verified_research_lookback_filter(
             alias="o", factor_alias="q", eligibility_col="is_eligible_for_training", lookback_sessions=21
+        )
+        has_200d_official = sql_has_pure_official_lookback(
+            alias="o", eligibility_col="is_eligible_for_training", sessions=200
         )
         with self.db.get_connection() as conn:
             row = conn.execute(
                 f"""
-                SELECT q.symbol, q.trading_date, o.close, o.source AS price_source, q.sma_200
+                SELECT q.symbol, q.trading_date, o.close, o.source AS price_source,
+                       CASE WHEN {has_200d_official} THEN q.sma_200 ELSE NULL END AS sma_200
                 FROM quant_factors_daily q
                 JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
                 WHERE q.symbol = ?
                   AND COALESCE(q.is_orphaned, 0) = 0
-                  AND COALESCE(q.burn_in_complete, 1) = 1
+                  AND COALESCE(q.sessions_available, 21) >= 21
                   AND o.close IS NOT NULL AND o.close > 0
                   AND o.is_eligible_for_live_analytics = 1
                   AND {tr_filter}
