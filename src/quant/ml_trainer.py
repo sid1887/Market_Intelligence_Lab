@@ -346,8 +346,10 @@ def _load_verified_factor_panel_sqlite(
     trading_date: Optional[str] = None,
 ) -> pd.DataFrame:
     """Shared SQLite panel loader enforcing identical eligible population & columns for train and serve."""
-    from src.data.price_policy import sql_verified_research_filter
-    tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+    from src.data.price_policy import sql_verified_research_lookback_filter
+    tr_filter = sql_verified_research_lookback_filter(
+        alias="o", factor_alias="q", eligibility_col="is_eligible_for_training", lookback_sessions=21
+    )
     date_clause = "AND q.trading_date <= ?" if trading_date else ""
     params: Tuple[Any, ...] = (trading_date,) if trading_date else ()
     sql = f"""
@@ -1395,8 +1397,10 @@ class WalkForwardMLTrainer:
                     if all_ok:
                         return pre
 
-        from src.data.price_policy import sql_verified_research_filter
-        tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+        from src.data.price_policy import sql_verified_research_lookback_filter
+        tr_filter = sql_verified_research_lookback_filter(
+            alias="o", factor_alias="q", eligibility_col="is_eligible_for_training", lookback_sessions=21
+        )
         with self.db.get_connection() as conn:
             row = conn.execute(
                 f"""
@@ -1405,6 +1409,7 @@ class WalkForwardMLTrainer:
                 JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
                 WHERE q.symbol = ?
                   AND COALESCE(q.is_orphaned, 0) = 0
+                  AND COALESCE(q.burn_in_complete, 1) = 1
                   AND o.close IS NOT NULL AND o.close > 0
                   AND o.is_eligible_for_live_analytics = 1
                   AND {tr_filter}

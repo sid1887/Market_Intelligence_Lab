@@ -85,6 +85,59 @@ def sql_verified_live_analytics_filter(alias: str = "") -> str:
     )
 
 
+def sql_verified_research_lookback_filter(
+    alias: str = "o",
+    factor_alias: Optional[str] = "q",
+    eligibility_col: str = "is_eligible_for_backtest",
+    lookback_sessions: int = 21,
+    require_min_official_for_ret20: bool = False,
+) -> str:
+    """
+    Ensures both the factor date row AND its historical lookback window (up to `lookback_sessions`
+    live-analytics bars <= trading_date) satisfy `sql_verified_research_filter`.
+    Prevents mixed-provenance factors (e.g. 20 VENDOR_OBSERVED bars + 1 EXCHANGE_OFFICIAL latest bar)
+    from entering ML training or backtesting.
+    """
+    p = f"{alias}." if alias else ""
+    qp = f"{factor_alias}." if factor_alias else ""
+    n = max(1, int(lookback_sessions))
+    base_filter = sql_verified_research_filter(alias=alias, eligibility_col=eligibility_col)
+    live_lb_filter = sql_verified_live_analytics_filter(alias="o_lb")
+    research_lb_filter = sql_verified_research_filter(alias="lb", eligibility_col=eligibility_col)
+    research_cnt_filter = sql_verified_research_filter(alias="o_cnt", eligibility_col=eligibility_col)
+
+    no_provisional_in_lb = (
+        f"NOT EXISTS ("
+        f"SELECT 1 FROM ("
+        f"SELECT o_lb.symbol, o_lb.trading_date, o_lb.series, o_lb.is_synthetic, "
+        f"o_lb.{eligibility_col}, o_lb.price_basis, o_lb.provenance_class, o_lb.data_status, o_lb.source "
+        f"FROM ohlcv_daily o_lb "
+        f"WHERE o_lb.symbol = {p}symbol "
+        f"AND o_lb.trading_date <= {p}trading_date "
+        f"AND {live_lb_filter} "
+        f"ORDER BY o_lb.trading_date DESC "
+        f"LIMIT {n}"
+        f") lb "
+        f"WHERE NOT ({research_lb_filter})"
+        f")"
+    )
+    burn_in_guard = f"AND COALESCE({qp}burn_in_complete, 1) = 1 " if factor_alias else ""
+    if factor_alias and require_min_official_for_ret20:
+        ret20_guard = (
+            f"AND ({qp}ret_20d IS NULL OR ("
+            f"SELECT COUNT(*) FROM ("
+            f"SELECT 1 FROM ohlcv_daily o_cnt "
+            f"WHERE o_cnt.symbol = {p}symbol "
+            f"AND o_cnt.trading_date <= {p}trading_date "
+            f"AND {research_cnt_filter} "
+            f"ORDER BY o_cnt.trading_date DESC "
+            f"LIMIT {n}"
+            f")) >= {n})"
+        )
+        return f"({base_filter} {burn_in_guard}AND {no_provisional_in_lb} {ret20_guard})"
+    return f"({base_filter} {burn_in_guard}AND {no_provisional_in_lb})"
+
+
 def is_valid_ohlcv(
     open_p: Optional[float],
     high_p: Optional[float],

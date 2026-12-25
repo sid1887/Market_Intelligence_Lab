@@ -237,8 +237,10 @@ class PortfolioBacktester:
 
     def get_available_date_bounds(self) -> Dict[str, str]:
         """Returns the earliest and latest available trading dates with verified multi-stock data."""
-        from src.data.price_policy import sql_verified_research_filter
-        bt_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_backtest")
+        from src.data.price_policy import sql_verified_research_lookback_filter
+        bt_filter = sql_verified_research_lookback_filter(
+            alias="o", factor_alias="q", eligibility_col="is_eligible_for_backtest", lookback_sessions=21
+        )
         with self.db.get_connection() as conn:
             cur = conn.execute(f"""
                 SELECT MIN(q.trading_date) as min_d, MAX(q.trading_date) as max_d
@@ -322,8 +324,10 @@ class PortfolioBacktester:
                     pri_prices[d] = val
 
         # 2. Pre-fetch equal-weighted daily market return for fallback (true arithmetic mean of verified stock returns)
-        from src.data.price_policy import sql_verified_research_filter
-        bt_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_backtest")
+        from src.data.price_policy import sql_verified_research_lookback_filter
+        bt_filter = sql_verified_research_lookback_filter(
+            alias="o", factor_alias="q", eligibility_col="is_eligible_for_backtest", lookback_sessions=21
+        )
         with self.db.get_connection() as conn:
             cur = conn.execute(f"""
                 SELECT q.trading_date, AVG(q.ret_1d) as avg_ret
@@ -438,8 +442,10 @@ class PortfolioBacktester:
                 logger.debug(f"ML extraction failed on {as_of_date}, falling back to factor ledger: {ml_err}")
 
         # Fallback to verified factor database ranking (excludes provisional/unverified vendor rows)
-        from src.data.price_policy import sql_verified_research_filter
-        bt_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_backtest")
+        from src.data.price_policy import sql_verified_research_lookback_filter
+        bt_filter = sql_verified_research_lookback_filter(
+            alias="o", factor_alias="q", eligibility_col="is_eligible_for_backtest", lookback_sessions=21
+        )
         with self.db.get_connection() as conn:
             cur = conn.execute(f"""
                 SELECT q.symbol, COALESCE(q.ret_20d, 0.0), COALESCE(q.ret_5d, 0.0), COALESCE(q.ret_1d, 0.0),

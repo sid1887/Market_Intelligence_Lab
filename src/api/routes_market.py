@@ -1902,7 +1902,9 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                 verified_filter = sql_verified_live_analytics_filter()
                 with manager.db.get_connection() as conn:
                     df = pd.read_sql_query(f"""
-                        SELECT symbol, trading_date, COALESCE(NULLIF(adj_close, 0), close) AS effective_close
+                        SELECT symbol, trading_date,
+                               COALESCE(NULLIF(adj_close, 0), close) AS effective_close,
+                               COALESCE(provenance_class, '') AS provenance_class
                         FROM ohlcv_daily
                         WHERE {verified_filter}
                           AND COALESCE(NULLIF(adj_close, 0), close) > 0
@@ -1924,13 +1926,24 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                     group = group.tail(250)
                     closes = group["effective_close"].astype(float).values
                     dates = group["trading_date"].values
+                    provs = group["provenance_class"].tolist()
+                    trailing_official_count = 0
+                    for prov in reversed(provs):
+                        if prov == "EXCHANGE_OFFICIAL":
+                            trailing_official_count += 1
+                        else:
+                            break
+                    lookback_is_official = int(len(provs) >= 21 and all(p == "EXCHANGE_OFFICIAL" for p in provs[-21:]))
                     ret_1d = float(closes[-1] / closes[-2] - 1.0)
                     ret_5d = float(closes[-1] / closes[-6] - 1.0) if len(closes) >= 6 else None
                     ret_20d = float(closes[-1] / closes[-21] - 1.0) if len(closes) >= 21 else None
                     sma_20 = float(closes[-20:].mean()) if len(closes) >= 20 else None
                     sma_50 = float(closes[-50:].mean()) if len(closes) >= 50 else None
                     sma_200 = float(closes[-200:].mean()) if len(closes) >= 200 else None
-                    factor_updates.append((sym, str(dates[-1]), ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, now_iso))
+                    factor_updates.append((
+                        sym, str(dates[-1]), trailing_official_count, lookback_is_official,
+                        ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, now_iso,
+                    ))
 
                 if _deadline_exceeded():
                     logger.warning(f"[CLOUD-INGEST] Job deadline ({job_timeout_sec}s) reached before factor persistence; skipping write transaction.")
@@ -1939,9 +1952,12 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
                     with manager.db.write_transaction() as conn:
                         conn.executemany("""
                             INSERT INTO quant_factors_daily (
-                                symbol, trading_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                symbol, trading_date, sessions_available, burn_in_complete,
+                                ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(symbol, trading_date) DO UPDATE SET
+                                sessions_available=excluded.sessions_available,
+                                burn_in_complete=excluded.burn_in_complete,
                                 ret_1d=excluded.ret_1d,
                                 ret_5d=excluded.ret_5d,
                                 ret_20d=excluded.ret_20d,

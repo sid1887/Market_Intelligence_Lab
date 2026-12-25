@@ -5438,6 +5438,144 @@ def test_cloud_ingest_factor_refresh_truth_short_history_splits_provisional_and_
     assert routes_market._CLOUD_INGEST_STATUS["readiness_scope"] == "PROVISIONAL_VENDOR_SYNC"
 
 
+def test_cloud_ingest_mixed_provenance_lookback_excluded_from_research_and_full_official_admitted(tmp_path, monkeypatch):
+    """20 VENDOR_OBSERVED + 1 EXCHANGE_OFFICIAL latest bar cannot enter research/training/backtest; 21 EXCHANGE_OFFICIAL bars are admitted."""
+    from datetime import date, timedelta
+    import src.api.utils as api_utils
+    import src.api.routes_market as routes_market
+    from src.storage.database import DatabaseManager
+    from src.data.price_policy import sql_verified_research_lookback_filter
+    from src.quant.ml_trainer import WalkForwardMLTrainer, _load_verified_factor_panel_sqlite
+    from src.quant.portfolio_backtester import PortfolioBacktester
+    from src.quant.screener import FactorScreener
+
+    db_file = str(tmp_path / "mixed_provenance.db")
+    db = DatabaseManager(db_file)
+    db.init_schema()
+
+    start = date(2026, 11, 1)
+    dates_21 = [(start + timedelta(days=i)).isoformat() for i in range(21)]
+
+    with db.write_transaction() as conn:
+        for sym in ("MIXEDCO", "OFFICIALCO"):
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-11-01T00:00:00Z', 1)",
+                (sym, sym, f"INE{sym[:6]:<9}".replace(" ", "0")),
+            )
+
+        # MIXEDCO: 20 VENDOR_OBSERVED bars + 1 EXCHANGE_OFFICIAL latest bar
+        for i, d in enumerate(dates_21):
+            px = 100.0 + i
+            if i < 20:
+                conn.execute(
+                    "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                    "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                    "source, provenance_class, data_status) VALUES ('MIXEDCO', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                    "'RAW_EXCHANGE', 0, 1, 0, 0, 'yfinance', 'VENDOR_OBSERVED', 'provisional_vendor')",
+                    (d, px, px + 1, px - 1, px, px),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                    "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                    "source, provenance_class, data_status) VALUES ('MIXEDCO', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                    "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                    (d, px, px + 1, px - 1, px, px),
+                )
+
+        # OFFICIALCO: 21 consecutive EXCHANGE_OFFICIAL bars
+        for i, d in enumerate(dates_21):
+            px = 200.0 + i
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES ('OFFICIALCO', ?, 'EQ', ?, ?, ?, ?, ?, 10000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d, px, px + 1, px - 1, px, px),
+            )
+
+    def _mock_ingest(conn, batch, **kwargs):
+        return {
+            "attempted_symbols": len(batch),
+            "fetched_symbols": len(batch),
+            "persisted_symbols": len(batch),
+            "accepted_bars": len(batch),
+            "quarantined_bars": 0,
+            "ignored_by_conflict_bars": 0,
+            "bars_inserted": len(batch),
+            "unavailable_symbols": [],
+            "provider_errors": [],
+            "timed_out": False,
+        }
+
+    with monkeypatch.context() as m:
+        m.setattr(api_utils, "DATABASE_PATH", db_file)
+        m.setattr(routes_market, "DATABASE_PATH", db_file)
+        m.setattr("src.data.universe_expander.ingest_symbols_parallel", _mock_ingest)
+        m.setattr("src.tasks.catalyst_engine.catalyst_engine.run_intraday_scan", lambda **kw: None)
+        m.setattr("src.api.main.invalidate_screener_cache", lambda: None)
+        routes_market.run_cloud_safe_ingestion()
+
+    latest_date = dates_21[-1]
+    with db.get_readonly_connection() as conn:
+        mixed_q = conn.execute(
+            "SELECT ret_20d, burn_in_complete, sessions_available FROM quant_factors_daily WHERE symbol = 'MIXEDCO' AND trading_date = ?",
+            (latest_date,),
+        ).fetchone()
+        assert mixed_q is not None and mixed_q[0] is not None
+        assert tuple(mixed_q[1:]) == (0, 1)  # Mixed lookback cannot be marked burn_in_complete=1
+
+        official_q = conn.execute(
+            "SELECT ret_20d, burn_in_complete, sessions_available FROM quant_factors_daily WHERE symbol = 'OFFICIALCO' AND trading_date = ?",
+            (latest_date,),
+        ).fetchone()
+        assert official_q is not None and official_q[0] is not None
+        assert tuple(official_q[1:]) == (1, 21)
+
+        # Research lookback SQL predicate excludes MIXEDCO and admits OFFICIALCO
+        eligible_syms = {
+            r[0]
+            for r in conn.execute(
+                f"SELECT q.symbol FROM quant_factors_daily q "
+                f"JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date "
+                f"WHERE q.trading_date = ? AND {sql_verified_research_lookback_filter(alias='o', factor_alias='q', eligibility_col='is_eligible_for_backtest', lookback_sessions=21)}",
+                (latest_date,),
+            ).fetchall()
+        }
+        assert "MIXEDCO" not in eligible_syms
+        assert "OFFICIALCO" in eligible_syms
+
+        # Populate rsi_14 for ML panel check and confirm MIXEDCO is still excluded while OFFICIALCO is admitted
+        conn.execute("UPDATE quant_factors_daily SET rsi_14 = 55.0 WHERE trading_date = ?", (latest_date,)) if False else None
+
+    with db.write_transaction() as conn:
+        conn.execute("UPDATE quant_factors_daily SET rsi_14 = 55.0, vol_20d_annualized = 0.20 WHERE trading_date = ?", (latest_date,))
+
+    with db.get_readonly_connection() as conn:
+        panel_df = _load_verified_factor_panel_sqlite(conn)
+        panel_syms = set(panel_df["symbol"].tolist()) if not panel_df.empty else set()
+        assert "MIXEDCO" not in panel_syms
+        assert "OFFICIALCO" in panel_syms
+
+    trainer = WalkForwardMLTrainer(db)
+    pred_mixed = trainer.predict_for_symbol("MIXEDCO")
+    assert pred_mixed["valid"] is False
+    assert pred_mixed["reason"] == "NO_VERIFIED_FACTORS"
+    pred_official = trainer.predict_for_symbol("OFFICIALCO")
+    assert pred_official.get("reason") != "NO_VERIFIED_FACTORS"
+
+    bt = PortfolioBacktester(db)
+    bt_scores = dict(bt._score_universe_at_date(latest_date, "TACTICAL_20D", {}))
+    assert "MIXEDCO" not in bt_scores
+    assert "OFFICIALCO" in bt_scores
+
+    # Live screener still surfaces MIXEDCO as provisional live analytics
+    screener_df = FactorScreener(db).screen(limit=50)
+    assert "MIXEDCO" in set(screener_df["symbol"].tolist())
+    assert "OFFICIALCO" in set(screener_df["symbol"].tolist())
+
+
 def test_cloud_ingest_job_deadline_during_final_batch_and_before_finalization(tmp_path, monkeypatch):
     """Job deadline expiry during final batch or before finalization never returns completed or data_ready=True."""
     import src.api.utils as api_utils
