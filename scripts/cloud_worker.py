@@ -805,6 +805,62 @@ def build_eod_delta_payload(
     }
 
 
+def _extract_snapshot_table_stats(snap_obj: Dict[str, Any], table_name: str) -> tuple[int, Optional[str]]:
+    """Extracts (row_count, max_trading_date) from either columnar {'__cols__', '__rows__'} or legacy list-of-dicts tables."""
+    raw = snap_obj.get(table_name)
+    if raw is None:
+        return 0, None
+
+    if isinstance(raw, dict):
+        cols = raw.get("__cols__")
+        rows = raw.get("__rows__")
+        if not isinstance(cols, list) or not isinstance(rows, list):
+            raise RuntimeError(
+                f"Malformed columnar snapshot table {table_name!r}: expected '__cols__' and '__rows__' lists."
+            )
+        if not rows:
+            return 0, None
+        dt_idx = cols.index("trading_date") if "trading_date" in cols else None
+        dates: List[str] = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)):
+                raise RuntimeError(f"Malformed columnar row in snapshot table {table_name!r}.")
+            if dt_idx is not None and dt_idx < len(row) and row[dt_idx]:
+                dates.append(str(row[dt_idx]).strip())
+        return len(rows), (max(dates) if dates else None)
+
+    if isinstance(raw, list):
+        if not raw:
+            return 0, None
+        dates = []
+        for row in raw:
+            if not isinstance(row, dict):
+                raise RuntimeError(f"Malformed legacy row in snapshot table {table_name!r}: expected dict.")
+            dt_val = row.get("trading_date")
+            if dt_val:
+                dates.append(str(dt_val).strip())
+        return len(raw), (max(dates) if dates else None)
+
+    raise RuntimeError(f"Malformed snapshot table {table_name!r}: unexpected type {type(raw).__name__}.")
+
+
+def verify_exported_snapshot_metadata(snap_file: Path, meta_file: Path) -> Dict[str, Any]:
+    """Verifies snapshot SHA-256, row counts, max_ohlcv_date, freshness, and sync status matching cloud_eod_sync.yml."""
+    import hashlib
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    actual_sha = hashlib.sha256(snap_file.read_bytes()).hexdigest()
+    assert actual_sha == meta["snapshot_sha256"], "Snapshot SHA-256 mismatch vs export metadata!"
+    assert meta["ohlcv_rows"] > 0, "Exported snapshot has 0 OHLCV rows!"
+    assert meta.get("max_ohlcv_date"), "Exported snapshot missing max_ohlcv_date!"
+    assert (
+        meta.get("snapshot_age_days") is not None
+        and meta["snapshot_age_days"] <= meta.get("max_allowed_age_days", 5)
+    ), f"Exported snapshot too stale: age={meta.get('snapshot_age_days')}d"
+    assert meta.get("synced") is True, "Backend EOD sync did not succeed (synced != True)!"
+    return meta
+
+
 def run_eod_sync_pipeline(
     backend_url: str,
     token: str,
@@ -813,6 +869,8 @@ def run_eod_sync_pipeline(
     skip_ingest: bool = False,
     lookback_days: int = 10,
     snapshot_days: int = 260,
+    snapshot_output_path: Optional[str] = None,
+    snapshot_meta_output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Daily EOD OHLCV + Total-Return Factor Sync Pipeline:
@@ -910,9 +968,10 @@ def run_eod_sync_pipeline(
         import hashlib
         from src.storage.cloud_snapshot import export_cloud_snapshot
 
+        snapshot_target = snapshot_output_path or "data/cloud_seed_snapshot.json.gz"
         snapshot_path = export_cloud_snapshot(
             db,
-            output_path="data/cloud_seed_snapshot.json.gz",
+            output_path=snapshot_target,
             max_ohlcv_days=snapshot_days,
         )
         snap_file = Path(snapshot_path)
@@ -921,19 +980,18 @@ def run_eod_sync_pipeline(
         snap_sha = hashlib.sha256(snap_file.read_bytes()).hexdigest()
         with gzip.open(snap_file, "rt", encoding="utf-8") as gz_f:
             snap_obj = json.load(gz_f)
-        ohlcv_rows_list = snap_obj.get("ohlcv_daily") or []
-        factor_rows_list = snap_obj.get("quant_factors_daily") or []
-        ohlcv_cnt = len(ohlcv_rows_list)
-        factor_cnt = len(factor_rows_list)
+        ohlcv_cnt, max_ohlcv_dt = _extract_snapshot_table_stats(snap_obj, "ohlcv_daily")
+        factor_cnt, max_factor_dt = _extract_snapshot_table_stats(snap_obj, "quant_factors_daily")
         if ohlcv_cnt == 0:
             raise RuntimeError("Snapshot export verification failed: exported snapshot has 0 ohlcv_daily rows.")
-        max_ohlcv_dt = max((r.get("trading_date") or "" for r in ohlcv_rows_list if isinstance(r, dict)), default=None)
-        max_factor_dt = max((r.get("trading_date") or "" for r in factor_rows_list if isinstance(r, dict)), default=None)
-        snap_age_days = None
-        if max_ohlcv_dt:
-            snap_age_days = (datetime.now(timezone.utc).date() - datetime.strptime(max_ohlcv_dt, "%Y-%m-%d").date()).days
+        if not max_ohlcv_dt:
+            raise RuntimeError("Snapshot export verification failed: exported ohlcv_daily has no trading_date values.")
+        snap_age_days = (
+            datetime.datetime.now(datetime.timezone.utc).date()
+            - datetime.datetime.strptime(max_ohlcv_dt, "%Y-%m-%d").date()
+        ).days
         meta_payload = {
-            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "exported_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "snapshot_path": str(snap_file),
             "snapshot_sha256": snap_sha,
             "ohlcv_rows": ohlcv_cnt,
@@ -947,9 +1005,10 @@ def run_eod_sync_pipeline(
             "durable_runtime_source": False,
             "note": "Audit artifact only; runtime cold-start durability requires authorized Git/object-store persistence.",
         }
-        snapshot_meta_path = Path("data/cloud_seed_snapshot_export_meta.json")
+        snapshot_meta_path = Path(snapshot_meta_output_path or "data/cloud_seed_snapshot_export_meta.json")
+        snapshot_meta_path.parent.mkdir(parents=True, exist_ok=True)
         snapshot_meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
-        logger.info(f"[EOD-SYNC] Verified exported cloud seed snapshot: {snapshot_path} (sha256={snap_sha[:12]}..., ohlcv={ohlcv_cnt})")
+        logger.info(f"[EOD-SYNC] Verified exported cloud seed snapshot: {snapshot_path} (sha256={snap_sha[:12]}..., ohlcv={ohlcv_cnt}, max_ohlcv={max_ohlcv_dt})")
 
     return {
         "latest_date": delta["latest_date"],

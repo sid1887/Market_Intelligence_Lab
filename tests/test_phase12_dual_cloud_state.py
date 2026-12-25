@@ -186,3 +186,108 @@ def test_c09_lifespan_shutdown_calls_flush_sync_and_handles_failure(tmp_path, mo
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         wl_count = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
         assert wl_count >= 1
+
+
+def test_extract_snapshot_table_stats_columnar_legacy_empty_and_malformed():
+    """cloud_worker._extract_snapshot_table_stats supports columnar and legacy formats and rejects malformed tables."""
+    import pytest
+    from scripts.cloud_worker import _extract_snapshot_table_stats
+
+    # 1. Columnar __cols__ / __rows__
+    col_snap = {
+        "ohlcv_daily": {
+            "__cols__": ["symbol", "trading_date", "close"],
+            "__rows__": [
+                ["TCS", "2026-12-23", 4100.0],
+                ["TCS", "2026-12-24", 4125.0],
+                ["INFY", "2026-12-22", 1800.0],
+            ],
+        }
+    }
+    assert _extract_snapshot_table_stats(col_snap, "ohlcv_daily") == (3, "2026-12-24")
+
+    # 2. Legacy list of dicts
+    leg_snap = {
+        "ohlcv_daily": [
+            {"symbol": "TCS", "trading_date": "2026-12-20"},
+            {"symbol": "TCS", "trading_date": "2026-12-24"},
+        ]
+    }
+    assert _extract_snapshot_table_stats(leg_snap, "ohlcv_daily") == (2, "2026-12-24")
+
+    # 3. Empty & missing dates
+    assert _extract_snapshot_table_stats({}, "ohlcv_daily") == (0, None)
+    assert _extract_snapshot_table_stats({"ohlcv_daily": []}, "ohlcv_daily") == (0, None)
+    assert _extract_snapshot_table_stats({"ohlcv_daily": {"__cols__": ["symbol"], "__rows__": []}}, "ohlcv_daily") == (0, None)
+    assert _extract_snapshot_table_stats({"ohlcv_daily": {"__cols__": ["symbol"], "__rows__": [["TCS"]]}}, "ohlcv_daily") == (1, None)
+
+    # 4. Malformed structures raise RuntimeError
+    with pytest.raises(RuntimeError):
+        _extract_snapshot_table_stats({"ohlcv_daily": {"bad": 1}}, "ohlcv_daily")
+    with pytest.raises(RuntimeError):
+        _extract_snapshot_table_stats({"ohlcv_daily": ["not-a-dict"]}, "ohlcv_daily")
+    with pytest.raises(RuntimeError):
+        _extract_snapshot_table_stats({"ohlcv_daily": {"__cols__": ["symbol"], "__rows__": ["not-a-list"]}}, "ohlcv_daily")
+
+
+def test_run_eod_sync_pipeline_real_snapshot_export_and_workflow_gate_agreement(tmp_path, monkeypatch):
+    """End-to-end run_eod_sync_pipeline exports columnar snapshot, computes real counts/dates, and passes workflow gate."""
+    from datetime import datetime, timezone
+    from scripts.cloud_worker import run_eod_sync_pipeline, verify_exported_snapshot_metadata
+
+    db_file = tmp_path / "eod_test.db"
+    db = DatabaseManager(str(db_file))
+    db.init_schema()
+    today_str = datetime.now(timezone.utc).date().isoformat()
+
+    with db.write_transaction() as conn:
+        for sym in ("TCS", "INFY"):
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master (symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-11-01T00:00:00Z', 1)",
+                (sym, sym, f"INE{sym:<9}".replace(" ", "0")),
+            )
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_training, is_eligible_for_backtest, "
+                "source, provenance_class, data_status) VALUES (?, ?, 'EQ', 100.0, 102.0, 99.0, 101.0, 101.0, 50000, "
+                "'RAW_EXCHANGE', 0, 1, 1, 1, 'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (sym, today_str),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, sessions_available, burn_in_complete, ret_1d, ret_5d, ret_20d) "
+                "VALUES (?, ?, 21, 0, 0.01, 0.02, 0.05)",
+                (sym, today_str),
+            )
+
+    class _MockResp:
+        status_code = 200
+        text = '{"status": "ok"}'
+
+        def json(self):
+            return {"counts": {"ohlcv_upserted": 2, "factors_upserted": 2}}
+
+    monkeypatch.setattr("scripts.cloud_worker._request_with_wake", lambda *a, **kw: _MockResp())
+
+    snap_out = tmp_path / "cloud_seed_snapshot.json.gz"
+    meta_out = tmp_path / "cloud_seed_snapshot_export_meta.json"
+    res = run_eod_sync_pipeline(
+        backend_url="https://mock-render.local",
+        token="test-token",
+        db_path=str(db_file),
+        dry_run=False,
+        skip_ingest=True,
+        lookback_days=5,
+        snapshot_days=260,
+        snapshot_output_path=str(snap_out),
+        snapshot_meta_output_path=str(meta_out),
+    )
+    assert res["synced"] is True
+    assert snap_out.exists() and meta_out.exists()
+
+    meta = verify_exported_snapshot_metadata(snap_out, meta_out)
+    assert meta["ohlcv_rows"] == 2
+    assert meta["factor_rows"] == 2
+    assert meta["max_ohlcv_date"] == today_str
+    assert meta["max_factor_date"] == today_str
+    assert meta["snapshot_age_days"] == 0
