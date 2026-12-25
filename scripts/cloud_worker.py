@@ -850,14 +850,19 @@ def verify_exported_snapshot_metadata(snap_file: Path, meta_file: Path) -> Dict[
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     actual_sha = hashlib.sha256(snap_file.read_bytes()).hexdigest()
-    assert actual_sha == meta["snapshot_sha256"], "Snapshot SHA-256 mismatch vs export metadata!"
-    assert meta["ohlcv_rows"] > 0, "Exported snapshot has 0 OHLCV rows!"
-    assert meta.get("max_ohlcv_date"), "Exported snapshot missing max_ohlcv_date!"
-    assert (
-        meta.get("snapshot_age_days") is not None
-        and meta["snapshot_age_days"] <= meta.get("max_allowed_age_days", 5)
-    ), f"Exported snapshot too stale: age={meta.get('snapshot_age_days')}d"
-    assert meta.get("synced") is True, "Backend EOD sync did not succeed (synced != True)!"
+    if actual_sha != meta.get("snapshot_sha256"):
+        raise RuntimeError("Snapshot SHA-256 mismatch vs export metadata!")
+    if int(meta.get("ohlcv_rows") or 0) <= 0:
+        raise RuntimeError("Exported snapshot has 0 OHLCV rows!")
+    if not meta.get("max_ohlcv_date"):
+        raise RuntimeError("Exported snapshot missing max_ohlcv_date!")
+    if (
+        meta.get("snapshot_age_days") is None
+        or meta["snapshot_age_days"] > meta.get("max_allowed_age_days", 5)
+    ):
+        raise RuntimeError(f"Exported snapshot too stale: age={meta.get('snapshot_age_days')}d")
+    if meta.get("synced") is not True:
+        raise RuntimeError("Backend EOD sync did not succeed (synced != True)!")
     return meta
 
 
@@ -1035,9 +1040,19 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["news", "news_radar", "eod", "ml", "backfill", "full_harvest", "all"],
+        choices=["news", "news_radar", "eod", "ml", "backfill", "full_harvest", "verify_snapshot", "all"],
         default="all",
-        help="Pipeline mode to execute: 'news'/'news_radar', 'eod', 'ml', 'backfill', 'full_harvest', or 'all' (default: all)"
+        help="Pipeline mode to execute: 'news'/'news_radar', 'eod', 'ml', 'backfill', 'full_harvest', 'verify_snapshot', or 'all' (default: all)"
+    )
+    parser.add_argument(
+        "--snapshot-path",
+        default="data/cloud_seed_snapshot.json.gz",
+        help="Path to exported snapshot for verify_snapshot mode"
+    )
+    parser.add_argument(
+        "--snapshot-meta-path",
+        default="data/cloud_seed_snapshot_export_meta.json",
+        help="Path to exported snapshot metadata JSON for verify_snapshot mode"
     )
     parser.add_argument(
         "--dry-run",
@@ -1061,6 +1076,19 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.mode == "verify_snapshot":
+        meta = verify_exported_snapshot_metadata(Path(args.snapshot_path), Path(args.snapshot_meta_path))
+        print(
+            f"[EOD-GATE] Fresh snapshot verified: max_ohlcv={meta['max_ohlcv_date']} "
+            f"ohlcv={meta['ohlcv_rows']} factors={meta['factor_rows']} synced={meta['synced']} "
+            f"sha256={meta['snapshot_sha256'][:12]}..."
+        )
+        print(
+            "[EOD-GATE] NOTICE: Uploaded Actions artifact is an audit artifact only; "
+            "Render cold-start runtime durability requires an authorized external store or Git persistence."
+        )
+        return
 
     logger.info("=====================================================")
     logger.info("   Market Intelligence Lab — Cloud Compute Worker   ")

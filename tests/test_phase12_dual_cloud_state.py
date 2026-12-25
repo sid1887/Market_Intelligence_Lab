@@ -291,3 +291,74 @@ def test_run_eod_sync_pipeline_real_snapshot_export_and_workflow_gate_agreement(
     assert meta["max_ohlcv_date"] == today_str
     assert meta["max_factor_date"] == today_str
     assert meta["snapshot_age_days"] == 0
+
+
+def test_cloud_eod_sync_workflow_verify_snapshot_command(tmp_path):
+    """Execute the exact Step 6 command from cloud_eod_sync.yml against valid, stale, missing-date, and corrupt snapshots."""
+    import gzip
+    import hashlib
+    import json
+    import shutil
+    import subprocess
+    import sys
+    import yaml
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    wf = yaml.safe_load((repo_root / ".github/workflows/cloud_eod_sync.yml").read_text(encoding="utf-8"))
+    steps = wf["jobs"]["run-eod-sync"]["steps"]
+    verify_step = next(s for s in steps if s.get("name") == "Verify Fresh Snapshot Export & Metadata Checksum")
+    cmd_line = verify_step["run"].strip()
+    assert "--mode verify_snapshot" in cmd_line
+
+    # Prepare an isolated workspace mirroring scripts/ and data/ paths so the exact workflow command runs unmodified
+    work_dir = tmp_path / "wf_exec"
+    (work_dir / "data").mkdir(parents=True)
+    shutil.copytree(repo_root / "scripts", work_dir / "scripts")
+    snap_path = work_dir / "data" / "cloud_seed_snapshot.json.gz"
+    meta_path = work_dir / "data" / "cloud_seed_snapshot_export_meta.json"
+
+    with gzip.open(snap_path, "wt", encoding="utf-8") as gz:
+        json.dump({"ohlcv_daily": {"__cols__": ["symbol", "trading_date"], "__rows__": [["TCS", "2026-12-25"]]}}, gz)
+    snap_sha = hashlib.sha256(snap_path.read_bytes()).hexdigest()
+
+    valid_meta = {
+        "snapshot_sha256": snap_sha,
+        "ohlcv_rows": 1,
+        "factor_rows": 1,
+        "max_ohlcv_date": "2026-12-25",
+        "snapshot_age_days": 0,
+        "max_allowed_age_days": 5,
+        "synced": True,
+    }
+    meta_path.write_text(json.dumps(valid_meta), encoding="utf-8")
+
+    # Replace bare `python` with sys.executable while keeping the exact workflow arguments
+    wf_args = cmd_line.split()[1:]
+    env = {"PYTHONPATH": str(repo_root), "PATH": ""}
+
+    # 1. Valid case -> exit 0
+    ok = subprocess.run([sys.executable] + wf_args, cwd=str(work_dir), env=env, text=True, capture_output=True)
+    assert ok.returncode == 0, ok.stderr
+    assert "[EOD-GATE] Fresh snapshot verified:" in ok.stdout
+
+    # 2. Stale case -> non-zero
+    stale_meta = {**valid_meta, "snapshot_age_days": 12}
+    meta_path.write_text(json.dumps(stale_meta), encoding="utf-8")
+    stale = subprocess.run([sys.executable] + wf_args, cwd=str(work_dir), env=env, text=True, capture_output=True)
+    assert stale.returncode != 0
+    assert "too stale" in stale.stderr
+
+    # 3. Missing max_ohlcv_date -> non-zero
+    missing_dt_meta = {**valid_meta, "max_ohlcv_date": None}
+    meta_path.write_text(json.dumps(missing_dt_meta), encoding="utf-8")
+    missing_dt = subprocess.run([sys.executable] + wf_args, cwd=str(work_dir), env=env, text=True, capture_output=True)
+    assert missing_dt.returncode != 0
+    assert "missing max_ohlcv_date" in missing_dt.stderr
+
+    # 4. Checksum mismatch -> non-zero
+    bad_sha_meta = {**valid_meta, "snapshot_sha256": "0" * 64}
+    meta_path.write_text(json.dumps(bad_sha_meta), encoding="utf-8")
+    bad_sha = subprocess.run([sys.executable] + wf_args, cwd=str(work_dir), env=env, text=True, capture_output=True)
+    assert bad_sha.returncode != 0
+    assert "SHA-256 mismatch" in bad_sha.stderr
