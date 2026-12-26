@@ -1,131 +1,103 @@
-# Part A Production Execution Package & Controlled Checklist
+# Part A Controlled Production Execution Package
 
-**Baseline Commit:** `9f2bcef` (`main`, `6` commits ahead of `origin/main` `c6e2519`, clean working tree)  
+**Release Baseline:** `d0ad7c6+` (`9f2bcef` code/test baseline + execution package; `main` ahead of `origin/main` `c6e2519`, clean working tree)
+**12-Shard Local CI Evidence (`9f2bcef`):** `544 passed, 2 skipped, 0 failed`, `SUM_WALL = 425.48s`, `MAX_WALL = 92.98s` (**Timing Exceptions:** `phase7-tournament = 92.98s` and `phase10-multimodal = 60.07s` exceed `60s`; remaining `10` shards `<= 34.10s`; GitHub-hosted CI timing pending push)
 **Protected Originals (Pre-Execution SHA-256):**
 - `data/market_lab.db`: `7de5ed626202b1596482c06998b656b1233b542ab633f5864055f32542986cbe`
 - `data/cloud_seed_snapshot.json.gz`: `38c923ca37f43940c024bad356e9e044b6894afbc6ebf771664afcf5690d3191`
 - `data/pit_warehouse_manifest.json`: `1ff3e7fa3582673f424b0b589b20afebc926fa701cb1682d462c1856dc6bcf1e`
 - `data/archive/bhavcopy_15y.milz`: `6b2b666c1e7dd85297113fce0afc7ed20321016cfd4f5b2875f12c2ce72b7094`
 
-**Status:** **Local preparation complete; awaiting explicit maintainer authorization.** No production DB mutation, snapshot publication, push, workflow dispatch, or model promotion has been executed.
+---
+
+## 1. Data Ownership, Transfer Routes & Render Persistence
+
+| Store / Artifact | Ownership & Location | Persistence Across Render Restart | Route from Repaired Warehouse |
+| :--- | :--- | :--- | :--- |
+| **Authoritative Part A Warehouse** | Local `data/market_lab.db` (`608 MiB`) + `data/archive/bhavcopy_15y.milz` (`68.14 MiB`) + `data/raw/bhavcopies/` (`1,303` zips) | Local persistent disk (not directly mounted on Render) | Built on `/tmp/mil_parta_staging/market_lab_staging.db`, then atomically swapped onto `data/market_lab.db` |
+| **Render Runtime Market DB** | Ephemeral SQLite inside `mil-quant-backend` container | **Ephemeral** — reset to `data/cloud_seed_snapshot.json.gz` on every Render restart (`/internal/sync` deltas are lost on restart unless persisted to snapshot) | Hydrated at cold start from `data/cloud_seed_snapshot.json.gz` (`< 4.5 MB`, `max_ohlcv_days=45, max_factor_days=10`) + incremental `/api/v1/internal/sync` |
+| **Render Mutable User State** | `MUTABLE_USER_TABLES` (`24` tables) | **Durable** — synced by `DurableStateManager` (`src/storage/durable_state.py`) to Azure Blob `mil-durable-state` (with GitHub failover) | Preserved across Render restarts and local DB cutover via `export_mutable_state()` / `restore_mutable_state()` |
+| **ML Research Dataset** | Azure Blob `mil-durable-state/cloud_research_snapshot.json.gz` + `data/research_snapshot_manifest.json` | **Durable** in Azure Blob Storage | Exported from repaired warehouse via `export_research_snapshot(..., max_ohlcv_days=750, max_factor_days=500, research_only=True)`, consumed by `cloud_ml_tournament.yml` |
 
 ---
 
-## 1. Active Writers & Maintenance Window
+## 2. Proven Backup & WAL-Safe Restore Procedure
 
-- **Active Writers to Halt Before Cutover:**
-  - Local `uvicorn` / FastAPI `DurableJobWorker` (if running locally against `data/market_lab.db`).
-  - Scheduled `.github/workflows/cloud_eod_sync.yml` & `.github/workflows/cloud_ml_tournament.yml` (do not dispatch concurrently during Part A backfill).
-  - Any ad-hoc local backfill/compaction scripts.
-- **Estimated Maintenance Window:** `15–25 minutes` for local DB backup, official Bhavcopy/TRI backfill, parallel factor recomputation, dual snapshot export/verification, and rollback readiness.
+**Measured Disposable Rehearsal (`/tmp/parta_restore_rehearsal`, `2026-12-26`):**
+- `sqlite3.Connection.backup` of full `608 MiB` `market_lab.db` + `PRAGMA integrity_check` + `PRAGMA foreign_key_check`: **`13.408s`** (`687,745` OHLCV rows).
+- WAL-safe restore (capture post-backup `export_mutable_state()`, remove `-wal`/`-shm` sidecars with zero active writers, atomic `os.replace`, verify `integrity_check = ok` & `0` FK errors, re-apply `restore_mutable_state()` across `24` `MUTABLE_USER_TABLES`): **`10.602s`**, **`687,745 == 687,745` OHLCV rows**, **`post_backup_acct_preserved = True`** (`497,853` → `497,874` user-state bytes).
 
----
-
-## 2. Stop / Go Conditions
-
-**STOP immediately and execute Rollback (Section 3) if ANY of the following occur:**
-1. Pre-cutover SQLite online backup fails `PRAGMA integrity_check = ok`, `PRAGMA foreign_key_check` is non-empty, or `DurableStateManager` user-table export fails.
-2. Post-backfill `ohlcv_daily` row count drops unexpectedly, `PRAGMA integrity_check != ok`, or `bhavcopy_15y.milz` SHA-256 changes unexpectedly.
-3. Invalid provenance enters research-eligible rows (`provenance_class != 'EXCHANGE_OFFICIAL'` or `is_synthetic != 0`).
-4. Runtime snapshot exceeds `4.5 MB` (`4,718,592` bytes) or scratch cold-start `hydrate_from_snapshot` fails or drops `MUTABLE_USER_TABLES`.
-5. Research snapshot fails `verify_research_snapshot_file` (SHA-256 or `__metadata__.checksum` mismatch), or `_assess_horizon_trainability` reports `0` feasible folds on `5D`, `20D`, or `60D`.
-   - *Note:* `133` continuous aligned OHLCV + `NIFTY 50 TRI` sessions is an optimistic minimum for **one** feasible `60D` fold (`n_dates >= 73`, `embargo = 60`, `n_folds = 5`); it does not guarantee 5 valid folds or promotion. `NOT_PROMOTED` is a valid evaluated outcome, and existing active champions in `model_horizon_deployments` must remain preserved whenever no candidate is promoted.
+**Publication Rollback Contract (Datasets + Manifest):**
+- **Runtime Seed:** Restore `/tmp/mil_backup_${TS}/cloud_seed_snapshot.json.gz.bak` to `data/cloud_seed_snapshot.json.gz` (or `git checkout <prev_sha> -- data/cloud_seed_snapshot.json.gz`).
+- **Research Dataset & Manifest:** Before uploading a new `cloud_research_snapshot.json.gz`, copy any existing Azure blob to `cloud_research_snapshot.prev_${TS}.json.gz`; rollback copies `prev_${TS}` back to `cloud_research_snapshot.json.gz` AND runs `git checkout <prev_sha> -- data/research_snapshot_manifest.json` (currently `PENDING_PART_A_AUTHORIZATION`) so dataset and manifest stay matched.
 
 ---
 
-## 3. Single Production Execution & Rollback Checklist
+## 3. Staged Execution Checklist & Separate Approval Gates
 
-### Stage 0 — Pre-Flight & Consistent Backup *(Approval: Maintainer Part A Authorization)*
-1. **Verify clean git & zero local writers:**
-   ```bash
-   git status --short && lsof data/market_lab.db 2>/dev/null || true
-   ```
-   - *Expected:* clean tree, no active writers holding `data/market_lab.db`.
-2. **Create consistent SQLite online backup, verify integrity, & export mutable user state:**
+### Approval A — Backup & Staged Part A Backfill *(Execute Locally; Zero Render Impact)*
+**Estimated Resource Scope:** `~1.5–2.0 GiB` free `/tmp` disk; `~15s` backup + `~25–45 min` staging fetch/recompute (with live app untouched) + `~15–30s` cutover downtime.
+
+1. **Stage A0 (Backup — Local):**
    ```bash
    TS=$(date -u +%Y%m%dT%H%M%SZ)
-   mkdir -p /tmp/mil_prod_backup_${TS}
+   mkdir -p /tmp/mil_backup_${TS} /tmp/mil_parta_staging
    .venv/bin/python -c "
-   import sqlite3, json
+   import hashlib, sqlite3
    from pathlib import Path
    from src.storage.database import DatabaseManager
    from src.storage.durable_state import DurableStateManager, MUTABLE_USER_TABLES
    src = sqlite3.connect('file:data/market_lab.db?mode=ro', uri=True)
-   dst = sqlite3.connect('/tmp/mil_prod_backup_${TS}/market_lab.db.bak')
-   src.backup(dst); src.close()
-   assert dst.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-   assert dst.execute('PRAGMA foreign_key_check').fetchall() == []
-   counts = {t: dst.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0] for t in ['ohlcv_daily', 'quant_factors_daily', 'index_daily', 'corporate_actions', 'shareholding_patterns']}
-   dst.close()
+   bak = sqlite3.connect('/tmp/mil_backup_${TS}/market_lab.db.bak')
+   src.backup(bak); src.close()
+   assert bak.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+   assert bak.execute('PRAGMA foreign_key_check').fetchall() == []
+   bak.close()
    db = DatabaseManager('data/market_lab.db')
-   dsm = DurableStateManager(db)
-   user_gz = dsm.export_state_bytes() if hasattr(dsm, 'export_state_bytes') else None
-   print('BACKUP_OK', counts, 'USER_TABLES:', len(MUTABLE_USER_TABLES))
+   user_gz = DurableStateManager(db).export_mutable_state()
+   Path('/tmp/mil_backup_${TS}/user_state_initial.json.gz').write_bytes(user_gz)
+   print('STAGE_A0_OK', 'user_bytes:', len(user_gz), 'tables:', len(MUTABLE_USER_TABLES))
    "
-   cp data/cloud_seed_snapshot.json.gz /tmp/mil_prod_backup_${TS}/cloud_seed_snapshot.json.gz.bak
-   sha256sum /tmp/mil_prod_backup_${TS}/* data/market_lab.db data/cloud_seed_snapshot.json.gz data/archive/bhavcopy_15y.milz > /tmp/mil_prod_backup_${TS}/checksums.sha256
+   cp data/cloud_seed_snapshot.json.gz /tmp/mil_backup_${TS}/cloud_seed_snapshot.json.gz.bak
+   sha256sum /tmp/mil_backup_${TS}/market_lab.db.bak /tmp/mil_backup_${TS}/user_state_initial.json.gz data/market_lab.db data/archive/bhavcopy_15y.milz > /tmp/mil_backup_${TS}/checksums.sha256
    ```
-   - *Expected:* `BACKUP_OK`, `PRAGMA integrity_check = ok`, `0` FK errors.
+   - **Stop if:** `integrity_check != ok`, FK errors > 0, or `user_state_initial.json.gz` fails to write.
 
-### Stage 1 — Authorized Part A Official Backfill & Factor Recomputation
-1. **Confirmed local cache + missing NSE OHLCV & TRI fetch:**
-   - **Confirmed local cache (`data/raw/bhavcopies/`):** `312` `2024`+`2026` zips = `271,641` official bars (`261,930` new + `9,711` upgrades).
-   - **Missing OHLCV sessions (NSE download required):** `417` sessions (`2024-10-21..2026-12-11` vs `NIFTY 50 PRI`) + `~9` post-`2026-12-11` EOD sessions through `2026-12-24` (`~450k–490k` estimated bars) via `NSEArchiveFetcher` + `upsert_ohlcv_records_with_stats(..., default_source='NSE_BHAVCOPY_ARCHIVE', auto_adjust=False)`.
-   - **Missing `NIFTY 50 TRI` sessions:** `34` sessions (`2026-10-26..2026-12-11`) + `~9` post-`2026-12-11` sessions (`~43` total) via `IndexClient`.
-   - **Factor recomputation & PIT validation:** `VectorizedFactorCalculator(db).compute_for_all_parallel()` across all `1,153` active `EQ` symbols (preserving PIT fundamental `filing_date`/`publication_date <= trading_date`).
-2. **Verify post-backfill provenance & lookbacks:**
-   ```bash
-   .venv/bin/python -c "
-   import sqlite3
-   from src.data.price_policy import sql_verified_research_filter, sql_has_pure_official_lookback
-   ro = sqlite3.connect('file:data/market_lab.db?mode=ro', uri=True)
-   assert ro.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-   rf = sql_verified_research_filter('o')
-   print('res_ohlcv:', ro.execute(f'SELECT COUNT(*), COUNT(DISTINCT symbol), MIN(trading_date), MAX(trading_date) FROM ohlcv_daily o WHERE {rf}').fetchone())
-   for n in (21, 50, 61, 200):
-       lb = sql_has_pure_official_lookback('o', 'is_eligible_for_backtest', n)
-       print(f'lookback({n}):', ro.execute(f'SELECT COUNT(*), COUNT(DISTINCT q.symbol) FROM quant_factors_daily q JOIN ohlcv_daily o ON q.symbol=o.symbol AND q.trading_date=o.trading_date WHERE COALESCE(q.is_orphaned,0)=0 AND {rf} AND {lb}').fetchone())
-   print('tri:', ro.execute(\"SELECT COUNT(*), MIN(trading_date), MAX(trading_date) FROM index_daily WHERE index_name='NIFTY 50' AND index_type='TRI'\").fetchone())
-   "
-   ```
-   - *Expected:* `pure_official_lookback(200) > 0` (`>= 780` symbols), `NIFTY 50 TRI` current through latest settled session.
+2. **Stage A1 (Staged Backfill & Factor Recomputation — Staging Copy Only, Zero Downtime):**
+   - Clone `/tmp/mil_backup_${TS}/market_lab.db.bak` → `/tmp/mil_parta_staging/market_lab_staging.db`.
+   - Ingest `312` cached `2024`+`2026` Bhavcopy zips (`271,641` confirmed official bars) + fetch `417` missing `2024-10-21..2026-12-11` & `~9` post-`2026-12-11` sessions (`~450k–490k` estimated bars) via `NSEArchiveFetcher` + `upsert_ohlcv_records_with_stats`.
+   - Fetch `34 + ~9 = ~43` missing `NIFTY 50 TRI` sessions (`> 2026-10-23`) via `IndexClient`.
+   - Recompute `quant_factors_daily` via `VectorizedFactorCalculator.compute_for_all_parallel()`.
+   - Reconcile accepted/quarantined/rejected rows, `EXCHANGE_OFFICIAL` provenance, `NIFTY 50 TRI` alignment, `21/50/61/200` lookbacks, and `_assess_horizon_trainability` (`5D`, `20D`, `60D`).
+   - **Stop if:** `integrity_check != ok`, `pure_official_lookback(200) == 0`, `NIFTY 50 TRI` stale, or `feasible_folds == 0` on `5D`, `20D`, or `60D`.
 
-### Stage 2 — Snapshot Export, Clean Hydration & Preflight *(Approval: Maintainer Snapshot Publication Authorization)*
-1. **Export runtime seed (`< 4.5 MB`) and research snapshot (`research_only=True`):**
-   ```bash
-   .venv/bin/python -c "
-   from pathlib import Path
-   from src.storage.database import DatabaseManager
-   from src.storage.cloud_snapshot import export_cloud_snapshot, export_research_snapshot
-   from scripts.fetch_research_snapshot import compute_file_sha256
-   db = DatabaseManager('data/market_lab.db')
-   rt = export_cloud_snapshot(db, output_path='data/cloud_seed_snapshot.json.gz', max_ohlcv_days=45, max_factor_days=10)
-   rs = export_research_snapshot(db, output_path='/tmp/cloud_research_snapshot.json.gz', max_ohlcv_days=750, max_factor_days=500)
-   assert Path(rt).stat().st_size < int(4.5 * 1024 * 1024), 'Runtime seed exceeds 4.5 MB!'
-   print('RUNTIME_BYTES:', Path(rt).stat().st_size, 'RESEARCH_BYTES:', Path(rs).stat().st_size, 'RESEARCH_SHA256:', compute_file_sha256(Path(rs)))
-   "
-   ```
-2. **Verify scratch cold-start hydration (`MUTABLE_USER_TABLES` preserved) & per-horizon preflight (`5D`, `20D`, `60D`):**
-   - Run `hydrate_from_snapshot` on a scratch DB with pre-seeded `portfolio_accounts` & `user_watchlists` rows; verify both survive.
-   - Run `_assess_horizon_trainability` on `/tmp/cloud_research_snapshot.json.gz` for `5D`, `20D`, and `60D` (`trainable=True`, `unique_dates >= 50`, `feasible_folds >= 1` on all 3 horizons).
-3. **Publish research snapshot to Azure (`mil-durable-state/cloud_research_snapshot.json.gz`) and update `data/research_snapshot_manifest.json`** (`status="READY"`, `dataset_version`, `sha256`, `metadata_checksum`). Keep `data/research_snapshot_manifest.json` as `PENDING_PART_A_AUTHORIZATION` until the blob upload succeeds.
+3. **Stage A2 (Atomic Cutover — `~15–30s` Local Writer Halt):**
+   - Stop any local `uvicorn`/worker holding `data/market_lab.db`.
+   - Export latest live user state (`/tmp/mil_backup_${TS}/user_state_pre_cutover.json.gz`), remove `data/market_lab.db-wal` and `data/market_lab.db-shm`, `os.replace` verified `/tmp/mil_parta_staging/market_lab_staging.db` → `data/market_lab.db`, re-apply `restore_mutable_state()`, verify `PRAGMA integrity_check = ok` and `0` FK errors.
+   - **Rollback A (if cutover fails):** Capture current `export_mutable_state()`, remove `-wal`/`-shm`, `os.replace` `market_lab.db.bak` → `data/market_lab.db`, re-apply `restore_mutable_state()`.
 
-### Stage 3 — Push, Render Sync & ML Workflow Dispatch *(Approval: Separate Push / ML Authorization)*
-1. Push release commits (`git push origin main`), verify GitHub Actions CI passes on `main`, and verify Render `mil-quant-backend` deploys and passes `/health` & `/api/v1/screener` (`same_session_verified_count >= 50%` of `1,153`).
-2. Dispatch `.github/workflows/cloud_ml_tournament.yml` (`gh workflow run cloud_ml_tournament.yml`), verify `fetch_research_snapshot.py` passes checksum verification, and verify `champion_manifest.json` reports `tournament_status = "COMPLETED"` across `5D`, `20D`, and `60D` (accepting `NOT_PROMOTED` if thresholds are unmet).
-
-### Stage 4 — Rollback Commands
-- **Rollback local `data/market_lab.db` & `data/cloud_seed_snapshot.json.gz`:**
-  ```bash
-  cp /tmp/mil_prod_backup_${TS}/market_lab.db.bak data/market_lab.db
-  cp /tmp/mil_prod_backup_${TS}/cloud_seed_snapshot.json.gz.bak data/cloud_seed_snapshot.json.gz
-  .venv/bin/python -c "import sqlite3; c=sqlite3.connect('data/market_lab.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'"
-  ```
-- **Rollback research manifest:** `git checkout -- data/research_snapshot_manifest.json` (restores `PENDING_PART_A_AUTHORIZATION`, causing `cloud_ml_tournament.yml` to fail closed without training on stale data).
+> **STOP & REVIEW GATE (Between Approval A and Approval B):** Review Stage A1/A2 reconciliation, `21/50/61/200` lookbacks, `NIFTY 50 TRI` max date, and `5D/20D/60D` preflight before requesting Approval B.
 
 ---
 
-## 4. Explicit Maintainer Authorizations Required
-1. **Authorization A (Production Part A Backfill):** Approve Stage 0 backup + Stage 1 official OHLCV/TRI backfill & factor recomputation on `data/market_lab.db`.
-2. **Authorization B (Snapshot Publication & Git Push):** Approve Stage 2 runtime/research snapshot publication (`data/cloud_seed_snapshot.json.gz`, `mil-durable-state/cloud_research_snapshot.json.gz`, `data/research_snapshot_manifest.json`) and Stage 3 `git push origin main` + Render sync.
-3. **Authorization C (ML Tournament Dispatch):** Separate approval after Stage 2 preflight passes `5D/20D/60D` to dispatch `cloud_ml_tournament.yml` and evaluate promotion gates.
+### Approval B — Snapshot Publication, Push & Deployment
+1. **Export & Verify Dual Snapshots:**
+   - Runtime seed: `export_cloud_snapshot(db, 'data/cloud_seed_snapshot.json.gz', max_ohlcv_days=45, max_factor_days=10)` → verify `< 4.5 MB` and scratch `hydrate_from_snapshot` preserves `MUTABLE_USER_TABLES`.
+   - Research snapshot: `export_research_snapshot(db, '/tmp/cloud_research_snapshot.json.gz', max_ohlcv_days=750, max_factor_days=500)` → verify `verify_research_snapshot_file` and clean-runner `_assess_horizon_trainability` on `5D`, `20D`, `60D`.
+2. **Publish & Push:**
+   - Back up any existing `mil-durable-state/cloud_research_snapshot.json.gz` → `cloud_research_snapshot.prev_${TS}.json.gz`, upload new `cloud_research_snapshot.json.gz`, then update `data/research_snapshot_manifest.json` (`status="READY"`, `dataset_version`, `sha256`, `metadata_checksum`).
+   - Commit & `git push origin main`; verify GitHub Actions 12-shard CI and Render `mil-quant-backend` `/health` + `/api/v1/screener` (`same_session_verified_count >= 50%` of `1,153`).
+   - **Rollback B:** Restore `cloud_seed_snapshot.json.gz.bak`, restore `cloud_research_snapshot.prev_${TS}.json.gz`, and `git checkout <prev_sha> -- data/research_snapshot_manifest.json`.
+
+---
+
+### Approval C — ML Tournament Execution
+1. Dispatch `.github/workflows/cloud_ml_tournament.yml` (`fetch_research_snapshot.py` + `train_and_package_champions.py --require-research-snapshot`).
+2. **Stop / Gate:** Accept `NOT_PROMOTED` if evaluation thresholds are unmet; preserve active champions in `model_horizon_deployments` when no candidate is promoted; promote only if `5D/20D/60D` pass `gate_passed`.
+
+---
+
+## 4. Remaining Blockers Before Production
+1. Maintainer **Approval A** to execute Stage A0–A2 against `data/market_lab.db`.
+2. Live NSE fetch availability for the `417` missing `2024+` OHLCV sessions (`2024-10-21..2026-12-11` + post-`2026-12-11`) and `~43` missing `NIFTY 50 TRI` sessions (`> 2026-10-23`).
+3. Post-push GitHub Actions verification of `9f2bcef`+ (`phase7-tournament` `92.98s` and `phase10-multimodal` `60.07s` local timing exceptions).
