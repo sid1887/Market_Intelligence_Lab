@@ -16,7 +16,7 @@ jobs:
   run-ml-tournament:
     name: 7GB Cloud Runner Walk-Forward ML Tournament
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     permissions:
       contents: read
 

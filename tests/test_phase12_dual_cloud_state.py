@@ -631,6 +631,7 @@ def test_train_and_package_champions_require_research_snapshot_no_runtime_fallba
         Path(__file__).resolve().parent.parent / ".github" / "workflows" / "cloud_ml_tournament.yml"
     ).read_text(encoding="utf-8")
     assert "scripts/fetch_research_snapshot.py" in wf_text
+    assert "timeout-minutes: 60" in wf_text
     assert "--research-snapshot-path" in wf_text
     assert "--require-research-snapshot" in wf_text
     assert "data/models/walkforward_tournament_summary.json" in wf_text
