@@ -102,10 +102,23 @@ Executed against a consistent `sqlite3.Connection.backup` clone of `data/market_
 
 ---
 
-## 4. Durable Snapshot & ML Hydration Architecture Finding
+## 4. Workflow Integration, Authoritative Sources & Rehearsal Results
 
-- **Render Runtime Seed (`data/cloud_seed_snapshot.json.gz`):** Must remain **`< 4.5 MB`** (`max_ohlcv_days=45..60`), refreshed via `export_cloud_snapshot` + `verify_exported_snapshot_metadata`, and persisted to the authorized durable store (or git snapshot commit) so Render cold starts hydrate verified OHLCV + latest factors while `DurableStateManager` / `hydrate_from_snapshot` preserve `MUTABLE_USER_TABLES`.
-- **ML Tournament Hydration (`cloud_ml_tournament.yml`):** Currently runs `--snapshot-path data/cloud_seed_snapshot.json.gz`, which caps `quant_factors_daily` at `10` days (`LIMIT 10`). Even after full Part A backfill, `60D` training on a clean GitHub runner requires either hydrating from a dedicated historical ML warehouse/Azure Blob artifact (`mil-durable-state`) or increasing factor history in an ML-specific snapshot separate from the `< 4.5 MB` Render seed.
+### 4.1 Scheduled ML Workflow Integration (`.github/workflows/cloud_ml_tournament.yml`)
+- **Manifest & Fetcher:** [`data/research_snapshot_manifest.json`](file:///home/siddharth/Desktop/Market_Intelligence_Lab/data/research_snapshot_manifest.json) + [`scripts/fetch_research_snapshot.py`](file:///home/siddharth/Desktop/Market_Intelligence_Lab/scripts/fetch_research_snapshot.py) fetch `cloud_research_snapshot.json.gz` from `AZURE_STORAGE_CONNECTION_STRING` (`milstatearchive74b8/mil-durable-state`) or `MIL_RESEARCH_SNAPSHOT_URL`, verifying `dataset_version`, file `sha256`, and embedded `__metadata__.checksum` before hydration.
+- **Fail-Closed Contract (No Silent Runtime Fallback):** `cloud_ml_tournament.yml` now passes `--research-snapshot-path /tmp/mil_research_snapshot.json.gz --research-manifest-path data/research_snapshot_manifest.json --require-research-snapshot` (removing `--snapshot-path data/cloud_seed_snapshot.json.gz`). With the checked-in `PENDING_PART_A_AUTHORIZATION` manifest, `fetch_research_snapshot.py` exits `2` (`RESEARCH_SNAPSHOT_UNCONFIGURED`) and `train_and_package_champions.py --require-research-snapshot` fails closed as `INSUFFICIENT_DATA` (`is_runtime_fault=True`) without falling back to the 10-day runtime seed.
+- **Authoritative Sources by Consumer:**
+  - **Render Cold-Start Serving:** `data/cloud_seed_snapshot.json.gz` (`< 4.5 MB`, `max_ohlcv_days=45, max_factor_days=10`), preserving `MUTABLE_USER_TABLES` via `hydrate_from_snapshot`.
+  - **GitHub ML Tournament (`cloud_ml_tournament.yml`):** Azure Blob `mil-durable-state/cloud_research_snapshot.json.gz` pinned by `data/research_snapshot_manifest.json` (`research_only=True`, `max_ohlcv_days=750, max_factor_days=500`).
+
+### 4.2 Exact Workflow CLI Rehearsal (`5D / 20D / 60D` on Fresh Runner DB)
+Executed `fetch_research_snapshot.py` + `train_and_package_champions.py --require-research-snapshot` against disposable `/tmp/parta_dry_run/cloud_research_candidate.json.gz` (`SHA-256: 0c887e49...`, `verified_symbol_count=1,147`, `verified_factor_count=271,646`, `nifty50_tri_count=498`):
+
+| Horizon | Date Range | Samples / Symbols | Best Model | OOS Rank IC | IC IR | Hit Rate | Top-Decile Spread | Gate Verdict |
+| :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+| **5D** | `2026-06-08..2026-10-15` | `70,596` / `1,102` | `Ridge` | `0.0332` | `0.53` | `52.19%` | `26.6 bps` | `NOT_PROMOTED` (insufficient OOS/DSR span) |
+| **20D** | `2026-06-08..2026-09-22` | `41,869` / `1,065` | `Ridge` | `0.0861` | `1.68` | `55.15%` | `209.5 bps` | `NOT_PROMOTED` (insufficient OOS/DSR span) |
+| **60D** | Preflight `>= 100` rows | `—` | `—` | `—` | `—` | `—` | `—` | `NOT_PROMOTED` (missing `417` NSE sessions `2024-10-21..2026-06-05` + post-`2026-10-23` TRI) |
 
 ---
 

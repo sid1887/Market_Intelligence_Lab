@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from scripts.fetch_research_snapshot import verify_research_snapshot_file
 from src.data.price_policy import sql_verified_research_filter
 from src.quant.ml_trainer import (
     FEATURE_SCHEMA_VERSION,
@@ -144,13 +145,57 @@ def run_and_verify(
     archive_path: Optional[Path] = None,
     snapshot_path: Optional[str] = None,
     research_snapshot_path: Optional[str] = None,
+    research_manifest_path: Optional[str] = None,
+    require_research_snapshot: bool = False,
 ) -> Dict[str, Any]:
     """Hydrate snapshot if requested, train WalkForwardMLTrainer, and verify artifact checksums."""
     horizons = horizons or [5, 20, 60]
     m_dir = Path(models_dir)
     m_dir.mkdir(parents=True, exist_ok=True)
     db = DatabaseManager(db_path) if db_path else DatabaseManager()
-    effective_snapshot = research_snapshot_path or snapshot_path
+
+    if require_research_snapshot and not research_snapshot_path:
+        manifest = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "status": "INSUFFICIENT_DATA",
+            "is_runtime_fault": True,
+            "reason": "RESEARCH_SNAPSHOT_REQUIRED_BUT_UNSET",
+            "data_provenance": {"source": "RESEARCH_SNAPSHOT_REQUIRED", "snapshot_path": None},
+            "horizons": {f"{h}D": {"promoted": False, "status": "NOT_PROMOTED", "artifact": None, "sha256": None} for h in horizons},
+        }
+        (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return manifest
+
+    effective_snapshot = research_snapshot_path if (research_snapshot_path or require_research_snapshot) else snapshot_path
+    verified_research_meta: Optional[Dict[str, Any]] = None
+
+    if research_snapshot_path and research_manifest_path:
+        try:
+            m_path = Path(research_manifest_path)
+            if not m_path.exists():
+                raise RuntimeError(f"RESEARCH_MANIFEST_NOT_FOUND:{research_manifest_path}")
+            manifest_obj = json.loads(m_path.read_text(encoding="utf-8"))
+            verified_research_meta = verify_research_snapshot_file(
+                Path(research_snapshot_path),
+                manifest=manifest_obj,
+            )
+        except Exception as ver_err:
+            manifest = {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "status": "INSUFFICIENT_DATA",
+                "is_runtime_fault": True,
+                "reason": str(ver_err),
+                "data_provenance": {
+                    "source": "HYDRATED_RESEARCH_SNAPSHOT",
+                    "snapshot_path": research_snapshot_path,
+                    "manifest_path": research_manifest_path,
+                },
+                "horizons": {f"{h}D": {"promoted": False, "status": "NOT_PROMOTED", "artifact": None, "sha256": None} for h in horizons},
+            }
+            (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            return manifest
 
     source_label = "EXISTING_DB"
     if effective_snapshot:
@@ -174,6 +219,10 @@ def run_and_verify(
             source_label = "HYDRATED_RESEARCH_SNAPSHOT" if research_snapshot_path else "HYDRATED_SNAPSHOT"
 
     provenance = _collect_data_provenance(db, source_label=source_label, snapshot_path=effective_snapshot)
+    if verified_research_meta:
+        provenance["dataset_version"] = verified_research_meta.get("dataset_version")
+        provenance["snapshot_sha256"] = verified_research_meta.get("sha256")
+        provenance["metadata_checksum"] = verified_research_meta.get("metadata_checksum")
     if provenance["verified_symbol_count"] == 0 or provenance["nifty50_tri_count"] == 0 or provenance["verified_factor_count"] == 0:
         if provenance["verified_symbol_count"] == 0:
             reason = "NO_VERIFIED_OHLCV"
@@ -374,6 +423,8 @@ def main() -> None:
     parser.add_argument("--db-path", default="/tmp/mil_runner_train.db", help="Working SQLite DB path.")
     parser.add_argument("--snapshot-path", default="data/cloud_seed_snapshot.json.gz", help="Runtime snapshot fallback to hydrate if DB is empty.")
     parser.add_argument("--research-snapshot-path", default=None, help="Dedicated research snapshot (full verified OHLCV + factor history) to hydrate if DB is empty.")
+    parser.add_argument("--research-manifest-path", default=None, help="Manifest JSON containing expected dataset_version and SHA-256 for the research snapshot.")
+    parser.add_argument("--require-research-snapshot", action="store_true", help="Fail closed if research snapshot is missing/unverified; never fall back to runtime seed.")
     parser.add_argument("--models-dir", default="data/models", help="Output directory for champion artifacts.")
     parser.add_argument("--push-to-render", action="store_true", help="Transfer promoted artifacts to Render internal sync endpoint.")
     args = parser.parse_args()
@@ -383,6 +434,8 @@ def main() -> None:
         models_dir=args.models_dir,
         snapshot_path=args.snapshot_path,
         research_snapshot_path=args.research_snapshot_path,
+        research_manifest_path=args.research_manifest_path,
+        require_research_snapshot=args.require_research_snapshot,
     )
     print(json.dumps(manifest, indent=2))
 

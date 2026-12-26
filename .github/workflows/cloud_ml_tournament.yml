@@ -34,6 +34,14 @@ jobs:
         run: |
           pip install -r requirements-worker.txt
 
+      - name: Fetch & Verify Research Snapshot (Fail-Closed, Separate From Runtime Seed)
+        env:
+          AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+          MIL_RESEARCH_SNAPSHOT_URL: ${{ secrets.MIL_RESEARCH_SNAPSHOT_URL }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python scripts/fetch_research_snapshot.py --manifest data/research_snapshot_manifest.json --output /tmp/mil_research_snapshot.json.gz
+
       - name: Execute Canonical WalkForwardMLTrainer & Package Promoted Champions
         env:
           RENDER_API_URL: ${{ secrets.RENDER_API_URL || secrets.RENDER_BACKEND_URL }}
@@ -41,7 +49,7 @@ jobs:
           MIL_ARTIFACT_SYNC_SECRET: ${{ secrets.MIL_ARTIFACT_SYNC_SECRET }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python scripts/train_and_package_champions.py --db-path /tmp/mil_runner_train.db --snapshot-path data/cloud_seed_snapshot.json.gz --push-to-render
+          python scripts/train_and_package_champions.py --db-path /tmp/mil_runner_train.db --research-snapshot-path /tmp/mil_research_snapshot.json.gz --research-manifest-path data/research_snapshot_manifest.json --require-research-snapshot --push-to-render
           python -c '
           import json
           from pathlib import Path

@@ -86,7 +86,6 @@ jobs:
               tests/test_phase3_validation.py
               tests/test_phase9_spillover_and_policy.py
               tests/test_phase11_tr_and_nse_quarterly.py
-              tests/test_phase12_dual_cloud_state.py
               tests/test_a13_harvester_and_index_client.py
               tests/test_copilot_adaptive_live.py
               tests/test_milestone_b4_1.py
@@ -101,6 +100,10 @@ jobs:
             needs_next_build: false
             run_invariants: false
             files: tests/test_phase3_validation.py -k "test_full_synthetic_tournament_execution"
+          - name: phase12-cloud-state
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase12_dual_cloud_state.py
           - name: phase4-recovery-a1
             needs_next_build: false
             run_invariants: false

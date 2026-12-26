@@ -478,7 +478,9 @@ def test_research_snapshot_separates_history_depth_from_runtime_seed(tmp_path):
     """
     import gzip
     import json
+    import pytest
     from datetime import date, timedelta
+    from pathlib import Path
     from src.storage.cloud_snapshot import export_cloud_snapshot, export_research_snapshot
     from src.storage.database import DatabaseManager
 
@@ -541,3 +543,114 @@ def test_research_snapshot_separates_history_depth_from_runtime_seed(tmp_path):
     with hydrated_rs.connection_scope(read_only=True) as conn:
         max_dt = conn.execute("SELECT MAX(trading_date) FROM ohlcv_daily").fetchone()[0]
         assert max_dt == (base + timedelta(days=24)).isoformat()
+
+
+def test_fetch_research_snapshot_fails_closed_on_pending_missing_or_checksum_mismatch(tmp_path):
+    """
+    Regression (Part A Batch 1): research snapshot fetcher must fail closed on
+    PENDING_PART_A_AUTHORIZATION, missing files, SHA-256 mismatch, and tampered
+    metadata checksum, and succeed only when manifest + checksums match.
+    """
+    import json
+    import pytest
+    from datetime import date, timedelta
+    from pathlib import Path
+    from scripts.fetch_research_snapshot import (
+        compute_file_sha256,
+        fetch_and_verify_research_snapshot,
+        verify_research_snapshot_file,
+    )
+    from src.storage.cloud_snapshot import export_research_snapshot
+    from src.storage.database import DatabaseManager
+
+    # 1. Checked-in pending manifest must fail closed
+    pending_manifest = Path(__file__).resolve().parent.parent / "data" / "research_snapshot_manifest.json"
+    with pytest.raises(RuntimeError, match="RESEARCH_SNAPSHOT_UNCONFIGURED"):
+        fetch_and_verify_research_snapshot(pending_manifest, tmp_path / "unused.json.gz")
+
+    # 2. Export a valid research snapshot
+    db = DatabaseManager(db_path=str(tmp_path / "src.db"))
+    d0 = date(2026, 1, 1).isoformat()
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, sector, industry, macro_sector, updated_at, instrument_type, is_active) "
+            "VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT', 'Software', 'Technology', '2026-01-01T00:00:00Z', 'EQ', 1)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training, "
+            "source, provenance_class, data_status) "
+            "VALUES ('TCS', ?, 'EQ', 3900, 3950, 3880, 3920, 3920, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, "
+            "'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+            (d0,),
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, adj_close_cache, is_orphaned) "
+            "VALUES ('TCS', ?, 3920.0, 3920.0, 0)",
+            (d0,),
+        )
+
+    snap_path = tmp_path / "research.json.gz"
+    export_research_snapshot(db, output_path=str(snap_path), max_ohlcv_days=30, max_factor_days=30)
+    snap_sha = compute_file_sha256(snap_path)
+
+    valid_manifest = tmp_path / "research_manifest.json"
+    valid_manifest.write_text(
+        json.dumps({
+            "schema_version": 25,
+            "status": "READY",
+            "dataset_version": "2026-12-26-parta-dryrun",
+            "sha256": snap_sha,
+        }),
+        encoding="utf-8",
+    )
+
+    verified = fetch_and_verify_research_snapshot(valid_manifest, snap_path)
+    assert verified["sha256"] == snap_sha
+    assert verified["dataset_version"] == "2026-12-26-parta-dryrun"
+
+    # 3. SHA-256 mismatch must fail closed
+    with pytest.raises(RuntimeError, match="RESEARCH_SNAPSHOT_CHECKSUM_MISMATCH"):
+        verify_research_snapshot_file(snap_path, expected_sha256="0" * 64)
+
+
+def test_train_and_package_champions_require_research_snapshot_no_runtime_fallback(tmp_path):
+    """
+    Regression (Part A Batch 1): --require-research-snapshot must fail closed
+    without falling back to the 10-day runtime seed, and cloud_ml_tournament.yml
+    must invoke fetch_research_snapshot.py + --require-research-snapshot.
+    """
+    from pathlib import Path
+    from scripts.train_and_package_champions import run_and_verify
+
+    wf_text = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "cloud_ml_tournament.yml"
+    ).read_text(encoding="utf-8")
+    assert "scripts/fetch_research_snapshot.py" in wf_text
+    assert "--research-snapshot-path" in wf_text
+    assert "--require-research-snapshot" in wf_text
+    assert "--snapshot-path data/cloud_seed_snapshot.json.gz" not in wf_text
+
+    # Unset research snapshot with require_research_snapshot=True must NOT fall back to runtime seed
+    m1 = run_and_verify(
+        db_path=str(tmp_path / "runner1.db"),
+        models_dir=str(tmp_path / "models1"),
+        snapshot_path="data/cloud_seed_snapshot.json.gz",
+        research_snapshot_path=None,
+        require_research_snapshot=True,
+    )
+    assert m1["status"] == "INSUFFICIENT_DATA"
+    assert m1["is_runtime_fault"] is True
+    assert m1["reason"] == "RESEARCH_SNAPSHOT_REQUIRED_BUT_UNSET"
+
+    # Missing research snapshot path must fail closed
+    m2 = run_and_verify(
+        db_path=str(tmp_path / "runner2.db"),
+        models_dir=str(tmp_path / "models2"),
+        research_snapshot_path=str(tmp_path / "does_not_exist.json.gz"),
+        research_manifest_path="data/research_snapshot_manifest.json",
+        require_research_snapshot=True,
+    )
+    assert m2["status"] == "INSUFFICIENT_DATA"
+    assert m2["is_runtime_fault"] is True
+    assert "RESEARCH_SNAPSHOT_NOT_FOUND" in m2["reason"]

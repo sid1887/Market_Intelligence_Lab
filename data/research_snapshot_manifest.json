@@ -1,0 +1,17 @@
+{
+  "schema_version": 25,
+  "status": "PENDING_PART_A_AUTHORIZATION",
+  "dataset_version": null,
+  "sha256": null,
+  "metadata_checksum": null,
+  "max_ohlcv_days": 750,
+  "max_factor_days": 500,
+  "research_only": true,
+  "storage": {
+    "provider": "azure_blob",
+    "account": "milstatearchive74b8",
+    "container": "mil-durable-state",
+    "blob_name": "cloud_research_snapshot.json.gz"
+  },
+  "notes": "Populated only after authorized Part A production backfill and export_research_snapshot() publication."
+}
