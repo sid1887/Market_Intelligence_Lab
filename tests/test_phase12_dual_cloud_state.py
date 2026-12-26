@@ -563,8 +563,12 @@ def test_fetch_research_snapshot_fails_closed_on_pending_missing_or_checksum_mis
     from src.storage.cloud_snapshot import export_research_snapshot
     from src.storage.database import DatabaseManager
 
-    # 1. Checked-in pending manifest must fail closed
-    pending_manifest = Path(__file__).resolve().parent.parent / "data" / "research_snapshot_manifest.json"
+    # 1. Pending manifest must fail closed
+    pending_manifest = tmp_path / "pending_manifest.json"
+    pending_manifest.write_text(
+        json.dumps({"schema_version": 25, "status": "PENDING_PART_A_AUTHORIZATION", "dataset_version": None, "sha256": None}),
+        encoding="utf-8",
+    )
     with pytest.raises(RuntimeError, match="RESEARCH_SNAPSHOT_UNCONFIGURED"):
         fetch_and_verify_research_snapshot(pending_manifest, tmp_path / "unused.json.gz")
 

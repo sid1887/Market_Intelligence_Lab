@@ -1,9 +1,9 @@
 {
   "schema_version": 25,
-  "status": "PENDING_PART_A_AUTHORIZATION",
-  "dataset_version": null,
-  "sha256": null,
-  "metadata_checksum": null,
+  "status": "READY",
+  "dataset_version": "parta-20261226-c7a1f51c",
+  "sha256": "8b1554c567aba04b8dbf8cee3b28d49d50c97ad3b175921ac7a349dd80ca1d2f",
+  "metadata_checksum": "ff6bc4da6da2266a6e8b2aa2c925c9f8056987b0651adfec2a3db186df011548",
   "max_ohlcv_days": 750,
   "max_factor_days": 500,
   "research_only": true,
