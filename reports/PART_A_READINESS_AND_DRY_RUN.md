@@ -160,7 +160,18 @@ Executed `fetch_research_snapshot.py` + `train_and_package_champions.py --requir
 - `cloud_seed_snapshot.json.gz` `< 4.5 MB`, `verified_factor_count > 0`, `verify_exported_snapshot_metadata` passes, `MUTABLE_USER_TABLES` preserved.
 - `research_snapshot_manifest.json` populated (`dataset_version`, `sha256`, `metadata_checksum`) and `train_and_package_champions.py --require-research-snapshot` passes `_assess_horizon_trainability` (`>= 200` rows, `>= 50` distinct labeled dates, `>= 1` feasible walk-forward fold) for **all three horizons (`5D`, `20D`, `60D`)** with `tournament_status = COMPLETED` (minimum `>= 133` continuous aligned OHLCV + TRI sessions for `60D` fold feasibility) before any promotion decision.
 
-### 5.5 Exact Authorizations Required
-1. **Authorize Production Part A Backfill:** Permission to mutate `data/market_lab.db` via official NSE Bhavcopy + `NIFTY 50 TRI` + factor recomputation.
-2. **Authorize Durable Snapshot Publication:** Permission to overwrite/publish `data/cloud_seed_snapshot.json.gz` (and/or Azure durable store) and fix `routes_internal.py:233` (`eps_growth_yoy`).
-3. **Authorize ML Tournament Dispatch:** Separate approval after preflight passes on `5D/20D/60D` to run `cloud_ml_tournament.yml` and promote qualifying artifacts.
+## 6. Approval A Staging Close-Out (`4fb187e`, `2026-12-26`)
+- **Command & Reproducibility:** `.venv/bin/python scripts/run_parta_staging.py` (commit `4fb187e`, reading `data/market_lab.db` read-only + `data/raw/bhavcopies/2024` & `2026`, writing persistent backup to `/home/siddharth/Desktop/mil_parta_backups/parta_20261226T060643Z/` and staging artifacts to `/tmp/mil_parta_staging/`), followed by `MIL_ALLOW_LIVE_INGEST=1` close-out (`config/settings.json` unchanged in git).
+- **Skipped Factor Symbol (`1 / 1,153`):** `AMARAJABAT` (`Amara Raja Energy & Mobility Ltd.`, renamed `ARE&M` on NSE, `ohlcv_count = 0`). Confirmed `research_eligible_ohlcv_missing_factors = 0` (zero eligible official OHLCV rows lack factors).
+- **Post-`2026-12-11` OHLCV & TRI Recovery (Staging Only):**
+  - `IndexClient.sync_index_history('Nifty 50', '2026-10-24', '2026-12-26')`: `43` `NIFTY 50 TRI` + `43` `PRI` records synced (`0` rejected) → `NIFTY 50 TRI` = `541` rows (`2024-10-21..2026-12-24`).
+  - `NSEArchiveFetcher` (`2026-12-14..2026-12-24`, `9` sessions): `10,009` `EXCHANGE_OFFICIAL` bars (`0` conflicts, `0` quarantined) → total `research_eligible_ohlcv` = **`659,279` rows, `1,147` symbols (`2024-01-01..2026-12-24`)**.
+  - `pure_official_lookbacks`: `21d = 636,330` (`1,147` syms), `50d = 603,207` (`1,127` syms), `61d = 590,840` (`1,117` syms), `200d = 445,074` (`995` syms).
+- **Final Staging Snapshots:** Runtime seed **`2.892 MiB`** (`< 4.5 MB`, `MUTABLE_USER_TABLES` preserved); Research snapshot **`42.526 MiB`** (`SHA-256: 8b1554c567aba04b8dbf8cee3b28d49d50c97ad3b175921ac7a349dd80ca1d2f`, `metadata_checksum: ff6bc4da6da2266a6e8b2aa2c925c9f8056987b0651adfec2a3db186df011548`).
+- **Actual `5D / 20D / 60D` Trainer on Fresh Hydrated DB (`tournament_status = COMPLETED`, `status = NOT_PROMOTED`):**
+
+| Horizon | Date Range | Samples / Symbols | Best Model | OOS Rank IC | IC IR | Hit Rate | Top-Decile Spread | Verdict |
+| :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+| **5D** | `2024-10-21..2026-11-06` | `365,362` / `1,119` (`508` dates, `5` folds) | `Ridge` | `0.0395` | `0.36` | `52.12%` | `+55.8 bps` | `COMPLETED` → `NOT_PROMOTED` |
+| **20D** | `2024-10-21..2026-09-23` | `322,842` / `1,090` (`478` dates, `5` folds) | `HistGradientBoosting` | `0.0052` | `0.06` | `49.11%` | `-27.8 bps` | `COMPLETED` → `NOT_PROMOTED` |
+| **60D** | `2024-10-21..2026-06-01` | `221,209` / `975` (`398` dates, `5` folds) | `ElasticNet` | `-0.0076` | `-0.08` | `49.14%` | `-43.3 bps` | `COMPLETED` → `NOT_PROMOTED` |
