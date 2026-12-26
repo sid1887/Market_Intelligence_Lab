@@ -110,7 +110,7 @@ def fetch_and_verify_research_snapshot(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not output_path.exists():
-        url = (override_url or os.getenv("MIL_RESEARCH_SNAPSHOT_URL", "")).strip()
+        url = "".join((override_url or os.getenv("MIL_RESEARCH_SNAPSHOT_URL", "")).split())
         conn_str = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "").strip()
         if url:
             with httpx.stream("GET", url, timeout=120.0, follow_redirects=True) as resp:
