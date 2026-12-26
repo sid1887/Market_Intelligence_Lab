@@ -4,6 +4,7 @@
 **Local Baseline:** Clean `main` (`20+` local commits ahead of `origin/main` `eb3ea1d`; unpushed)  
 **Defect Registry:** `41` defined defects (`A-01..A-14`, `B-01..B-14`, `C-01..C-13`) — **`24` Done (Local)**, **`17` Partial**, **`0` local defect-level code/test gaps**  
 **Protected Originals Verified Unchanged:** `data/market_lab.db`, `data/cloud_seed_snapshot.json.gz`, `data/pit_warehouse_manifest.json`, `data/archive/bhavcopy_15y.milz`
+**Post-Release Reconciliation (`2026-12-26`, `a567217`):** `origin/main` is now `c6e2519` (GitHub CI `#55` & EOD `#19` `51813732708` passed; Render `mil-quant-backend` live on `c6e2519`). Live screener still shows `same_session_verified_count = 1/1,153` (`2026-12-24`), repo `data/cloud_seed_snapshot.json.gz` remains `2026-12-12`, and `cloud_ml_tournament.yml` remains blocked on Part A verified historical data (`INSUFFICIENT_DATA:NO_VERIFIED_FACTORS`). See `reports/PART_A_READINESS_AND_DRY_RUN.md` for the read-only audit, disposable dry-run, and authorized Part A execution sequence.
 
 ---
 
