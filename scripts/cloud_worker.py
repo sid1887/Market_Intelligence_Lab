@@ -256,7 +256,6 @@ def bootstrap_worker_db(
                                     opm_pct = COALESCE(?, opm_pct),
                                     debt_to_equity = COALESCE(?, debt_to_equity),
                                     ttm_pe = COALESCE(?, ttm_pe),
-                                    eps_growth_yoy = COALESCE(?, eps_growth_yoy),
                                     updated_at = ?
                                 WHERE symbol = ? AND trading_date = (SELECT MAX(trading_date) FROM quant_factors_daily WHERE symbol = ?)
                             """, (
@@ -264,11 +263,20 @@ def bootstrap_worker_db(
                                 f.get("opm_pct"),
                                 f.get("debt_to_equity"),
                                 f.get("ttm_pe"),
-                                f.get("eps_growth_yoy"),
                                 now_iso,
                                 f["symbol"],
-                                f["symbol"]
+                                f["symbol"],
                             ))
+                            if f.get("eps_growth_yoy") is not None:
+                                conn.execute("""
+                                    UPDATE fundamental_factors_daily
+                                    SET eps_growth_yoy = COALESCE(?, eps_growth_yoy)
+                                    WHERE symbol = ? AND trading_date = (SELECT MAX(trading_date) FROM fundamental_factors_daily WHERE symbol = ?)
+                                """, (
+                                    f.get("eps_growth_yoy"),
+                                    f["symbol"],
+                                    f["symbol"],
+                                ))
 
                     conn.commit()
             else:

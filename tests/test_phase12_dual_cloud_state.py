@@ -362,3 +362,182 @@ def test_cloud_eod_sync_workflow_verify_snapshot_command(tmp_path):
     bad_sha = subprocess.run([sys.executable] + wf_args, cwd=str(work_dir), env=env, text=True, capture_output=True)
     assert bad_sha.returncode != 0
     assert "SHA-256 mismatch" in bad_sha.stderr
+
+
+def test_internal_export_state_fundamentals_eps_growth_yoy_and_missing_fallback(tmp_path, monkeypatch):
+    """
+    Regression (Part A Batch 1): export-state must read eps_growth_yoy from
+    fundamental_factors_daily (never quant_factors_daily) and gracefully retain
+    quant_factors_daily metrics when fundamental_factors_daily is absent.
+    """
+    import asyncio
+    from src.api import routes_internal, utils as api_utils
+    from src.storage.database import DatabaseManager
+
+    db_path = str(tmp_path / "export_state.db")
+    db = DatabaseManager(db_path=db_path)
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, sector, industry, macro_sector, updated_at, instrument_type, is_active) "
+            "VALUES ('RELIANCE', 'Reliance Industries', 'INE002A01018', 'Energy', 'Oil & Gas', 'Energy', '2026-12-20T00:00:00Z', 'EQ', 1)"
+        )
+        conn.execute(
+            "INSERT INTO user_watchlists (symbol, company_name, sector, added_date, notes) "
+            "VALUES ('RELIANCE', 'Reliance Industries', 'Energy', '2026-12-20', 'test')"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, roe_pct, opm_pct, debt_to_equity, ttm_pe, is_orphaned) "
+            "VALUES ('RELIANCE', '2026-12-20', 2500.0, 14.5, 18.2, 0.35, 24.1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO fundamental_factors_daily (symbol, trading_date, close_price, sector, statements_count_ttm, calculated_at, roe_pct, operating_margin_ttm, debt_to_equity, pe_ratio, eps_growth_yoy) "
+            "VALUES ('RELIANCE', '2026-12-20', 2500.0, 'Energy', 4, '2026-12-20T00:00:00Z', 14.5, 18.2, 0.35, 24.1, 19.75)"
+        )
+
+    with db.connection_scope(read_only=True) as conn:
+        res = routes_internal.export_state_endpoint(conn=conn, _authorized=True)
+    assert len(res["latest_fundamentals"]) == 1
+    f0 = res["latest_fundamentals"][0]
+    assert f0["symbol"] == "RELIANCE"
+    assert f0["roe_pct"] == 14.5
+    assert f0["opm_pct"] == 18.2
+    assert f0["debt_to_equity"] == 0.35
+    assert f0["ttm_pe"] == 24.1
+    assert f0["eps_growth_yoy"] == 19.75
+
+    # Dropping fundamental_factors_daily must NOT discard quant_factors_daily metrics
+    with db.write_transaction() as conn:
+        conn.execute("DROP TABLE fundamental_factors_daily")
+
+    with db.connection_scope(read_only=True) as conn:
+        res2 = routes_internal.export_state_endpoint(conn=conn, _authorized=True)
+    assert len(res2["latest_fundamentals"]) == 1
+    f1 = res2["latest_fundamentals"][0]
+    assert f1["roe_pct"] == 14.5
+    assert f1["eps_growth_yoy"] is None
+
+
+def test_runtime_snapshot_preserves_fundamentals_and_user_tables(tmp_path):
+    """
+    Regression (Part A Batch 1 & 3): export_cloud_snapshot -> hydrate_from_snapshot
+    preserves fundamental_factors_daily.eps_growth_yoy and MUTABLE_USER_TABLES.
+    """
+    from src.storage.cloud_snapshot import export_cloud_snapshot
+    from src.storage.database import DatabaseManager
+    from src.storage.hydration import hydrate_from_snapshot
+
+    src_db = DatabaseManager(db_path=str(tmp_path / "src.db"))
+    with src_db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, sector, industry, macro_sector, updated_at, instrument_type, is_active) "
+            "VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT', 'Software', 'Technology', '2026-12-20T00:00:00Z', 'EQ', 1)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training, "
+            "source, provenance_class, data_status) "
+            "VALUES ('TCS', '2026-12-18', 'EQ', 3900, 3950, 3880, 3920, 3920, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, "
+            "'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, adj_close_cache, roe_pct, opm_pct, is_orphaned) "
+            "VALUES ('TCS', '2026-12-18', 3920.0, 3920.0, 48.0, 25.5, 0)"
+        )
+        conn.execute(
+            "INSERT INTO fundamental_factors_daily (symbol, trading_date, close_price, sector, statements_count_ttm, calculated_at, roe_pct, operating_margin_ttm, eps_growth_yoy) "
+            "VALUES ('TCS', '2026-12-18', 3920.0, 'IT', 4, '2026-12-18T00:00:00Z', 48.0, 25.5, 11.25)"
+        )
+
+    snap_path = str(tmp_path / "runtime.json.gz")
+    export_cloud_snapshot(src_db, output_path=snap_path, max_ohlcv_days=45, max_factor_days=10)
+
+    dst_db = DatabaseManager(db_path=str(tmp_path / "dst.db"))
+    with dst_db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO portfolio_accounts (account_id, cash_balance, total_nav, updated_at, initial_capital, net_capital_deployed) "
+            "VALUES ('acct_keep', 50000.0, 50000.0, '2026-12-20T00:00:00Z', 50000.0, 0.0)"
+        )
+        conn.execute(
+            "INSERT INTO user_watchlists (symbol, company_name, sector, added_date, notes) "
+            "VALUES ('TCS', 'TCS Ltd', 'IT', '2026-12-20', 'keep me')"
+        )
+
+    assert hydrate_from_snapshot(dst_db, snapshot_path=snap_path) is True
+    with dst_db.connection_scope(read_only=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM portfolio_accounts WHERE account_id='acct_keep'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM user_watchlists WHERE symbol='TCS'").fetchone()[0] == 1
+        eps = conn.execute("SELECT eps_growth_yoy FROM fundamental_factors_daily WHERE symbol='TCS'").fetchone()[0]
+        assert eps == 11.25
+
+
+def test_research_snapshot_separates_history_depth_from_runtime_seed(tmp_path):
+    """
+    Regression (Part A Batch 3): runtime snapshot defaults to 10 factor days and
+    allows provisional live analytics, whereas export_research_snapshot preserves
+    multi-session verified factor depth and excludes VENDOR_OBSERVED bars.
+    """
+    import gzip
+    import json
+    from datetime import date, timedelta
+    from src.storage.cloud_snapshot import export_cloud_snapshot, export_research_snapshot
+    from src.storage.database import DatabaseManager
+
+    db = DatabaseManager(db_path=str(tmp_path / "hist.db"))
+    base = date(2026, 1, 1)
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, sector, industry, macro_sector, updated_at, instrument_type, is_active) "
+            "VALUES ('INFY', 'Infosys Ltd', 'INE009A01021', 'IT', 'Software', 'Technology', '2026-12-20T00:00:00Z', 'EQ', 1)"
+        )
+        for i in range(25):
+            d = (base + timedelta(days=i)).isoformat()
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training, "
+                "source, provenance_class, data_status) "
+                "VALUES ('INFY', ?, 'EQ', 1500, 1520, 1490, 1510, 1510, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, "
+                "'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')",
+                (d,),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, adj_close_cache, is_orphaned) "
+                "VALUES ('INFY', ?, 1510.0, 1510.0, 0)",
+                (d,),
+            )
+        # Add 1 provisional vendor day at the tail
+        d_prov = (base + timedelta(days=25)).isoformat()
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training, "
+            "source, provenance_class, data_status) "
+            "VALUES ('INFY', ?, 'EQ', 1510, 1530, 1500, 1520, 1520, 100000, 'RAW_EXCHANGE', 0, 1, 0, 0, "
+            "'yfinance_expander', 'VENDOR_OBSERVED', 'provisional_vendor')",
+            (d_prov,),
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, adj_close_cache, is_orphaned) "
+            "VALUES ('INFY', ?, 1520.0, 1520.0, 0)",
+            (d_prov,),
+        )
+
+    runtime_gz = str(tmp_path / "runtime.json.gz")
+    research_gz = str(tmp_path / "research.json.gz")
+    export_cloud_snapshot(db, output_path=runtime_gz, max_ohlcv_days=20, max_factor_days=10)
+    export_research_snapshot(db, output_path=research_gz, max_ohlcv_days=50, max_factor_days=50)
+
+    with gzip.open(runtime_gz, "rt", encoding="utf-8") as f:
+        rt_meta = json.load(f)["__metadata__"]
+    with gzip.open(research_gz, "rt", encoding="utf-8") as f:
+        rs_meta = json.load(f)["__metadata__"]
+
+    assert rt_meta["row_counts"]["quant_factors_daily"] == 10
+    assert rt_meta["row_counts"]["ohlcv_daily"] == 20
+    assert rs_meta["row_counts"]["quant_factors_daily"] == 25
+    assert rs_meta["row_counts"]["ohlcv_daily"] == 25
+
+    from src.storage.hydration import hydrate_from_snapshot
+    hydrated_rs = DatabaseManager(db_path=str(tmp_path / "hydrated_rs.db"))
+    assert hydrate_from_snapshot(hydrated_rs, snapshot_path=research_gz) is True
+    with hydrated_rs.connection_scope(read_only=True) as conn:
+        max_dt = conn.execute("SELECT MAX(trading_date) FROM ohlcv_daily").fetchone()[0]
+        assert max_dt == (base + timedelta(days=24)).isoformat()

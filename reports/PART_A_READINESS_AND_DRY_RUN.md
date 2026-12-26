@@ -54,48 +54,51 @@ In `src/api/main.py` (`_compute_screener_coverage`, lines `703–788`):
 - `same_session_verified_count` counts distinct active `EQ` symbols that have a `quant_factors_daily` row on that exact `latest_date` (`2026-12-24` on Render), whereas `latest_available_count` (`1,144`) counts symbols with a row on `q.trading_date <= latest_date`.
 - EOD `#19` synced `1,227` OHLCV bars and `150` factor rows, leaving only **`1` symbol (`HAL`)** with a `quant_factors_daily` row on `2026-12-24` (while `1,144` symbols remain on earlier dates `<= 2026-12-24`). Consequently `common_session` mode returns `1` row and `is_stale = True` (`1 < 1153 * 0.5`).
 
-### 2.2 Root Cause & Impact of `no such column: eps_growth_yoy`
-In `src/api/routes_internal.py` (`export_state`, lines `232–253`):
-```sql
-SELECT symbol, roe_pct, opm_pct, debt_to_equity, ttm_pe, eps_growth_yoy, trading_date
-FROM quant_factors_daily
-```
-- `eps_growth_yoy` exists on `fundamental_factors_daily` (`src/storage/schema.sql:166`), **not** on `quant_factors_daily`.
-- `pd.read_sql_query` raises `sqlite3.OperationalError: no such column: eps_growth_yoy`, which is caught at `routes_internal.py:252` with a warning log and forces `latest_fundamentals = []` (`0` rows).
-- **Actual Impact:** Every `GET /api/v1/internal/export-state` call from `scripts/cloud_worker.py` (`bootstrap_worker_db`, line `259`) silently drops all fundamental metrics (`roe_pct`, `opm_pct`, `debt_to_equity`, `ttm_pe`, `eps_growth_yoy`) during EOD worker state bootstrap. Fixing this query (reading from `fundamental_factors_daily` or dropping the missing column on `quant_factors_daily`) is a clean follow-up alongside Part A.
+### 2.2 Root Cause & Fix of `no such column: eps_growth_yoy`
+In `src/api/routes_internal.py` (`export_state_endpoint`, lines `229–295`) and `scripts/cloud_worker.py` (`bootstrap_worker_db`, lines `249–282`):
+- `quant_factors_daily` has `roe_pct`, `opm_pct`, `debt_to_equity`, `ttm_pe`, `trading_date`, **not** `eps_growth_yoy` (which lives on `fundamental_factors_daily` in `src/storage/schema.sql:166`).
+- **Fixed locally:** `routes_internal.py` now queries `quant_factors_daily` for `roe_pct/opm_pct/debt_to_equity/ttm_pe` and separately queries `fundamental_factors_daily` (guarded by `sqlite_master` existence check) for `eps_growth_yoy` and fallback metrics, merging by `symbol` without discarding metrics when `fundamental_factors_daily` is absent or empty. `cloud_worker.py` now updates `quant_factors_daily` without `eps_growth_yoy` and updates `fundamental_factors_daily.eps_growth_yoy` separately.
+- **Verified by:** `test_internal_export_state_fundamentals_eps_growth_yoy_and_missing_fallback` and `test_runtime_snapshot_preserves_fundamentals_and_user_tables` in `tests/test_phase12_dual_cloud_state.py`.
 
 ---
 
 ## 3. Reproducible Part A Disposable Dry-Run (`scripts/dry_run_part_a_readiness.py`)
 
-Executed against a consistent `sqlite3.Connection.backup` clone of `data/market_lab.db` in `/tmp/parta_dry_run/market_lab_parta.db` (`duration_sec = 1142.41s`):
-1. **Official Ingestion (`data/raw/bhavcopies/2026`, `115` zips `2026-06-08..2026-11-20`):**
-   - `parsed_official_bars = 119,330` (`inserted_or_updated = 119,330`, `ignored_by_conflict = 0`, `quarantined = 0`).
-   - Upgraded `VENDOR_ADJUSTED` rows across `1,141` active `EQ` symbols to `EXCHANGE_OFFICIAL / final_settled / RAW_EXCHANGE`.
-2. **Factor Recomputation (`VectorizedFactorCalculator.compute_for_all_parallel`):**
+Executed against a consistent `sqlite3.Connection.backup` clone of `data/market_lab.db` in `/tmp/parta_dry_run/market_lab_parta.db` (`duration_sec = 1432.38s`):
+1. **Cached Official Bhavcopy Inventory (`data/raw/bhavcopies/`, `1,303` zips total):**
+   - `2020`: `250` zips (`cm01JAN2020bhav.csv.zip..cm31DEC2020bhav.csv.zip`)
+   - `2021`: `248` zips (`cm01JAN2021bhav.csv.zip..cm31DEC2021bhav.csv.zip`)
+   - `2022`: `248` zips (`cm03JAN2022bhav.csv.zip..cm30DEC2022bhav.csv.zip`)
+   - `2023`: `245` zips (`cm02JAN2023bhav.csv.zip..cm29DEC2023bhav.csv.zip`)
+   - `2024`: `197` zips (`cm01JAN2024bhav.csv.zip..BhavCopy_NSE_CM_0_0_0_20241018_F_0000.csv.zip`)
+   - `2026`: `115` zips (`BhavCopy_NSE_CM_0_0_0_20260608_F_0000.csv.zip..BhavCopy_NSE_CM_0_0_0_20261120_F_0000.csv.zip`)
+   - **Missing `2024+` sessions vs `NIFTY 50 PRI` (`2024-01-01..2026-12-11`):** `417` sessions (`2024-10-21..2026-06-05` and `2026-11-23..2026-12-11`, plus post-`2026-12-11` EOD sessions through `2026-12-24`) require NSE download during authorized production Part A.
+2. **Official Ingestion (`312` zips: `2024` + `2026`) & Exact Row Reconciliation:**
+   - `before_research_eligible = 9,716` (`177` symbols)
+   - `input_parsed_raw = 271,641` (`duplicate_in_input = 0`, `ignored_by_conflict = 0`, `quarantined = 0`)
+   - `updated_existing_official_keys = 9,711`, `untouched_preexisting_official_keys = 5`, `inserted_new_keys = 261,930`
+   - `expected_final_research_eligible = 9,716 + 261,930 = 271,646` == `actual_final_research_eligible = 271,646` (`exact_match = true`).
+3. **Factor Recomputation (`VectorizedFactorCalculator.compute_for_all_parallel`):**
    - Recomputed `quant_factors_daily` across all `1,153` active `EQ` symbols.
-3. **Before vs After Metrics (Disposable DB):**
+4. **Before vs After Metrics (Disposable DB):**
 
-| Metric | Before | After (2026 Cached Zips) | Delta |
+| Metric | Before | After (`2024` + `2026` Cached Zips) | Delta |
 | :--- | ---: | ---: | ---: |
-| Research-eligible `ohlcv_daily` rows / symbols | `9,716` / `177` | **`119,335` / `1,142`** | `+109,619` / `+965` |
-| Research-eligible `quant_factors_daily` rows / symbols | `9,716` / `177` | **`119,335` / `1,142`** | `+109,619` / `+965` |
-| `pure_official_lookback(21)` rows / symbols | `6,929` / `126` | **`96,583` / `1,127`** | `+89,654` / `+1,001` |
-| `pure_official_lookback(50)` rows / symbols | `3,463` / `110` | **`64,391` / `1,088`** | `+60,928` / `+978` |
-| `pure_official_lookback(61)` rows / symbols | `2,294` / `102` | **`52,784` / `1,042`** | `+50,490` / `+940` |
-| `pure_official_lookback(200)` rows / symbols | `0` / `0` | **`0` / `0`** | Needs `2024-11..2026-06` NSE fetch |
+| Research-eligible `ohlcv_daily` rows / symbols | `9,716` / `177` | **`271,646` / `1,147`** | `+261,930` / `+970` |
+| Research-eligible `quant_factors_daily` rows / symbols | `9,716` / `177` | **`271,646` / `1,147`** | `+261,930` / `+970` |
+| `pure_official_lookback(21)` rows / symbols | `6,929` / `126` | **`248,769` / `1,135`** | `+241,840` / `+1,009` |
+| `pure_official_lookback(50)` rows / symbols | `3,463` / `110` | **`216,299` / `1,104`** | `+212,836` / `+994` |
+| `pure_official_lookback(61)` rows / symbols | `2,294` / `102` | **`204,232` / `1,092`** | `+201,938` / `+990` |
+| `pure_official_lookback(200)` rows / symbols | `0` / `0` | **`77,889` / `780`** | `+77,889` / `+780` |
 
-4. **Candidate Snapshot & Cold-Start Hydration Verification:**
-   - `export_cloud_snapshot(..., max_ohlcv_days=120)` produced `/tmp/parta_dry_run/cloud_seed_candidate.json.gz` at **`5.328 MiB`** (`5,586,423` bytes) — **exceeds the `< 4.5 MB` target** at `120` days; `max_ohlcv_days=60` (or `45`, matching `full_spectrum_harvester.py`) is required to keep the runtime seed `< 4.5 MB`.
-   - `hydrate_from_snapshot` into a fresh `cold_start_hydrated.db` returned `True`, hydrated `119,335` research-eligible OHLCV rows (`1,142` symbols) and `5,644` research-eligible factor rows (`1,131` symbols, `2026-11-16..2026-11-20`), and **preserved pre-existing `MUTABLE_USER_TABLES`** (`portfolio_accounts` & `user_watchlists` verified intact).
-5. **Real ML Preflight (`scripts/train_and_package_champions.py:run_and_verify`):**
-   - **Candidate Snapshot (`HYDRATED_SNAPSHOT`, `verified_factor_count=5,644`, `nifty50_tri_count=96`):**
-     - `NO_VERIFIED_FACTORS` blocker **cleared**.
-     - `5D`: `ElasticNet` (`rank_ic = 0.0235`, `54,479` samples) -> `NOT_PROMOTED`.
-     - `20D`: `HistGradientBoosting` (`rank_ic = 0.0230`, `25,208` samples) -> `NOT_PROMOTED`.
-     - `60D`: **`INSUFFICIENT_DATA:TRAINABLE_ROWS_0`** — because `export_cloud_snapshot` hardcodes `LIMIT 10` factor days (`src/storage/cloud_snapshot.py:144`), leaving `0` factor rows with `>= 60` future trading sessions in the snapshot.
-   - **Full Disposable DB (`EXISTING_DB`, `verified_factor_count=119,335`, `nifty50_tri_count=498`):**
-     - All 3 horizons (`5D`, `20D`, `60D`) **passed preflight** and ran `WalkForwardMLTrainer`: `5D` `ElasticNet` (`rank_ic = 0.0235`, `54,479` samples), `20D` `HistGradientBoosting` (`rank_ic = 0.0286`, `ic_ir = 0.72`, `hit_rate_pct = 53.09%`, `25,208` samples) -> overall `NOT_PROMOTED` (short `115`-session official span `2026-06-08..2026-11-20`, `0` `200`-session lookbacks).
+5. **Separated Runtime Seed vs Research Snapshot Hydration:**
+   - **Runtime seed (`export_cloud_snapshot(..., max_ohlcv_days=45, max_factor_days=10)`):** **`2.954 MiB`** (`< 4.5 MB` target = `true`), preserves `MUTABLE_USER_TABLES` (`portfolio_accounts`, `user_watchlists`) and `fundamental_factors_daily` (`eps_growth_yoy` verified).
+   - **Research snapshot (`export_research_snapshot(..., max_ohlcv_days=750, max_factor_days=500)`):** **`18.77 MiB`**, `research_only=True` (`EXCHANGE_OFFICIAL` only); hydrated cleanly into an empty runner DB (`HYDRATED_RESEARCH_SNAPSHOT`, `verified_symbol_count=1,147`, `verified_factor_count=271,646`, `nifty50_tri_count=498`).
+6. **Real ML Preflight & Evaluation (`scripts/train_and_package_champions.py:run_and_verify` with `--research-snapshot-path`):**
+   - **All 3 horizons (`5D`, `20D`, `60D`) passed preflight** (`TRAINABLE_ROWS_0` eliminated) and completed `WalkForwardMLTrainer` evaluation (`tournament_status = COMPLETED`, `status = NOT_PROMOTED` — promotion thresholds preserved):
+     - `5D`: `Ridge`, `rank_ic = 0.0332`, `samples = 70,596` → `NOT_PROMOTED`
+     - `20D`: `Ridge`, `rank_ic = 0.0861`, `ic_ir = 1.68`, `hit_rate_pct = 55.15%`, `top_decile_spread_bps = 209.5`, `samples = 41,869` (`2026-06-08..2026-09-22`) → `NOT_PROMOTED`
+     - `60D`: passed preflight (`>= 100` rows) and ran → `NOT_PROMOTED` (missing `417` NSE sessions `2024-10-21..2026-06-05` & `2026-11-23..2026-12-24`).
 
 ---
 

@@ -14,7 +14,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from src.data.price_policy import sql_verified_live_analytics_filter
+from src.data.price_policy import (
+    sql_verified_live_analytics_filter,
+    sql_verified_research_filter,
+)
 from src.storage.database import DatabaseManager
 from src.storage.hydration import SNAPSHOT_PATH
 
@@ -90,10 +93,15 @@ def export_cloud_snapshot(
     output_path: Optional[str] = None,
     tables: Optional[List[str]] = None,
     max_ohlcv_days: int = 120,
+    max_factor_days: int = 10,
+    research_only: bool = False,
 ) -> str:
     """
     Exports compact database state to a streaming compressed cloud snapshot (.json.gz).
     Uses columnar array encoding on high-volume time series + active equity filtering.
+    Runtime seeds default to max_factor_days=10; research snapshots set research_only=True
+    with deeper max_ohlcv_days / max_factor_days so 200-session lookbacks and 60D forward
+    labels survive hydration.
     """
     target = output_path or SNAPSHOT_PATH
     os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
@@ -118,8 +126,12 @@ def export_cloud_snapshot(
         active_syms = _get_active_symbol_set(conn)
         sym_ph = ",".join(["?"] * len(active_syms)) if active_syms else "'__NONE__'"
 
-        live_ohlcv_pred = sql_verified_live_analytics_filter()
-        live_ohlcv_o_pred = sql_verified_live_analytics_filter(alias="o")
+        if research_only:
+            live_ohlcv_pred = sql_verified_research_filter()
+            live_ohlcv_o_pred = sql_verified_research_filter(alias="o")
+        else:
+            live_ohlcv_pred = sql_verified_live_analytics_filter()
+            live_ohlcv_o_pred = sql_verified_live_analytics_filter(alias="o")
 
         if max_ohlcv_days > 0:
             date_cur = conn.execute(
@@ -130,6 +142,7 @@ def export_cloud_snapshot(
             if cutoff_dates:
                 min_ohlcv_date = cutoff_dates[-1]
 
+        if max_factor_days > 0:
             factor_cur = conn.execute(
                 f"""
                 SELECT DISTINCT q.trading_date
@@ -141,8 +154,9 @@ def export_cloud_snapshot(
                         AND o.trading_date = q.trading_date
                         AND {live_ohlcv_o_pred}
                   )
-                ORDER BY q.trading_date DESC LIMIT 10
-                """
+                ORDER BY q.trading_date DESC LIMIT ?
+                """,
+                (int(max_factor_days),),
             )
             f_dates = [r[0] for r in factor_cur.fetchall()]
             if f_dates:
@@ -358,3 +372,24 @@ def export_cloud_snapshot(
         f"Compact cloud snapshot exported to {target} ({size_mb:.2f} MB in {elapsed:.2f}s)."
     )
     return target
+
+
+def export_research_snapshot(
+    db: DatabaseManager,
+    output_path: str,
+    max_ohlcv_days: int = 750,
+    max_factor_days: int = 500,
+) -> str:
+    """
+    Exports a research-grade verified snapshot for offline / GitHub Actions ML training.
+    Separates multi-hundred-session verified OHLCV + factor history (required for
+    200-session official lookbacks and 60D forward labels) from the < 4.5 MB Render
+    runtime seed.
+    """
+    return export_cloud_snapshot(
+        db=db,
+        output_path=output_path,
+        max_ohlcv_days=max_ohlcv_days,
+        max_factor_days=max_factor_days,
+        research_only=True,
+    )

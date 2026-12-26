@@ -226,31 +226,71 @@ def export_state_endpoint(
                         "volume": int(row["volume"]) if pd.notnull(row["volume"]) else 0,
                     })
 
-    # 6. Latest fundamental metrics from quant_factors_daily for target symbols
+    # 6. Latest fundamental metrics from quant_factors_daily + fundamental_factors_daily for target symbols
     latest_fundamentals: List[Dict[str, Any]] = []
     if target_symbols:
-        q_funds = f"""
-            SELECT symbol, roe_pct, opm_pct, debt_to_equity, ttm_pe, eps_growth_yoy, trading_date
+        merged_funds: Dict[str, Dict[str, Any]] = {}
+        q_quant_funds = f"""
+            SELECT symbol, roe_pct, opm_pct, debt_to_equity, ttm_pe, trading_date
             FROM quant_factors_daily
             WHERE symbol IN ({placeholders})
+              AND COALESCE(is_orphaned, 0) = 0
               AND (roe_pct IS NOT NULL OR opm_pct IS NOT NULL OR debt_to_equity IS NOT NULL OR ttm_pe IS NOT NULL)
             ORDER BY symbol ASC, trading_date DESC
         """
         try:
-            df_funds = pd.read_sql_query(q_funds, conn, params=target_symbols)
-            if not df_funds.empty:
-                df_latest_funds = df_funds.drop_duplicates(subset=["symbol"], keep="first")
-                for _, r in df_latest_funds.iterrows():
-                    latest_fundamentals.append({
+            df_qfunds = pd.read_sql_query(q_quant_funds, conn, params=target_symbols)
+            if not df_qfunds.empty:
+                for _, r in df_qfunds.drop_duplicates(subset=["symbol"], keep="first").iterrows():
+                    merged_funds[r["symbol"]] = {
                         "symbol": r["symbol"],
                         "roe_pct": float(r["roe_pct"]) if pd.notnull(r["roe_pct"]) else None,
                         "opm_pct": float(r["opm_pct"]) if pd.notnull(r["opm_pct"]) else None,
                         "debt_to_equity": float(r["debt_to_equity"]) if pd.notnull(r["debt_to_equity"]) else None,
                         "ttm_pe": float(r["ttm_pe"]) if pd.notnull(r["ttm_pe"]) else None,
-                        "eps_growth_yoy": float(r["eps_growth_yoy"]) if pd.notnull(r["eps_growth_yoy"]) else None,
-                    })
-        except Exception as e_funds:
-            logger.warning(f"[INTERNAL-EXPORT] Error querying latest fundamentals: {e_funds}")
+                        "eps_growth_yoy": None,
+                    }
+        except Exception as e_qfunds:
+            logger.warning(f"[INTERNAL-EXPORT] Error querying quant_factors_daily fundamentals: {e_qfunds}")
+
+        q_pit_funds = f"""
+            SELECT symbol, roe_pct, operating_margin_ttm AS opm_pct, debt_to_equity,
+                   pe_ratio AS ttm_pe, eps_growth_yoy, trading_date
+            FROM fundamental_factors_daily
+            WHERE symbol IN ({placeholders})
+              AND (
+                  roe_pct IS NOT NULL OR operating_margin_ttm IS NOT NULL
+                  OR debt_to_equity IS NOT NULL OR pe_ratio IS NOT NULL
+                  OR eps_growth_yoy IS NOT NULL
+              )
+            ORDER BY symbol ASC, trading_date DESC
+        """
+        try:
+            has_ffd = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fundamental_factors_daily'"
+            ).fetchone()
+            if has_ffd:
+                df_pit = pd.read_sql_query(q_pit_funds, conn, params=target_symbols)
+                if not df_pit.empty:
+                    for _, r in df_pit.drop_duplicates(subset=["symbol"], keep="first").iterrows():
+                        entry = merged_funds.setdefault(
+                            r["symbol"],
+                            {
+                                "symbol": r["symbol"],
+                                "roe_pct": None,
+                                "opm_pct": None,
+                                "debt_to_equity": None,
+                                "ttm_pe": None,
+                                "eps_growth_yoy": None,
+                            },
+                        )
+                        for k in ("roe_pct", "opm_pct", "debt_to_equity", "ttm_pe", "eps_growth_yoy"):
+                            if entry.get(k) is None and pd.notnull(r[k]):
+                                entry[k] = float(r[k])
+        except Exception as e_pit:
+            logger.warning(f"[INTERNAL-EXPORT] Error querying fundamental_factors_daily: {e_pit}")
+
+        latest_fundamentals = [merged_funds[s] for s in sorted(merged_funds.keys())]
 
     return sanitize_for_json({
         "status": "success",

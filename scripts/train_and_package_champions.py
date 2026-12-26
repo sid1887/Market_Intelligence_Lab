@@ -143,24 +143,26 @@ def run_and_verify(
     horizons: Optional[List[int]] = None,
     archive_path: Optional[Path] = None,
     snapshot_path: Optional[str] = None,
+    research_snapshot_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Hydrate snapshot if requested, train WalkForwardMLTrainer, and verify artifact checksums."""
     horizons = horizons or [5, 20, 60]
     m_dir = Path(models_dir)
     m_dir.mkdir(parents=True, exist_ok=True)
     db = DatabaseManager(db_path) if db_path else DatabaseManager()
+    effective_snapshot = research_snapshot_path or snapshot_path
 
     source_label = "EXISTING_DB"
-    if snapshot_path:
-        snap_file = Path(snapshot_path)
+    if effective_snapshot:
+        snap_file = Path(effective_snapshot)
         if not snap_file.exists():
             manifest = {
                 "generated_at": datetime.now(timezone.utc).isoformat(),
                 "feature_schema_version": FEATURE_SCHEMA_VERSION,
                 "status": "INSUFFICIENT_DATA",
                 "is_runtime_fault": True,
-                "reason": f"SNAPSHOT_NOT_FOUND:{snapshot_path}",
-                "data_provenance": {"source": "SNAPSHOT", "snapshot_path": snapshot_path},
+                "reason": f"SNAPSHOT_NOT_FOUND:{effective_snapshot}",
+                "data_provenance": {"source": "SNAPSHOT", "snapshot_path": effective_snapshot},
                 "horizons": {f"{h}D": {"promoted": False, "status": "NOT_PROMOTED", "artifact": None, "sha256": None} for h in horizons},
             }
             (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -169,9 +171,9 @@ def run_and_verify(
             existing_rows = int(conn.execute("SELECT COUNT(*) FROM ohlcv_daily").fetchone()[0])
         if existing_rows == 0:
             hydrate_from_snapshot(db, snapshot_path=str(snap_file))
-            source_label = "HYDRATED_SNAPSHOT"
+            source_label = "HYDRATED_RESEARCH_SNAPSHOT" if research_snapshot_path else "HYDRATED_SNAPSHOT"
 
-    provenance = _collect_data_provenance(db, source_label=source_label, snapshot_path=snapshot_path)
+    provenance = _collect_data_provenance(db, source_label=source_label, snapshot_path=effective_snapshot)
     if provenance["verified_symbol_count"] == 0 or provenance["nifty50_tri_count"] == 0 or provenance["verified_factor_count"] == 0:
         if provenance["verified_symbol_count"] == 0:
             reason = "NO_VERIFIED_OHLCV"
@@ -370,7 +372,8 @@ def run_and_verify(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train and package canonical WalkForwardMLTrainer champions.")
     parser.add_argument("--db-path", default="/tmp/mil_runner_train.db", help="Working SQLite DB path.")
-    parser.add_argument("--snapshot-path", default="data/cloud_seed_snapshot.json.gz", help="Snapshot to hydrate if DB is empty.")
+    parser.add_argument("--snapshot-path", default="data/cloud_seed_snapshot.json.gz", help="Runtime snapshot fallback to hydrate if DB is empty.")
+    parser.add_argument("--research-snapshot-path", default=None, help="Dedicated research snapshot (full verified OHLCV + factor history) to hydrate if DB is empty.")
     parser.add_argument("--models-dir", default="data/models", help="Output directory for champion artifacts.")
     parser.add_argument("--push-to-render", action="store_true", help="Transfer promoted artifacts to Render internal sync endpoint.")
     args = parser.parse_args()
@@ -379,6 +382,7 @@ def main() -> None:
         db_path=args.db_path,
         models_dir=args.models_dir,
         snapshot_path=args.snapshot_path,
+        research_snapshot_path=args.research_snapshot_path,
     )
     print(json.dumps(manifest, indent=2))
 
