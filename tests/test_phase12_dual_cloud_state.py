@@ -633,6 +633,7 @@ def test_train_and_package_champions_require_research_snapshot_no_runtime_fallba
     assert "scripts/fetch_research_snapshot.py" in wf_text
     assert "--research-snapshot-path" in wf_text
     assert "--require-research-snapshot" in wf_text
+    assert "data/models/walkforward_tournament_summary.json" in wf_text
     assert "--snapshot-path data/cloud_seed_snapshot.json.gz" not in wf_text
 
     # Unset research snapshot with require_research_snapshot=True must NOT fall back to runtime seed
@@ -735,7 +736,25 @@ def test_horizon_preflight_date_and_fold_feasibility_and_partial_reporting(tmp_p
 
     def _mock_tournament(self, horizons=None):
         return [
-            {"horizon_days": int(h), "run_id": f"r_{h}", "oos_rank_ic_mean": 0.01, "hyperparameters": {"promotion_verdict": "NOT_PROMOTED"}}
+            {
+                "horizon_days": int(h),
+                "run_id": f"r_{h}",
+                "model_family": "Ridge",
+                "train_start_date": "2026-06-01",
+                "train_end_date": "2026-08-29",
+                "oos_rank_ic_mean": 0.01,
+                "oos_ic_ir": 0.15,
+                "oos_hit_rate_pct": 50.5,
+                "top_decile_spread_bps": 12.0,
+                "hyperparameters": {
+                    "promotion_verdict": "NOT_PROMOTED",
+                    "oos_net_sharpe": -0.25,
+                    "baseline_sharpe": 0.4,
+                    "oos_dsr": 0.12,
+                    "n_oos_dates": 40,
+                    "n_excess_days": 40,
+                },
+            }
             for h in (horizons or [])
             if int(h) != 60
         ]
@@ -753,6 +772,11 @@ def test_horizon_preflight_date_and_fold_feasibility_and_partial_reporting(tmp_p
     assert manifest["status"] == "NOT_PROMOTED"
     assert manifest["is_runtime_fault"] is False
     assert manifest["horizons"]["5D"]["evaluation_status"] == "COMPLETED"
+    assert manifest["horizons"]["5D"]["best_model_family"] == "Ridge"
+    assert manifest["horizons"]["5D"]["oos_rank_ic_mean"] == 0.01
+    assert manifest["horizons"]["5D"]["oos_net_sharpe"] == -0.25
+    assert manifest["horizons"]["5D"]["oos_dsr"] == 0.12
+    assert manifest["horizons"]["5D"]["promotion_verdict"] == "NOT_PROMOTED"
     assert manifest["horizons"]["20D"]["evaluation_status"] == "COMPLETED"
     assert manifest["horizons"]["60D"]["evaluation_status"] == "SKIPPED_INSUFFICIENT_DATA"
     assert manifest["horizons"]["60D"]["promoted"] is False

@@ -68,6 +68,8 @@ jobs:
           name: mil-tournament-and-benchmark-reports
           path: |
             data/models/champion_manifest.json
+            data/models/walkforward_tournament_summary.json
+          if-no-files-found: ignore
           retention-days: 30
 
       - name: Auto-Commit & Push Disabled During Overhaul

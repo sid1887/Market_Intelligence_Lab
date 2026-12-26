@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import logging
 import os
 import sys
 from datetime import datetime, timezone
@@ -140,6 +141,37 @@ def push_artifacts_to_render(
         resp = http_client.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         return resp.json()
+
+
+def _summarize_horizon_candidate(h_runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Extracts best evaluated candidate metrics and gate verdict for manifest auditability."""
+    if not h_runs:
+        return {}
+    best = max(
+        h_runs,
+        key=lambda x: (
+            1 if (x.get("hyperparameters") or {}).get("promotion_verdict") == "PROMOTED" else 0,
+            float((x.get("hyperparameters") or {}).get("oos_net_sharpe") or 0.0),
+            float(x.get("oos_rank_ic_mean") or -999.0),
+        ),
+    )
+    hp = best.get("hyperparameters") or {}
+    return {
+        "best_run_id": best.get("run_id"),
+        "best_model_family": best.get("model_family"),
+        "train_start_date": best.get("train_start_date"),
+        "train_end_date": best.get("train_end_date"),
+        "oos_rank_ic_mean": best.get("oos_rank_ic_mean"),
+        "oos_ic_ir": best.get("oos_ic_ir"),
+        "oos_hit_rate_pct": best.get("oos_hit_rate_pct"),
+        "top_decile_spread_bps": best.get("top_decile_spread_bps"),
+        "oos_net_sharpe": hp.get("oos_net_sharpe"),
+        "baseline_sharpe": hp.get("baseline_sharpe"),
+        "oos_dsr": hp.get("oos_dsr"),
+        "n_oos_dates": hp.get("n_oos_dates"),
+        "n_excess_days": hp.get("n_excess_days"),
+        "promotion_verdict": hp.get("promotion_verdict"),
+    }
 
 
 def _assess_horizon_trainability(
@@ -420,6 +452,7 @@ def run_and_verify(
                 }
                 continue
             evaluated_horizons.append(int(h))
+            cand_summary = _summarize_horizon_candidate(h_runs)
             promoted_runs = [
                 r for r in h_runs
                 if (r.get("hyperparameters") or {}).get("promotion_verdict") == "PROMOTED"
@@ -433,6 +466,7 @@ def run_and_verify(
                     "trainable_rows": pf["trainable_rows"],
                     "unique_dates": pf["unique_dates"],
                     "feasible_folds": pf["feasible_folds"],
+                    **cand_summary,
                     "artifact": None,
                     "sha256": None,
                 }
@@ -539,6 +573,11 @@ def run_and_verify(
 
 
 def main() -> None:
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        )
     parser = argparse.ArgumentParser(description="Train and package canonical WalkForwardMLTrainer champions.")
     parser.add_argument("--db-path", default="/tmp/mil_runner_train.db", help="Working SQLite DB path.")
     parser.add_argument("--snapshot-path", default="data/cloud_seed_snapshot.json.gz", help="Runtime snapshot fallback to hydrate if DB is empty.")
