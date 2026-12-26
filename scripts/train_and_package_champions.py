@@ -22,6 +22,10 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from scripts.fetch_research_snapshot import verify_research_snapshot_file
 from src.data.price_policy import sql_verified_research_filter
 from src.quant.ml_trainer import (

@@ -765,3 +765,25 @@ def test_horizon_preflight_date_and_fold_feasibility_and_partial_reporting(tmp_p
             "SELECT active_model_id FROM model_horizon_deployments WHERE horizon_days=60"
         ).fetchone()[0]
         assert active_60 == "existing_champ_60d"
+
+
+def test_trainer_cli_imports_cleanly_without_pythonpath():
+    """
+    Regression (GitHub runner import): invoking scripts/train_and_package_champions.py
+    directly or via -m with PYTHONPATH unset must succeed without ModuleNotFoundError.
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+    for args in (
+        [sys.executable, "scripts/train_and_package_champions.py", "--help"],
+        [sys.executable, "-m", "scripts.train_and_package_champions", "--help"],
+    ):
+        res = subprocess.run(args, cwd=str(repo_root), env=clean_env, text=True, capture_output=True)
+        assert res.returncode == 0, f"{args} failed: {res.stderr}"
+        assert "--research-snapshot-path" in res.stdout
