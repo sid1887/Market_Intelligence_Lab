@@ -111,14 +111,21 @@ Executed against a consistent `sqlite3.Connection.backup` clone of `data/market_
   - **Render Cold-Start Serving:** `data/cloud_seed_snapshot.json.gz` (`< 4.5 MB`, `max_ohlcv_days=45, max_factor_days=10`), preserving `MUTABLE_USER_TABLES` via `hydrate_from_snapshot`.
   - **GitHub ML Tournament (`cloud_ml_tournament.yml`):** Azure Blob `mil-durable-state/cloud_research_snapshot.json.gz` pinned by `data/research_snapshot_manifest.json` (`research_only=True`, `max_ohlcv_days=750, max_factor_days=500`).
 
-### 4.2 Exact Workflow CLI Rehearsal (`5D / 20D / 60D` on Fresh Runner DB)
+### 4.2 Exact Workflow CLI Rehearsal & 60D Discrepancy Resolution (`5D / 20D / 60D` on Fresh Runner DB)
 Executed `fetch_research_snapshot.py` + `train_and_package_champions.py --require-research-snapshot` against disposable `/tmp/parta_dry_run/cloud_research_candidate.json.gz` (`SHA-256: 0c887e49...`, `verified_symbol_count=1,147`, `verified_factor_count=271,646`, `nifty50_tri_count=498`):
 
-| Horizon | Date Range | Samples / Symbols | Best Model | OOS Rank IC | IC IR | Hit Rate | Top-Decile Spread | Gate Verdict |
-| :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
-| **5D** | `2026-06-08..2026-10-15` | `70,596` / `1,102` | `Ridge` | `0.0332` | `0.53` | `52.19%` | `26.6 bps` | `NOT_PROMOTED` (insufficient OOS/DSR span) |
-| **20D** | `2026-06-08..2026-09-22` | `41,869` / `1,065` | `Ridge` | `0.0861` | `1.68` | `55.15%` | `209.5 bps` | `NOT_PROMOTED` (insufficient OOS/DSR span) |
-| **60D** | Preflight `>= 100` rows | `—` | `—` | `—` | `—` | `—` | `—` | `NOT_PROMOTED` (missing `417` NSE sessions `2024-10-21..2026-06-05` + post-`2026-10-23` TRI) |
+| Horizon | Preflight Rows / Unique Dates | Date Range | Best Model | OOS Rank IC | IC IR | Hit Rate | Top-Decile Spread | Actual Execution & Gate Verdict |
+| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **5D** | `70,596` / `93` dates (`1,102` syms) | `2026-06-08..2026-10-15` | `Ridge` | `0.0332` | `0.53` | `52.19%` | `26.6 bps` | **Evaluated** → `NOT_PROMOTED` (insufficient OOS/DSR span) |
+| **20D** | `41,869` / `76` dates (`1,065` syms) | `2026-06-08..2026-09-22` | `Ridge` | `0.0861` | `1.68` | `55.15%` | `209.5 bps` | **Evaluated** → `NOT_PROMOTED` (insufficient OOS/DSR span) |
+| **60D** | `31,459` / **`36` dates** (`957` syms, `NIFTY 50 TRI`) | `2026-06-08..2026-07-28` | `—` | `—` | `—` | `—` | `—` | **Skipped inside `run_training_tournament`** at [`ml_trainer.py:885`](file:///home/siddharth/Desktop/Market_Intelligence_Lab/src/quant/ml_trainer.py#L883-L886) (`n_dates=36 < n_folds*10=50`) → `NOT_PROMOTED` |
+
+- **Why the earlier report (`94cadf1`) appeared inconsistent:** `60D` passed `train_and_package_champions.py` preflight (`31,459 >= 100` rows), so `trainable_horizons = [5, 20, 60]`; `WalkForwardMLTrainer.run_training_tournament` then evaluated `5D` and `20D` (`n_dates >= 50`) while silently skipping `60D` (`36 < 50`) and returning `tournament_status = "COMPLETED"`, `status = "NOT_PROMOTED"`.
+
+### 4.3 Confirmed vs Estimated Production Scope
+- **Confirmed locally recoverable (on disk in `data/raw/bhavcopies/`):** `271,641` official bars (`261,930` new + `9,711` upgrades) across `312` cached `2024`+`2026` zips (plus `991` `2020..2023` zips if deeper history is needed).
+- **Confirmed missing OHLCV sessions requiring NSE download:** `417` sessions (`2024-10-21..2026-12-11` vs `NIFTY 50 PRI`), plus `~9` post-`2026-12-11` EOD sessions through `2026-12-24` (estimated `~450k–490k` official bars).
+- **Confirmed missing `NIFTY 50 TRI` sessions:** `34` sessions in `market_lab.db` (`2026-10-26..2026-12-11`), plus `~9` post-`2026-12-11` sessions (`~43` total).
 
 ---
 
