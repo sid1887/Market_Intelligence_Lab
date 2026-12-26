@@ -654,3 +654,110 @@ def test_train_and_package_champions_require_research_snapshot_no_runtime_fallba
     assert m2["status"] == "INSUFFICIENT_DATA"
     assert m2["is_runtime_fault"] is True
     assert "RESEARCH_SNAPSHOT_NOT_FOUND" in m2["reason"]
+
+
+def test_horizon_preflight_date_and_fold_feasibility_and_partial_reporting(tmp_path, monkeypatch):
+    """
+    Regression (Part A ML Acceptance Batch 1):
+    1. 31,459 rows across 36 dates fails 60D date preflight (UNIQUE_DATES_36_LT_50).
+    2. 50 dates for 60D fails fold feasibility (NO_FEASIBLE_FOLDS); 80 dates passes.
+    3. 5D/20D evaluated + 60D skipped reports tournament_status=PARTIAL_INSUFFICIENT_DATA
+       (never COMPLETED), keeps promoted=False for unevaluated 60D, and preserves
+       existing active champion rows in model_horizon_deployments.
+    """
+    from datetime import date, timedelta
+    import pandas as pd
+    from scripts.train_and_package_champions import _assess_horizon_trainability, run_and_verify
+    from src.quant.ml_trainer import WalkForwardMLTrainer
+    from src.storage.database import DatabaseManager
+
+    # 1. Unit checks on _assess_horizon_trainability
+    dates_36 = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(36)]
+    df_36 = pd.DataFrame({"trading_date": dates_36 * 874, "symbol": ["TCS"] * (36 * 874)})[:31459]
+    res_36 = _assess_horizon_trainability(df_36, horizon_days=60, n_folds=5)
+    assert res_36["trainable"] is False
+    assert res_36["unique_dates"] == 36
+    assert res_36["reason"] == "INSUFFICIENT_DATA:UNIQUE_DATES_36_LT_50"
+
+    dates_50 = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(50)]
+    df_50 = pd.DataFrame({"trading_date": dates_50 * 5, "symbol": ["TCS"] * 250})
+    res_50_60d = _assess_horizon_trainability(df_50, horizon_days=60, n_folds=5)
+    assert res_50_60d["trainable"] is False
+    assert "NO_FEASIBLE_FOLDS" in res_50_60d["reason"]
+
+    dates_80 = [(date(2026, 1, 1) + timedelta(days=i)).isoformat() for i in range(80)]
+    df_80 = pd.DataFrame({"trading_date": dates_80 * 10, "symbol": ["TCS"] * 800})
+    res_80_60d = _assess_horizon_trainability(df_80, horizon_days=60, n_folds=5)
+    assert res_80_60d["trainable"] is True
+    assert res_80_60d["feasible_folds"] >= 1
+
+    # 2. End-to-end partial tournament reporting + active champion preservation
+    db_path = str(tmp_path / "partial.db")
+    db = DatabaseManager(db_path=db_path)
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, company_name, isin, sector, industry, macro_sector, updated_at, instrument_type, is_active) "
+            "VALUES ('TCS', 'TCS Ltd', 'INE467B01029', 'IT', 'Software', 'Technology', '2026-11-20T00:00:00Z', 'EQ', 1)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "price_basis, is_synthetic, is_eligible_for_live_analytics, is_eligible_for_backtest, is_eligible_for_training, "
+            "source, provenance_class, data_status) "
+            "VALUES ('TCS', '2026-11-20', 'EQ', 3900, 3950, 3880, 3920, 3920, 100000, 'RAW_EXCHANGE', 0, 1, 1, 1, "
+            "'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'final_settled')"
+        )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, close_cache, adj_close_cache, is_orphaned) "
+            "VALUES ('TCS', '2026-11-20', 3920.0, 3920.0, 0)"
+        )
+        conn.execute(
+            "INSERT INTO index_daily (index_name, index_type, trading_date, open, high, low, close, source, retrieval_timestamp) "
+            "VALUES ('NIFTY 50', 'TRI', '2026-11-20', 25000, 25100, 24900, 25050, 'NSE_INDEX', '2026-11-20T16:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO model_registry (model_id, model_name, model_version, task_type, status, train_start, train_end, metrics_json, created_at) "
+            "VALUES ('existing_champ_60d', 'HistGradientBoosting', 'v1', 'ranking_60d', 'CHAMPION', '2026-01-01', '2026-11-07', '{}', '2026-11-07T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO model_horizon_deployments (horizon_days, active_model_id, promoted_at, promoted_by, validation_ic, validation_sharpe) "
+            "VALUES (60, 'existing_champ_60d', '2026-11-07T00:00:00Z', 'PRIOR', 0.03, 1.1)"
+        )
+
+    dates_90 = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(90)]
+    df_90 = pd.DataFrame({"trading_date": dates_90 * 5, "symbol": ["TCS"] * 450})
+
+    def _mock_extract(self, horizon_days=20):
+        return df_36 if int(horizon_days) == 60 else df_90
+
+    def _mock_tournament(self, horizons=None):
+        return [
+            {"horizon_days": int(h), "run_id": f"r_{h}", "oos_rank_ic_mean": 0.01, "hyperparameters": {"promotion_verdict": "NOT_PROMOTED"}}
+            for h in (horizons or [])
+            if int(h) != 60
+        ]
+
+    monkeypatch.setattr(WalkForwardMLTrainer, "extract_training_dataset", _mock_extract)
+    monkeypatch.setattr(WalkForwardMLTrainer, "run_training_tournament", _mock_tournament)
+
+    manifest = run_and_verify(
+        db_path=db_path,
+        models_dir=str(tmp_path / "models"),
+        horizons=[5, 20, 60],
+        archive_path=tmp_path / "none.milz",
+    )
+    assert manifest["tournament_status"] == "PARTIAL_INSUFFICIENT_DATA"
+    assert manifest["status"] == "NOT_PROMOTED"
+    assert manifest["is_runtime_fault"] is False
+    assert manifest["horizons"]["5D"]["evaluation_status"] == "COMPLETED"
+    assert manifest["horizons"]["20D"]["evaluation_status"] == "COMPLETED"
+    assert manifest["horizons"]["60D"]["evaluation_status"] == "SKIPPED_INSUFFICIENT_DATA"
+    assert manifest["horizons"]["60D"]["promoted"] is False
+    assert manifest["horizons"]["60D"]["artifact"] is None
+    assert "UNIQUE_DATES_36_LT_50" in manifest["horizons"]["60D"]["reason"]
+
+    # Active prior champion row must remain preserved when 60D is skipped
+    with db.connection_scope(read_only=True) as conn:
+        active_60 = conn.execute(
+            "SELECT active_model_id FROM model_horizon_deployments WHERE horizon_days=60"
+        ).fetchone()[0]
+        assert active_60 == "existing_champ_60d"

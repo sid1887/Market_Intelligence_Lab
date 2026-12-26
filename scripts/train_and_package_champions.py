@@ -138,6 +138,86 @@ def push_artifacts_to_render(
         return resp.json()
 
 
+def _assess_horizon_trainability(
+    df_h: Any,
+    horizon_days: int,
+    n_folds: int = 5,
+) -> Dict[str, Any]:
+    """
+    Mirrors WalkForwardMLTrainer.run_training_tournament requirements:
+    - >= 200 labeled rows (or >= 100 for synthetic DataFrames lacking trading_date)
+    - >= n_folds * 10 (50) unique labeled trading dates
+    - >= 1 feasible purged walk-forward fold (train_rows >= 50, test_rows >= 20)
+    """
+    n_rows = 0 if df_h is None else int(len(df_h))
+    if df_h is None or n_rows == 0:
+        return {
+            "trainable": False,
+            "trainable_rows": 0,
+            "unique_dates": 0,
+            "feasible_folds": 0,
+            "reason": "INSUFFICIENT_DATA:TRAINABLE_ROWS_0",
+        }
+    if "trading_date" not in df_h.columns:
+        ok = n_rows >= 100
+        return {
+            "trainable": ok,
+            "trainable_rows": n_rows,
+            "unique_dates": None,
+            "feasible_folds": None,
+            "reason": None if ok else f"INSUFFICIENT_DATA:TRAINABLE_ROWS_{n_rows}",
+        }
+    if n_rows < 200:
+        return {
+            "trainable": False,
+            "trainable_rows": n_rows,
+            "unique_dates": int(df_h["trading_date"].nunique()),
+            "feasible_folds": 0,
+            "reason": f"INSUFFICIENT_DATA:TRAINABLE_ROWS_{n_rows}_LT_200",
+        }
+    unique_dates = sorted(df_h["trading_date"].unique())
+    n_dates = len(unique_dates)
+    min_dates = n_folds * 10
+    if n_dates < min_dates:
+        return {
+            "trainable": False,
+            "trainable_rows": n_rows,
+            "unique_dates": n_dates,
+            "feasible_folds": 0,
+            "reason": f"INSUFFICIENT_DATA:UNIQUE_DATES_{n_dates}_LT_{min_dates}",
+        }
+    fold_size = n_dates // (n_folds + 1)
+    purged_embargo = max(max(int(horizon_days), 5), int(horizon_days))
+    feasible_folds = 0
+    for fold in range(n_folds):
+        train_end_idx = (fold + 1) * fold_size
+        test_start_idx = train_end_idx + purged_embargo
+        test_end_idx = min(test_start_idx + fold_size, n_dates)
+        if test_start_idx >= n_dates:
+            break
+        train_dates = set(unique_dates[:train_end_idx])
+        test_dates = set(unique_dates[test_start_idx:test_end_idx])
+        train_cnt = int(df_h["trading_date"].isin(train_dates).sum())
+        test_cnt = int(df_h["trading_date"].isin(test_dates).sum())
+        if train_cnt >= 50 and test_cnt >= 20:
+            feasible_folds += 1
+    if feasible_folds == 0:
+        return {
+            "trainable": False,
+            "trainable_rows": n_rows,
+            "unique_dates": n_dates,
+            "feasible_folds": 0,
+            "reason": f"INSUFFICIENT_DATA:NO_FEASIBLE_FOLDS_DATES_{n_dates}_EMBARGO_{purged_embargo}",
+        }
+    return {
+        "trainable": True,
+        "trainable_rows": n_rows,
+        "unique_dates": n_dates,
+        "feasible_folds": feasible_folds,
+        "reason": None,
+    }
+
+
 def run_and_verify(
     db_path: Optional[str] = None,
     models_dir: str = "data/models",
@@ -253,15 +333,17 @@ def run_and_verify(
     # Per-horizon trainability preflight: avoid crashing on empty/insufficient labeled panels,
     # while propagating extraction exceptions as runtime faults (never masked as INSUFFICIENT_DATA).
     manifest_horizons: Dict[str, Any] = {}
+    horizon_preflight: Dict[int, Dict[str, Any]] = {}
     trainable_horizons: List[int] = []
     for h in horizons:
         try:
             df_h = trainer.extract_training_dataset(horizon_days=int(h))
-            n_rows = 0 if df_h is None else int(len(df_h))
+            assess = _assess_horizon_trainability(df_h, horizon_days=int(h), n_folds=5)
         except Exception as prep_err:
             manifest_horizons[f"{h}D"] = {
                 "promoted": False,
                 "status": "RUNTIME_FAULT",
+                "evaluation_status": "FAILED",
                 "reason": f"PREFLIGHT_ERROR:{prep_err}",
                 "artifact": None,
                 "sha256": None,
@@ -278,12 +360,16 @@ def run_and_verify(
             }
             (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             return manifest
-        if n_rows < 100:
+        horizon_preflight[int(h)] = assess
+        if not assess["trainable"]:
             manifest_horizons[f"{h}D"] = {
                 "promoted": False,
                 "status": "NOT_PROMOTED",
-                "reason": f"INSUFFICIENT_DATA:TRAINABLE_ROWS_{n_rows}",
-                "trainable_rows": n_rows,
+                "evaluation_status": "SKIPPED_INSUFFICIENT_DATA",
+                "reason": assess["reason"],
+                "trainable_rows": assess["trainable_rows"],
+                "unique_dates": assess["unique_dates"],
+                "feasible_folds": assess["feasible_folds"],
                 "artifact": None,
                 "sha256": None,
             }
@@ -308,19 +394,41 @@ def run_and_verify(
     if not isinstance(results, list):
         raise RuntimeError(f"Unexpected run_training_tournament return type: {type(results).__name__}")
 
+    evaluated_horizons: List[int] = []
     with db.connection_scope(read_only=True) as conn:
         for h in trainable_horizons:
-            promoted_runs = [
+            h_runs = [
                 r for r in results
-                if isinstance(r, dict)
-                and int(r.get("horizon_days") or -1) == int(h)
-                and (r.get("hyperparameters") or {}).get("promotion_verdict") == "PROMOTED"
+                if isinstance(r, dict) and int(r.get("horizon_days") or -1) == int(h)
+            ]
+            pf = horizon_preflight[int(h)]
+            if not h_runs:
+                manifest_horizons[f"{h}D"] = {
+                    "promoted": False,
+                    "status": "NOT_PROMOTED",
+                    "evaluation_status": "SKIPPED_INSUFFICIENT_DATA",
+                    "reason": "INSUFFICIENT_DATA:NO_EVALUATED_RUNS_IN_TOURNAMENT",
+                    "trainable_rows": pf["trainable_rows"],
+                    "unique_dates": pf["unique_dates"],
+                    "feasible_folds": pf["feasible_folds"],
+                    "artifact": None,
+                    "sha256": None,
+                }
+                continue
+            evaluated_horizons.append(int(h))
+            promoted_runs = [
+                r for r in h_runs
+                if (r.get("hyperparameters") or {}).get("promotion_verdict") == "PROMOTED"
                 and r.get("run_id")
             ]
             if not promoted_runs:
                 manifest_horizons[f"{h}D"] = {
                     "promoted": False,
                     "status": "NOT_PROMOTED",
+                    "evaluation_status": "COMPLETED",
+                    "trainable_rows": pf["trainable_rows"],
+                    "unique_dates": pf["unique_dates"],
+                    "feasible_folds": pf["feasible_folds"],
                     "artifact": None,
                     "sha256": None,
                 }
@@ -397,6 +505,7 @@ def run_and_verify(
             manifest_horizons[f"{h}D"] = {
                 "promoted": True,
                 "status": "PROMOTED",
+                "evaluation_status": "COMPLETED",
                 "run_id": row["run_id"],
                 "model_family": row["model_family"],
                 "train_end_date": row["train_end_date"],
@@ -406,13 +515,20 @@ def run_and_verify(
             }
 
     any_promoted = any(v.get("promoted") for v in manifest_horizons.values())
+    if len(evaluated_horizons) == 0:
+        t_status = "SKIPPED_INSUFFICIENT_DATA"
+    elif len(evaluated_horizons) < len(horizons):
+        t_status = "PARTIAL_INSUFFICIENT_DATA"
+    else:
+        t_status = "COMPLETED"
     manifest = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
         "status": "PROMOTED" if any_promoted else "NOT_PROMOTED",
+        "is_runtime_fault": False,
         "data_provenance": provenance,
         "horizons": manifest_horizons,
-        "tournament_status": "COMPLETED",
+        "tournament_status": t_status,
     }
     (m_dir / "champion_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest

@@ -95,10 +95,14 @@ Executed against a consistent `sqlite3.Connection.backup` clone of `data/market_
    - **Runtime seed (`export_cloud_snapshot(..., max_ohlcv_days=45, max_factor_days=10)`):** **`2.954 MiB`** (`< 4.5 MB` target = `true`), preserves `MUTABLE_USER_TABLES` (`portfolio_accounts`, `user_watchlists`) and `fundamental_factors_daily` (`eps_growth_yoy` verified).
    - **Research snapshot (`export_research_snapshot(..., max_ohlcv_days=750, max_factor_days=500)`):** **`18.77 MiB`**, `research_only=True` (`EXCHANGE_OFFICIAL` only); hydrated cleanly into an empty runner DB (`HYDRATED_RESEARCH_SNAPSHOT`, `verified_symbol_count=1,147`, `verified_factor_count=271,646`, `nifty50_tri_count=498`).
 6. **Real ML Preflight & Evaluation (`scripts/train_and_package_champions.py:run_and_verify` with `--research-snapshot-path`):**
-   - **All 3 horizons (`5D`, `20D`, `60D`) passed preflight** (`TRAINABLE_ROWS_0` eliminated) and completed `WalkForwardMLTrainer` evaluation (`tournament_status = COMPLETED`, `status = NOT_PROMOTED` — promotion thresholds preserved):
-     - `5D`: `Ridge`, `rank_ic = 0.0332`, `samples = 70,596` → `NOT_PROMOTED`
-     - `20D`: `Ridge`, `rank_ic = 0.0861`, `ic_ir = 1.68`, `hit_rate_pct = 55.15%`, `top_decile_spread_bps = 209.5`, `samples = 41,869` (`2026-06-08..2026-09-22`) → `NOT_PROMOTED`
-     - `60D`: passed preflight (`>= 100` rows) and ran → `NOT_PROMOTED` (missing `417` NSE sessions `2024-10-21..2026-06-05` & `2026-11-23..2026-12-24`).
+   - `5D` and `20D` completed `WalkForwardMLTrainer` evaluation (`NOT_PROMOTED`), while `60D` was **skipped** inside `run_training_tournament` (`31,459` rows across `36` unique dates `< 50` required; `tournament_status = PARTIAL_INSUFFICIENT_DATA` after the preflight alignment fix):
+     - `5D`: `Ridge`, `rank_ic = 0.0332`, `samples = 70,596` (`93` dates) → `evaluation_status = COMPLETED`, `NOT_PROMOTED`
+     - `20D`: `Ridge`, `rank_ic = 0.0861`, `ic_ir = 1.68`, `hit_rate_pct = 55.15%`, `top_decile_spread_bps = 209.5`, `samples = 41,869` (`76` dates, `2026-06-08..2026-09-22`) → `evaluation_status = COMPLETED`, `NOT_PROMOTED`
+     - `60D`: `31,459` rows, `36` dates (`2026-06-08..2026-07-28`, `NIFTY 50 TRI`) → `evaluation_status = SKIPPED_INSUFFICIENT_DATA` (`UNIQUE_DATES_36_LT_50`) → `NOT_PROMOTED`
+
+   - **60D Minimum Continuous Official Data Requirement (Batch 2):**
+     - `NIFTY 50 TRI` in `data/market_lab.db` covers `2024-10-21..2026-10-23` (`498` rows, including `200` sessions in `2026-01-01..2026-10-23`). Cached `2020..2024-10-18` Bhavcopy zips have `0` overlap with `NIFTY 50 TRI` and therefore cannot extend `60D` labeled dates.
+     - With `n_folds=5` and `embargo=60`, `WalkForwardMLTrainer` requires `n_dates >= 73` distinct `60D`-labeled dates for `>= 1` feasible fold (`fold_size = n_dates // 6`, `test_start_idx = fold_size + 60 < n_dates`), which requires **`133` continuous sessions** (`73 + 60`) of aligned `EXCHANGE_OFFICIAL` OHLCV + `NIFTY 50 TRI` — i.e., `37` additional aligned sessions beyond the current `96`-session `2026-06-08..2026-10-23` overlap (e.g., `2026-04-10..2026-06-05`, where `NIFTY 50 TRI` is already present, or `2026-10-26..2026-12-16` TRI + OHLCV). All `417` missing sessions are **not** required for the minimum `60D` evaluation, though full Part A recovery remains required for multi-year `60D` OOS/DSR promotion.
 
 ---
 
@@ -149,12 +153,12 @@ Executed `fetch_research_snapshot.py` + `train_and_package_champions.py --requir
 - **User State Preservation:** `MUTABLE_USER_TABLES` are never truncated by `hydrate_from_snapshot`; restore from `DurableStateManager` pre-cutover export if any schema/table anomaly occurs.
 - **Snapshot Rollback:** Revert `data/cloud_seed_snapshot.json.gz` (or Azure Blob object version) to prior `38c923ca...` and re-run `hydrate_from_snapshot` on a scratch DB.
 
-### 5.4 Acceptance Criteria
+### 5.4 Minimum Production Dataset Acceptance Criteria
 - `PRAGMA integrity_check = ok`, `0` FK violations, protected archive (`bhavcopy_15y.milz`) unchanged unless separately authorized.
-- `pure_official_lookback(200) > 0` across active `EQ` universe; `NIFTY 50 TRI` current through latest settled session.
+- `pure_official_lookback(21/50/61/200) > 0` across active `EQ` universe (`>= 780` symbols at `200d` already proven on disposable `2024+2026`); `NIFTY 50 TRI` aligned through latest settled session.
 - Render `/api/v1/screener` `same_session_verified_count >= 50%` of `1,153` active `EQ` symbols (`is_stale = false`).
-- `cloud_seed_snapshot.json.gz` `< 4.5 MB`, `verified_factor_count > 0`, `verify_exported_snapshot_metadata` passes.
-- `train_and_package_champions.py` preflight passes `5D`, `20D`, and `60D` without `INSUFFICIENT_DATA` before ML promotion dispatch.
+- `cloud_seed_snapshot.json.gz` `< 4.5 MB`, `verified_factor_count > 0`, `verify_exported_snapshot_metadata` passes, `MUTABLE_USER_TABLES` preserved.
+- `research_snapshot_manifest.json` populated (`dataset_version`, `sha256`, `metadata_checksum`) and `train_and_package_champions.py --require-research-snapshot` passes `_assess_horizon_trainability` (`>= 200` rows, `>= 50` distinct labeled dates, `>= 1` feasible walk-forward fold) for **all three horizons (`5D`, `20D`, `60D`)** with `tournament_status = COMPLETED` (minimum `>= 133` continuous aligned OHLCV + TRI sessions for `60D` fold feasibility) before any promotion decision.
 
 ### 5.5 Exact Authorizations Required
 1. **Authorize Production Part A Backfill:** Permission to mutate `data/market_lab.db` via official NSE Bhavcopy + `NIFTY 50 TRI` + factor recomputation.
