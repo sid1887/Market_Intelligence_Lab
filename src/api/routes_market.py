@@ -60,7 +60,7 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
         import yfinance as yf
         from src.data.price_policy import upsert_ohlcv_records
         ticker = yf.Ticker(f"{sym}.NS")
-        df = ticker.history(period="1y", auto_adjust=False, timeout=6)
+        df = ticker.history(period="5y", auto_adjust=False, timeout=8)
         if df.empty or len(df) < 5:
             return None
 

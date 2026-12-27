@@ -155,7 +155,7 @@ export default function CockpitPage() {
     }
     let retryingHydration = false;
     try {
-      const CHUNK_SIZE = 100;
+      const CHUNK_SIZE = 1500;
       const [scrRes, wlRes] = await Promise.allSettled([
         apiFetch<ScreenerResponse>(`/screener?screen_mode=${screenMode}&offset=0&limit=${CHUNK_SIZE}`, !invalidateCache),
         apiFetch<WatchlistResponse>("/watchlist", !invalidateCache),
