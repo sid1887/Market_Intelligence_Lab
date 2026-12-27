@@ -156,6 +156,19 @@ function StockInspectorComponent({
       setIsSyncing(true);
     }
 
+    let backfillTimer: ReturnType<typeof setTimeout> | null = null;
+    let backfillAttempts = 0;
+    const BACKFILL_DELAYS_MS = [2500, 4000, 6000];
+
+    const scheduleBackfillRefresh = () => {
+      if (backfillAttempts >= BACKFILL_DELAYS_MS.length) return;
+      const delay = BACKFILL_DELAYS_MS[backfillAttempts++];
+      if (backfillTimer) clearTimeout(backfillTimer);
+      backfillTimer = setTimeout(() => {
+        void fetchBundleData(true);
+      }, delay);
+    };
+
     const fetchBundleData = async (skipCache: boolean = false) => {
       const { signal, generation } = requestLifecycle.prepareRequest("inspector_active");
 
@@ -173,21 +186,28 @@ function StockInspectorComponent({
             : [];
           setNews(newsList);
           setIsSyncing(false);
+          if (bundle.tearsheet?.history_backfill_pending) {
+            scheduleBackfillRefresh();
+          }
         }
       } catch {
         if (signal.aborted || !requestLifecycle.isLatest("inspector_active", generation)) return;
         Promise.allSettled([
-          apiFetch<{ history?: CandleData[] }>(`/stocks/${symbol}/tearsheet`, { signal, useCache: !skipCache }),
+          apiFetch<{ history?: CandleData[]; history_backfill_pending?: boolean }>(`/stocks/${symbol}/tearsheet`, { signal, useCache: !skipCache }),
           apiFetch<ForecastData>(`/stocks/${symbol}/forecast`, { signal, useCache: !skipCache }),
           apiFetch<InvestmentMemo>(`/stocks/${symbol}/memo`, { signal, useCache: !skipCache }),
           apiFetch<NewsResponse>(`/stocks/${symbol}/news`, { signal, useCache: !skipCache }),
         ]).then(([tearsheetRes, forecastRes, memoRes, newsRes]) => {
           if (signal.aborted || !requestLifecycle.isLatest("inspector_active", generation)) return;
-          setCandles(tearsheetRes.status === "fulfilled" && tearsheetRes.value ? tearsheetRes.value.history || [] : []);
+          const tsVal = tearsheetRes.status === "fulfilled" ? tearsheetRes.value : null;
+          setCandles(tsVal?.history || []);
           setForecast(forecastRes.status === "fulfilled" ? forecastRes.value : null);
           setMemo(memoRes.status === "fulfilled" ? memoRes.value : null);
           setNews(newsRes.status === "fulfilled" && newsRes.value ? newsRes.value.articles || [] : []);
           setIsSyncing(false);
+          if (tsVal?.history_backfill_pending) {
+            scheduleBackfillRefresh();
+          }
         });
       }
     };
@@ -206,6 +226,7 @@ function StockInspectorComponent({
 
     return () => {
       clearTimeout(timer);
+      if (backfillTimer) clearTimeout(backfillTimer);
       window.removeEventListener("mil:tearsheet-refresh", handleRefresh);
       window.removeEventListener("mil:screener-refresh", handleRefresh);
       requestLifecycle.cleanup("inspector_active");

@@ -784,6 +784,8 @@ export interface StockBundleResponse {
     };
     factors?: Record<string, unknown>;
     history?: CandleData[];
+    history_bar_count?: number;
+    history_backfill_pending?: boolean;
     [key: string]: unknown;
   };
   forecast?: ForecastData | null;

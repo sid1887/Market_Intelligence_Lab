@@ -2847,3 +2847,91 @@ def test_a08_artifact_checksum_cache_invalidation_and_copilot_fail_closed(tmp_pa
     r_slip = _evaluate_realized_triple_barrier(eval_df, k_u=2.0, k_l=1.5, H=10, ticket=5000.0, slippage_rate=DEFAULT_SLIPPAGE_RATE)
     assert r_zero["n_obs"] == 1 and r_slip["n_obs"] == 1
     assert abs((r_slip["fee_drag_pct"] - r_zero["fee_drag_pct"]) - (2.0 * DEFAULT_SLIPPAGE_RATE * 100.0)) < 0.02
+
+
+def test_screener_partial_sync_no_collapse_and_sparse_tearsheet_backfill_signal(tmp_path, monkeypatch):
+    """
+    Post-deploy / cold-start regressions:
+    1. A partial 5-symbol sync to a newer date (2026-12-24) must NOT collapse
+       QuantScreener(mode='common_session') from 60 symbols down to 5.
+    2. Sparse cold-start history (< 60 bars) on /stocks/{symbol}/tearsheet schedules
+       background backfill and returns history_backfill_pending=True so the UI auto-refreshes.
+    3. build_deployment_consistency_report reports screener coverage and sparse flagship charts.
+    """
+    from datetime import date, timedelta
+    from starlette.testclient import TestClient
+    import src.api.routes_market as rm_mod
+    from src.api.main import app
+    from src.quant.screener import FactorScreener
+
+    db_p = tmp_path / "post_deploy_consistency.db"
+    db = DatabaseManager(str(db_p))
+    db.init_schema()
+
+    dates = [(date(2026, 11, 1) + timedelta(days=i)).isoformat() for i in range(25)]
+    base_dt = dates[-2]
+    partial_dt = dates[-1]
+    syms = ["HAL"] + [f"SYM{i:02d}" for i in range(59)]
+
+    with db.write_transaction() as conn:
+        for idx, sym in enumerate(syms):
+            conn.execute(
+                "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Software', 'Tech', '2026-12-24T00:00:00Z', 1)",
+                (sym, f"INE000001{idx:03d}", sym),
+            )
+            sym_dates = dates[:-1] if idx >= 5 else dates
+            for d_i, td in enumerate(sym_dates):
+                px = 100.0 + d_i
+                conn.execute(
+                    "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                    "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+                    "VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 50000, 'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)",
+                    (sym, td, px, px * 1.01, px * 0.99, px, px),
+                )
+            f_dt = base_dt if idx >= 5 else partial_dt
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, sma_20, sma_50, sma_200, rsi_14, ret_1d, ret_5d, ret_20d, vol_20d_annualized, sessions_available, is_orphaned) "
+                "VALUES (?, ?, 110, 105, 100, 55, 0.01, 0.02, 0.05, 0.2, 25, 0)",
+                (sym, f_dt),
+            )
+            if idx < 5:
+                conn.execute(
+                    "INSERT INTO quant_factors_daily (symbol, trading_date, sma_20, sma_50, sma_200, rsi_14, ret_1d, ret_5d, ret_20d, vol_20d_annualized, sessions_available, is_orphaned) "
+                    "VALUES (?, ?, 110, 105, 100, 55, 0.01, 0.02, 0.05, 0.2, 25, 0)",
+                    (sym, base_dt),
+                )
+
+    screener = FactorScreener(db)
+    common_df = screener.screen(mode="common_session", limit=100)
+    assert len(common_df) == 60
+    assert str(common_df["trading_date"].iloc[0]) == base_dt
+
+    latest_df = screener.screen(mode="latest_available", limit=100)
+    assert len(latest_df) == 60
+
+    # Tearsheet for HAL (25 bars < 60) must signal history_backfill_pending=True and schedule backfill
+    scheduled = []
+    from src.api.utils import get_db_connection
+    def _override_conn():
+        with db.get_connection() as conn:
+            yield conn
+
+    app.dependency_overrides[get_db_connection] = _override_conn
+    monkeypatch.setattr(rm_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(rm_mod, "sync_yfinance_history_for_symbol", lambda s: scheduled.append(s))
+    try:
+        client = TestClient(app)
+        resp = client.get("/api/v1/stocks/HAL/tearsheet")
+    finally:
+        app.dependency_overrides.pop(get_db_connection, None)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["history_bar_count"] == 25
+    assert body["history_backfill_pending"] is True
+    assert "HAL" in scheduled
+
+    consistency = rm_mod.build_deployment_consistency_report(str(db_p))
+    assert consistency["screener"]["coverage_ratio"] == 1.0
+    assert "HAL" in consistency["flagship_chart_bars"]
+    assert consistency["flagship_chart_bars"]["HAL"] == 25

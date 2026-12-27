@@ -1104,6 +1104,8 @@ def get_stock_tearsheet(
         "catalyst": catalyst,
         "recent_disclosures": disclosures,
         "quarterly_statements": quarterly_statements,
+        "history_bar_count": len(history),
+        "history_backfill_pending": bool(0 < len(history) < 60),
         "history": history
     }
 
@@ -1701,6 +1703,85 @@ def get_system_data_readiness():
     except Exception as e:
         logger.error(f"Data readiness diagnostic error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to compute data readiness: {str(e)}")
+
+
+def build_deployment_consistency_report(db_path: str = DATABASE_PATH) -> Dict[str, Any]:
+    """
+    Post-deploy / cold-start consistency inspector verifying screener universe coverage,
+    mixed-date partial-sync resilience, flagship chart depth (<60 vs >=200 bars), and
+    execution policy status.
+    """
+    from src.quant.screener import FactorScreener
+    from src.quant.policy_optimizer import load_optimal_execution_policy_with_status
+    from src.quant.regime_hmm import load_regime_hmm_state
+
+    db = DatabaseManager(db_path)
+    screener = FactorScreener(db)
+    common_df = screener.screen(mode="common_session", limit=5000)
+    latest_df = screener.screen(mode="latest_available", limit=5000)
+
+    common_cnt = int(len(common_df))
+    latest_cnt = int(len(latest_df))
+    common_session_date = (
+        str(common_df["trading_date"].iloc[0])
+        if not common_df.empty and "trading_date" in common_df.columns
+        else None
+    )
+    coverage_ratio = round(common_cnt / max(latest_cnt, 1), 4) if latest_cnt > 0 else 0.0
+
+    flagship = ("HAL", "RELIANCE", "TCS", "INFY", "HDFCBANK")
+    chart_depth: Dict[str, int] = {}
+    with db.get_readonly_connection() as conn:
+        for sym in flagship:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}",
+                (sym,),
+            ).fetchone()
+            chart_depth[sym] = int(row[0]) if row else 0
+        latest_ohlcv = conn.execute(
+            f"SELECT MAX(trading_date), COUNT(*), COUNT(DISTINCT symbol) FROM ohlcv_daily WHERE {sql_verified_live_analytics_filter()}"
+        ).fetchone()
+
+    active_reg = load_regime_hmm_state().get("latest_regime", "HIGH_VOL_CHOP")
+    _, pol_status = load_optimal_execution_policy_with_status(regime=active_reg, ticket_size=5000.0)
+
+    issues: List[str] = []
+    if latest_cnt > 0 and coverage_ratio < 0.5:
+        issues.append(f"SCREENER_COVERAGE_COLLAPSE:{common_cnt}/{latest_cnt}")
+    sparse_flagship = [s for s, cnt in chart_depth.items() if 0 < cnt < 60]
+    if sparse_flagship:
+        issues.append(f"SPARSE_FLAGSHIP_CHARTS:{','.join(sparse_flagship)}")
+    if pol_status not in ("OK",):
+        issues.append(f"EXECUTION_POLICY_STATUS:{pol_status}")
+
+    return {
+        "status": "OK" if not issues else "WARN",
+        "issues": issues,
+        "screener": {
+            "common_session_date": common_session_date,
+            "common_session_verified_count": common_cnt,
+            "latest_available_count": latest_cnt,
+            "coverage_ratio": coverage_ratio,
+        },
+        "ohlcv_live": {
+            "max_trading_date": latest_ohlcv[0] if latest_ohlcv else None,
+            "total_rows": int(latest_ohlcv[1]) if latest_ohlcv else 0,
+            "distinct_symbols": int(latest_ohlcv[2]) if latest_ohlcv else 0,
+        },
+        "flagship_chart_bars": chart_depth,
+        "execution_policy": {"regime": active_reg, "status": pol_status},
+    }
+
+
+@router.get("/system/deployment-consistency")
+@router.get("/api/v1/system/deployment-consistency")
+def get_system_deployment_consistency():
+    """Post-deploy consistency check for screener coverage, chart depth, and policy state."""
+    try:
+        return sanitize_for_json(build_deployment_consistency_report(DATABASE_PATH))
+    except Exception as e:
+        logger.error(f"Deployment consistency check error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to compute deployment consistency: {str(e)}")
 
 
 

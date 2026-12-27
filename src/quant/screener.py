@@ -277,17 +277,33 @@ class FactorScreener:
         effective_date = trading_date or as_of_date
         if not effective_date:
             with self.db.get_connection() as conn:
-                cur = conn.execute(
+                date_rows = conn.execute(
                     f"""
-                    SELECT MAX(q.trading_date)
+                    SELECT q.trading_date, COUNT(DISTINCT q.symbol) AS sym_cnt
                     FROM quant_factors_daily q
                     JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
                     WHERE COALESCE(q.is_orphaned, 0) = 0
                       AND {sql_verified_live_analytics_filter(alias="o")}
+                    GROUP BY q.trading_date
+                    ORDER BY q.trading_date DESC
+                    LIMIT 30
                     """
-                )
-                row = cur.fetchone()
-                effective_date = str(row[0]) if row and row[0] else None
+                ).fetchall()
+                if date_rows:
+                    max_recent_cnt = max(int(r[1]) for r in date_rows)
+                    if normalized_mode == "common_session":
+                        # Avoid collapsing the universe to a 35-symbol partial cloud sync when
+                        # the bulk universe sits on an earlier settled session.
+                        min_broad_cnt = max(50, int(0.5 * max_recent_cnt))
+                        broad_match = next(
+                            (str(r[0]) for r in date_rows if int(r[1]) >= min_broad_cnt),
+                            str(date_rows[0][0]),
+                        )
+                        effective_date = broad_match
+                    else:
+                        effective_date = str(date_rows[0][0])
+                else:
+                    effective_date = None
 
         # 1. Fetch universe factors as of effective_date
         with self.db.get_connection() as conn:
