@@ -6,6 +6,7 @@ import {
   RemotePollController,
   deriveJobStatusFromEvent,
   normalizePlatformJobEvent,
+  resolveNextLastEventId,
   SSE_INITIAL_BACKOFF_MS,
   SSE_MAX_BACKOFF_MS,
   SSE_STABLE_CONNECTION_MS,
@@ -266,5 +267,33 @@ describe("RemotePollController & normalizePlatformJobEvent", () => {
     assert.equal(canc.status, "CANCELLED");
     assert.equal(canc.message, "Job cancelled");
     assert.equal(canc.isTerminal, true);
+  });
+
+  it("preserves opaque SSE Last-Event-IDs (evt-1 -> evt-2) while keeping numeric poll cursor monotonic", () => {
+    const ctrl = new RemotePollController<{ event_id?: number }>();
+    let lastId: string | null = null;
+
+    // Opaque IDs advance Last-Event-ID verbatim without corrupting numeric poll cursor
+    lastId = resolveNextLastEventId(lastId, "evt-1", ctrl);
+    assert.equal(lastId, "evt-1");
+    assert.equal(ctrl.currentCursor, 0);
+
+    lastId = resolveNextLastEventId(lastId, "evt-2", ctrl);
+    assert.equal(lastId, "evt-2");
+    assert.equal(ctrl.currentCursor, 0);
+
+    // Numeric backend event_ids advance both poll cursor and Last-Event-ID monotonically
+    lastId = resolveNextLastEventId(lastId, "10", ctrl);
+    assert.equal(lastId, "10");
+    assert.equal(ctrl.currentCursor, 10);
+
+    // Older numeric replay does not move backward
+    lastId = resolveNextLastEventId(lastId, "7", ctrl);
+    assert.equal(lastId, "10");
+    assert.equal(ctrl.currentCursor, 10);
+
+    lastId = resolveNextLastEventId(lastId, "15", ctrl);
+    assert.equal(lastId, "15");
+    assert.equal(ctrl.currentCursor, 15);
   });
 });

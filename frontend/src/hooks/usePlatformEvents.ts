@@ -15,6 +15,7 @@ import {
   SSE_STABLE_CONNECTION_MS,
   RemotePollController,
   normalizePlatformJobEvent,
+  resolveNextLastEventId,
 } from "@/lib/sseParser";
 
 export interface ActivePlatformJob {
@@ -283,12 +284,11 @@ export function usePlatformEvents() {
 
     const handleEvent = (sse: ServerSentEvent) => {
       if (sse.id) {
-        const advanced = pollControllerRef.current.advanceCursor(sse.id);
-        if (advanced > 0) {
-          lastEventIdRef.current = String(advanced);
-        } else if (!lastEventIdRef.current) {
-          lastEventIdRef.current = sse.id;
-        }
+        lastEventIdRef.current = resolveNextLastEventId(
+          lastEventIdRef.current,
+          sse.id,
+          pollControllerRef.current
+        );
       }
 
       if (sse.event === "TELEMETRY_TICK") {

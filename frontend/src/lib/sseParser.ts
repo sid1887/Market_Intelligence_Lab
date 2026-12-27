@@ -261,6 +261,27 @@ export class RemotePollController<TEvent extends { event_id?: number | string }>
   }
 }
 
+/**
+ * Updates Last-Event-ID for SSE reconnects while keeping the /events/poll cursor numeric.
+ * - Numeric non-negative integer IDs advance `pollController` monotonically and prevent backward replays.
+ * - Opaque string IDs (e.g. "evt-1", "evt-2") are preserved verbatim for Last-Event-ID without mutating the numeric poll cursor.
+ */
+export function resolveNextLastEventId<TEvent extends { event_id?: number | string }>(
+  currentLastId: string | null,
+  incomingSseId: string | undefined | null,
+  pollController: RemotePollController<TEvent>
+): string | null {
+  if (!incomingSseId) return currentLastId;
+  if (/^\d+$/.test(incomingSseId)) {
+    const parsed = Number(incomingSseId);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      const advanced = pollController.advanceCursor(parsed);
+      return String(advanced);
+    }
+  }
+  return incomingSseId;
+}
+
 export class RobustSSEParser {
   private buffer = "";
 
