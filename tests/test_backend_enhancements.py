@@ -20,18 +20,23 @@ from src.notifications.web_push import record_dispatched_alert, is_alert_dispatc
 from src.quant.ml_trainer import WalkForwardMLTrainer
 
 
-def test_wal_pragmas_on_db_connection():
-    """Verify that get_db_connection sets WAL read performance PRAGMAs."""
-    gen = get_db_connection()
+def test_wal_pragmas_on_db_connection(tmp_path, monkeypatch):
+    """Verify that get_db_connection sets WAL read performance PRAGMAs on an isolated DB."""
+    from src.storage.database import DatabaseManager
+    import src.api.utils as api_utils
+    iso_db = tmp_path / "wal_pragma.db"
+    DatabaseManager(str(iso_db)).init_schema()
+    monkeypatch.setattr(api_utils, "DATABASE_PATH", str(iso_db))
+    gen = api_utils.get_db_connection()
     conn = next(gen)
     try:
         # Check query_only is ON
         cur = conn.execute("PRAGMA query_only;")
         assert cur.fetchone()[0] == 1
 
-        # Check busy_timeout is set
+        # Check busy_timeout is set (canonical DatabaseManager = 10000ms)
         cur = conn.execute("PRAGMA busy_timeout;")
-        assert cur.fetchone()[0] == 30000
+        assert cur.fetchone()[0] == 10000
 
         # Check temp_store is MEMORY (2)
         cur = conn.execute("PRAGMA temp_store;")
@@ -86,8 +91,8 @@ def test_garch_fitting_speed_and_constraints():
 
 
 def test_execution_engine_dp_charge():
-    """Verify DP charge is calibrated to exact CDSL statutory charge (15.34)."""
-    assert FLAT_SELL_DP_CHARGE == 15.34
+    """Verify DP charge matches canonical Angel One / CDSL statutory charge (23.60)."""
+    assert FLAT_SELL_DP_CHARGE == 23.60
 
 
 def test_dynamic_alias_resolution(in_memory_db):
@@ -97,11 +102,14 @@ def test_dynamic_alias_resolution(in_memory_db):
     assert "TESTCO" in syms
 
 
-def test_push_dispatch_ledger_auto_prune():
-    """Verify that record_dispatched_alert records and checks deduplication keys."""
+def test_push_dispatch_ledger_auto_prune(tmp_path, monkeypatch):
+    """Verify that record_dispatched_alert records and checks deduplication keys in an isolated DB."""
+    import src.notifications.web_push as wp
+    iso_push = tmp_path / "push_test.db"
+    monkeypatch.setattr(wp, "DB_PATH", str(iso_push))
     test_key = "test-alert-key-12345"
-    record_dispatched_alert(test_key)
-    assert is_alert_dispatched(test_key) is True
+    wp.record_dispatched_alert(test_key)
+    assert wp.is_alert_dispatched(test_key) is True
 
 
 def test_ml_trainer_dataset_fallback(in_memory_db):

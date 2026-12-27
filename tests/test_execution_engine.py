@@ -127,27 +127,27 @@ def test_sell_before_buy_sequencing_and_friction_accounting(test_db):
 
     # SELL Verification:
     # 50 shares of STOCK_A at ₹1000 = ₹50,000 gross
+    from src.portfolio.fee_engine import calculate_order_charges
     assert sell_order["symbol"] == "STOCK_A"
     assert sell_order["quantity"] == 50
     assert sell_order["fill_price"] == 1000.0
-    expected_sell_friction = (50000.0 * 0.0015) + FLAT_SELL_DP_CHARGE
+    expected_sell_friction = round(float(calculate_order_charges("SELL", 50000.0).total_charges), 2)
     assert sell_order["friction_paid"] == pytest.approx(expected_sell_friction, rel=1e-4)
     expected_net_proceeds = 50000.0 - expected_sell_friction
     assert sell_order["net_proceeds"] == pytest.approx(expected_net_proceeds, rel=1e-4)
 
     # BUY Verification:
-    # Funded by ₹500 initial cash + ₹49,910 net sell = ₹50,410 available cash
-    # STOCK_B target = 80% of effective NAV (~₹50,500 * 0.8 = ₹40,400) -> 20 shares @ ₹2000
+    # Funded by ₹500 initial cash + net sell proceeds -> 20 shares @ ₹2000 = ₹40,000
     assert buy_order["symbol"] == "STOCK_B"
     assert buy_order["quantity"] == 20
     assert buy_order["fill_price"] == 2000.0
-    expected_buy_friction = 20 * 2000.0 * 0.0015  # 40,000 * 0.0015 = 60.00
-    assert buy_order["friction_paid"] == expected_buy_friction
+    expected_buy_friction = round(float(calculate_order_charges("BUY", 20 * 2000.0).total_charges), 2)
+    assert buy_order["friction_paid"] == pytest.approx(expected_buy_friction, rel=1e-4)
 
     # Account checks
     summary = engine.get_account_summary("paper_alpha_1")
     assert summary["cash_balance"] > 0
-    assert summary["total_friction_paid"] == (expected_sell_friction + expected_buy_friction)
+    assert summary["total_friction_paid"] == pytest.approx(expected_sell_friction + expected_buy_friction, rel=1e-4)
 
     # Position checks: STOCK_A closed, STOCK_B open
     positions = engine.get_positions("paper_alpha_1")
@@ -208,11 +208,13 @@ def test_solvency_guard_caps_quantity_when_cash_insufficient(test_db):
     assert buy_order["quantity"] == 9
     assert buy_order["requested_quantity"] == 9 or buy_order["requested_quantity"] == 10
 
-    # Ensure cash balance is strictly non-negative
+    # Ensure cash balance is strictly non-negative and matches canonical fee engine charges
+    from src.portfolio.fee_engine import calculate_order_charges
     summary = engine.get_account_summary("paper_alpha_1")
     assert summary["cash_balance"] >= 0.0
-    expected_debit = 9 * 1000.0 * 1.0015  # 9013.50
-    expected_remaining_cash = 9500.0 - expected_debit  # 486.50
+    expected_fee = round(float(calculate_order_charges("BUY", 9 * 1000.0).total_charges), 2)
+    expected_debit = (9 * 1000.0) + expected_fee
+    expected_remaining_cash = 9500.0 - expected_debit
     assert round(summary["cash_balance"], 2) == round(expected_remaining_cash, 2)
 
 

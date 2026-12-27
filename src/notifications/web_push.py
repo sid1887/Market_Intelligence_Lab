@@ -322,14 +322,16 @@ def get_all_subscriptions() -> List[Dict[str, Any]]:
         return []
 
 
-def remove_subscription(endpoint: str):
+def remove_subscription(endpoint: str) -> bool:
     """Deletes an invalid or expired push subscription."""
     try:
         with _write_tx() as conn:
             conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
         logger.info(f"Removed dead subscription endpoint: {endpoint[:32]}...")
+        return True
     except Exception as e:
         logger.error(f"Failed to remove subscription: {e}")
+        return False
 
 
 def send_push_notification(

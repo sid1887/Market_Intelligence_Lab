@@ -29,6 +29,7 @@ logger = logging.getLogger("MIL.FeeEngine")
 PROFILE_ZERO = "angel_one_delivery_2026_zero"
 PROFILE_STANDARD = "angel_one_delivery_2026_standard"
 DEFAULT_PROFILE = PROFILE_ZERO
+DEFAULT_SLIPPAGE_RATE = 0.0010  # 10 bps per side (20 bps round-trip) canonical ADR-0009 slippage
 
 # Exact Statutory Rates (NSE Cash Delivery — post-Oct 2024 SEBI True-to-Label Tariff)
 STT_RATE = 0.001                  # 0.1% on Buy & Sell

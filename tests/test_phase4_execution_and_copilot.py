@@ -35,7 +35,8 @@ class TestFrictionAwarePositionSizer(unittest.TestCase):
             min_net_rr=1.6,
             min_meta_prob=0.55,
             cluster_cap_pct=0.40,
-            corr_threshold=0.65
+            corr_threshold=0.65,
+            fail_closed_on_missing_policy=False,  # Unit test isolates R:R/DP/cluster rules from legacy policy artifact
         )
 
     def test_micro_capital_dp_drag_crushes_net_rr(self):

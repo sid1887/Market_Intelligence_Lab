@@ -24,6 +24,7 @@ Key Mathematical Invariants:
 import math
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 import pandas as pd
@@ -69,6 +70,8 @@ class PositionSizingResult:
     veto_reasons: List[str] = field(default_factory=list)
     cluster_id: Optional[str] = None
     cluster_exposure_pct: float = 0.0
+    policy_action_mode: str = "UNSPECIFIED"
+    policy_status: str = "DISABLED"
 
 
 class FrictionAwarePositionSizer:
@@ -91,6 +94,8 @@ class FrictionAwarePositionSizer:
         dp_charge: float = ANGEL_ONE_DP_CHARGE,
         use_regime_policy: bool = True,
         regime: Optional[str] = None,
+        policy_path: Optional[str | Path] = None,
+        fail_closed_on_missing_policy: bool = True,
     ):
         self.db = db or DatabaseManager()
         self.max_risk_pct = float(max_risk_pct)
@@ -104,6 +109,31 @@ class FrictionAwarePositionSizer:
         self.dp_charge = float(dp_charge)
         self.use_regime_policy = bool(use_regime_policy)
         self.regime = regime
+        self.policy_path = policy_path
+        self.fail_closed_on_missing_policy = bool(fail_closed_on_missing_policy)
+
+    def get_regime_optimal_policy_with_status(
+        self,
+        ticket_size: float,
+        regime: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Loads calibrated optimal execution policy and validation status for the active HMM regime & ticket size."""
+        if not self.use_regime_policy:
+            return None, "POLICY_DISABLED"
+        try:
+            from src.quant.policy_optimizer import DEFAULT_POLICY_PATH, load_optimal_execution_policy_with_status
+            from src.quant.regime_hmm import load_regime_hmm_state
+
+            active_regime = regime or self.regime or load_regime_hmm_state().get("latest_regime", "HIGH_VOL_CHOP")
+            target_path = self.policy_path if self.policy_path is not None else DEFAULT_POLICY_PATH
+            return load_optimal_execution_policy_with_status(
+                regime=active_regime,
+                ticket_size=ticket_size,
+                path=target_path,
+            )
+        except Exception as e:
+            logger.debug(f"Regime optimal policy lookup fallback: {e}")
+            return None, "POLICY_LOOKUP_ERROR"
 
     def get_regime_optimal_policy(
         self,
@@ -111,17 +141,8 @@ class FrictionAwarePositionSizer:
         regime: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Loads calibrated optimal execution policy for the active HMM regime & ticket size."""
-        if not self.use_regime_policy:
-            return None
-        try:
-            from src.quant.policy_optimizer import load_optimal_execution_policy
-            from src.quant.regime_hmm import load_regime_hmm_state
-
-            active_regime = regime or self.regime or load_regime_hmm_state().get("latest_regime", "HIGH_VOL_CHOP")
-            return load_optimal_execution_policy(regime=active_regime, ticket_size=ticket_size)
-        except Exception as e:
-            logger.debug(f"Regime optimal policy lookup fallback: {e}")
-            return None
+        pol, _ = self.get_regime_optimal_policy_with_status(ticket_size=ticket_size, regime=regime)
+        return pol
 
     def compute_trailing_correlation(
         self,
@@ -287,13 +308,43 @@ class FrictionAwarePositionSizer:
 
         fee_drag_pct = round((f_win / buy_turnover) * 100.0, 2) if buy_turnover > 0 else 0.0
 
-        # Resolve effective regime-optimal thresholds if enabled
+        # Resolve effective regime-optimal thresholds & action_mode if enabled
         eff_max_fee_drag = self.max_fee_drag_pct
         eff_min_net_rr = self.min_net_rr
-        reg_pol = self.get_regime_optimal_policy(ticket_size=buy_turnover)
-        if reg_pol:
-            eff_min_net_rr = max(eff_min_net_rr, float(reg_pol.get("min_net_rr", eff_min_net_rr)))
-            eff_max_fee_drag = float(reg_pol.get("max_fee_drag_pct", eff_max_fee_drag))
+        reg_pol, policy_status = self.get_regime_optimal_policy_with_status(ticket_size=buy_turnover)
+        policy_action_mode = "DISABLED"
+        if self.use_regime_policy:
+            if reg_pol and policy_status == "OK":
+                eff_min_net_rr = max(eff_min_net_rr, float(reg_pol.get("min_net_rr", eff_min_net_rr)))
+                eff_max_fee_drag = float(reg_pol.get("max_fee_drag_pct", eff_max_fee_drag))
+                policy_action_mode = str(reg_pol.get("action_mode"))
+                if policy_action_mode == "ABSTAIN_CASH":
+                    veto_reasons.append(
+                        f"POLICY_ABSTAIN_CASH: Regime execution policy mandates holding cash "
+                        f"(action_mode=ABSTAIN_CASH, expected_net_return={reg_pol.get('expected_net_return_pct', 0.0)}%)."
+                    )
+            elif reg_pol and policy_status == "LEGACY_NO_ACTION_MODE":
+                eff_min_net_rr = max(eff_min_net_rr, float(reg_pol.get("min_net_rr", eff_min_net_rr)))
+                eff_max_fee_drag = float(reg_pol.get("max_fee_drag_pct", eff_max_fee_drag))
+                if self.fail_closed_on_missing_policy:
+                    policy_action_mode = "ABSTAIN_CASH"
+                    veto_reasons.append(
+                        "POLICY_LEGACY_NO_ACTION_MODE: Legacy execution policy lacks action_mode; failing closed."
+                    )
+                else:
+                    policy_action_mode = "LEGACY_UNSPECIFIED"
+            else:
+                logger.warning(
+                    f"[POSITION-SIZER] Regime policy unavailable ({policy_status}); "
+                    f"{'failing closed' if self.fail_closed_on_missing_policy else 'falling back to default ACTIVE thresholds'}."
+                )
+                if self.fail_closed_on_missing_policy:
+                    policy_action_mode = "ABSTAIN_CASH"
+                    veto_reasons.append(
+                        f"POLICY_UNAVAILABLE: Regime execution policy failed validation ({policy_status})."
+                    )
+                else:
+                    policy_action_mode = "UNAVAILABLE_FALLBACK_ACTIVE"
 
         # 6. Post-Friction Abstention Gates
         if fee_drag_pct > eff_max_fee_drag:
@@ -342,7 +393,9 @@ class FrictionAwarePositionSizer:
             verdict=verdict,
             veto_reasons=veto_reasons,
             cluster_id=correlated_symbols[0] if correlated_symbols else None,
-            cluster_exposure_pct=final_cluster_pct
+            cluster_exposure_pct=final_cluster_pct,
+            policy_action_mode=policy_action_mode,
+            policy_status=policy_status,
         )
 
     def _build_abstain_result(

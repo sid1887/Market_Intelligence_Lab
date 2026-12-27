@@ -47,6 +47,22 @@ interface HealthTelemetry {
   timestamp: string;
 }
 
+interface DataReadinessReport {
+  readiness_status: "READY" | "PARTIAL" | "UNAVAILABLE";
+  official_eligible_ohlcv_rows: number;
+  official_symbols: number;
+  min_official_date?: string | null;
+  latest_official_date?: string | null;
+  vendor_adjusted_rows: number;
+  latest_vendor_date?: string | null;
+  factor_rows: number;
+  factor_symbols: number;
+  latest_factor_date?: string | null;
+  missing_factor_count: number;
+  tri_rows: number;
+  latest_tri_date?: string | null;
+}
+
 export default function SystemLogsDrawer() {
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"tournament" | "health" | "logs">("tournament");
@@ -62,6 +78,8 @@ export default function SystemLogsDrawer() {
   // Quant Lab & Telemetry states
   const [tournament, setTournament] = useState<TournamentSummary | null>(null);
   const [health, setHealth] = useState<HealthTelemetry | null>(null);
+  const [dataReadiness, setDataReadiness] = useState<DataReadinessReport | null>(null);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
   const [loadingData, setLoadingData] = useState<boolean>(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -130,11 +148,26 @@ export default function SystemLogsDrawer() {
     }
   }, []);
 
+  const fetchDataReadiness = useCallback(async () => {
+    try {
+      setReadinessError(null);
+      const res = await fetch(`${API_BASE}/system/data-readiness`, { cache: "no-store" });
+      if (!res.ok) {
+        setReadinessError(`HTTP ${res.status}`);
+        return;
+      }
+      const data: DataReadinessReport = await res.json();
+      setDataReadiness(data);
+    } catch {
+      setReadinessError("Data readiness endpoint unreachable");
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     setLoadingData(true);
-    await Promise.allSettled([fetchLogs(), fetchHealth(), fetchTournament()]);
+    await Promise.allSettled([fetchLogs(), fetchHealth(), fetchDataReadiness(), fetchTournament()]);
     setLoadingData(false);
-  }, [fetchLogs, fetchHealth, fetchTournament]);
+  }, [fetchLogs, fetchHealth, fetchDataReadiness, fetchTournament]);
 
   useEffect(() => {
     if (isOpen) {
@@ -568,6 +601,74 @@ export default function SystemLogsDrawer() {
                     <span className="text-slate-400">User Watchlist Equities:</span>
                     <span className="text-white font-semibold">{health?.user_watchlist_count ?? 0}</span>
                   </div>
+                </div>
+
+                {/* A-02 / A-03 Provenance & Factor Readiness */}
+                <div
+                  data-testid="data-readiness-panel"
+                  className="p-4 rounded-xl bg-[#020409] border border-white/[0.08] space-y-2 text-xs font-mono"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] text-slate-400 font-bold uppercase">
+                      Official Provenance &amp; Factor Readiness
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {dataReadiness && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                            dataReadiness.readiness_status === "READY"
+                              ? "bg-emerald-950 text-emerald-300 border-emerald-500/40"
+                              : dataReadiness.readiness_status === "PARTIAL"
+                                ? "bg-amber-950 text-amber-300 border-amber-500/40"
+                                : "bg-rose-950 text-rose-300 border-rose-500/40"
+                          }`}
+                        >
+                          {dataReadiness.readiness_status}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void fetchDataReadiness()}
+                        className="text-[10px] text-cyan-400 hover:text-cyan-300 underline"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  </div>
+                  {loadingData && !dataReadiness ? (
+                    <p className="text-slate-400">Loading provenance diagnostics…</p>
+                  ) : readinessError ? (
+                    <p className="text-rose-400">Failed to load readiness: {readinessError}</p>
+                  ) : !dataReadiness ? (
+                    <p className="text-slate-500">No readiness telemetry available.</p>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">Official Eligible OHLCV:</span>
+                        <span className="text-emerald-300 font-semibold">
+                          {dataReadiness.official_eligible_ohlcv_rows.toLocaleString()} rows ({dataReadiness.official_symbols} syms)
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">Provisional Vendor Rows:</span>
+                        <span className="text-amber-300 font-semibold">
+                          {dataReadiness.vendor_adjusted_rows.toLocaleString()} (max {dataReadiness.latest_vendor_date || "—"})
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">Missing Official Factors:</span>
+                        <span className={dataReadiness.missing_factor_count === 0 ? "text-emerald-300 font-semibold" : "text-rose-300 font-semibold"}>
+                          {dataReadiness.missing_factor_count.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">NIFTY 50 TRI Sessions:</span>
+                        <span className="text-cyan-300 font-semibold">
+                          {dataReadiness.tri_rows} (latest {dataReadiness.latest_tri_date || "—"})
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             )}

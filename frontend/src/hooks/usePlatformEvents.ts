@@ -13,6 +13,8 @@ import {
   ServerSentEvent,
   SseBackoffController,
   SSE_STABLE_CONNECTION_MS,
+  RemotePollController,
+  normalizePlatformJobEvent,
 } from "@/lib/sseParser";
 
 export interface ActivePlatformJob {
@@ -54,6 +56,9 @@ export function usePlatformEvents() {
   const stableTimerRef = useRef<NodeJS.Timeout | null>(null);
   // Reset backoff only after SSE_STABLE_CONNECTION_MS (15s) of open stream, never on HTTP 200 alone.
   const backoffRef = useRef<SseBackoffController>(new SseBackoffController());
+  const pollControllerRef = useRef<RemotePollController<{ event_id?: number; event_type?: string }>>(
+    new RemotePollController()
+  );
 
   const dismissActiveJob = useCallback(() => {
     setActiveJob(null);
@@ -106,8 +111,58 @@ export function usePlatformEvents() {
       setIsConnected(true);
       setError(null);
 
-      const pollRemote = () => {
+      const pollRemote = async () => {
         if (isDisposed) return;
+        const seq = pollControllerRef.current.beginPoll();
+        if (seq === null) return;
+        const base = getApiBase();
+        const sinceId = String(pollControllerRef.current.currentCursor);
+        try {
+          const resp = await fetch(`${base}/events/poll?since_id=${sinceId}`, {
+            method: "GET",
+            headers: { Accept: "application/json" },
+          });
+          if (isDisposed) {
+            pollControllerRef.current.finishPoll(seq, null);
+            return;
+          }
+          if (resp.ok) {
+            const body = await resp.json();
+            if (isDisposed) {
+              pollControllerRef.current.finishPoll(seq, null);
+              return;
+            }
+            const { accepted, events } = pollControllerRef.current.finishPoll(seq, body);
+            if (!accepted) return;
+            lastEventIdRef.current = String(pollControllerRef.current.currentCursor);
+            if (body.telemetry && typeof body.telemetry === "object") {
+              if (body.telemetry.macro) setMacroData(body.telemetry.macro);
+              if (body.telemetry.supervisor) {
+                setSupervisorStatus((prev) =>
+                  prev ? { ...prev, supervisor_state: body.telemetry.supervisor } : null
+                );
+              }
+              if (body.telemetry.last_ingestion_timestamp) {
+                setLastIngestTimestamp(body.telemetry.last_ingestion_timestamp);
+              }
+            }
+            for (const ev of events) {
+              handleEvent({
+                id: ev.event_id != null ? String(ev.event_id) : undefined,
+                event: String(ev.event_type || "message"),
+                data: JSON.stringify(ev),
+              });
+            }
+            setLastTickAt(Date.now());
+            setIsConnected(true);
+            setError(null);
+            return;
+          }
+          pollControllerRef.current.finishPoll(seq, null);
+        } catch {
+          pollControllerRef.current.finishPoll(seq, null);
+          // Fall back to direct telemetry endpoints below if /events/poll is unavailable
+        }
         Promise.allSettled([fetchMacroTelemetry(), fetchSupervisorStatus()]).then(
           ([macroRes, supRes]) => {
             if (isDisposed) return;
@@ -228,7 +283,12 @@ export function usePlatformEvents() {
 
     const handleEvent = (sse: ServerSentEvent) => {
       if (sse.id) {
-        lastEventIdRef.current = sse.id;
+        const advanced = pollControllerRef.current.advanceCursor(sse.id);
+        if (advanced > 0) {
+          lastEventIdRef.current = String(advanced);
+        } else if (!lastEventIdRef.current) {
+          lastEventIdRef.current = sse.id;
+        }
       }
 
       if (sse.event === "TELEMETRY_TICK") {
@@ -249,41 +309,37 @@ export function usePlatformEvents() {
         } catch (e) {
           console.error("Malformed TELEMETRY_TICK payload:", e);
         }
-      } else if (sse.event === "PROGRESS") {
+      } else if (
+        sse.event === "PROGRESS" ||
+        sse.event === "STATE_CHANGE" ||
+        sse.event === "QUEUED" ||
+        sse.event === "RUNNING" ||
+        sse.event === "STAGE_UPDATE" ||
+        sse.event === "TERMINAL" ||
+        sse.event === "SUCCEEDED" ||
+        sse.event === "FAILED" ||
+        sse.event === "CANCELLED"
+      ) {
         try {
           const data = JSON.parse(sse.data);
-          const p = data.payload || {};
-          setActiveJob({
-            job_id: data.job_id,
-            stage: data.stage || p.stage || "RUNNING",
-            progress_pct: typeof p.progress_pct === "number" ? p.progress_pct : 0,
-            symbol: p.current_symbol || p.symbol,
-            records_processed: p.records_processed ?? p.processed,
-            records_total: p.records_total ?? p.total,
-            status: "RUNNING",
-            message: p.message,
+          setActiveJob((prev) => {
+            const normalized = normalizePlatformJobEvent(sse.event, data, prev);
+            if (!normalized) return prev;
+            return {
+              job_id: normalized.job_id,
+              stage: normalized.stage,
+              progress_pct: normalized.progress_pct,
+              symbol: normalized.symbol,
+              records_processed: normalized.records_processed,
+              records_total: normalized.records_total,
+              status: normalized.status,
+              message: normalized.message,
+              result: normalized.result,
+              error: normalized.error,
+            };
           });
         } catch (e) {
-          console.error("Malformed PROGRESS payload:", e);
-        }
-      } else if (sse.event === "TERMINAL") {
-        try {
-          const data = JSON.parse(sse.data);
-          const p = data.payload || {};
-          setActiveJob((prev) => ({
-            job_id: data.job_id,
-            stage: data.stage || "COMPLETED",
-            progress_pct: 100,
-            symbol: undefined,
-            records_processed: p.processed ?? prev?.records_processed,
-            records_total: p.total ?? prev?.records_total,
-            status: (p.status as ActivePlatformJob["status"]) || "SUCCEEDED",
-            message: p.message || "Job completed successfully",
-            result: p.result,
-            error: p.error,
-          }));
-        } catch (e) {
-          console.error("Malformed TERMINAL payload:", e);
+          console.error(`Malformed ${sse.event} payload:`, e);
         }
       } else if (sse.event === "SUPERVISOR_ALERT") {
         try {

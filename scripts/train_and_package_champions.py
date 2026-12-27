@@ -156,9 +156,13 @@ def _summarize_horizon_candidate(h_runs: List[Dict[str, Any]]) -> Dict[str, Any]
         ),
     )
     hp = best.get("hyperparameters") or {}
+    is_promoted = hp.get("promotion_verdict") == "PROMOTED"
     return {
         "best_run_id": best.get("run_id"),
         "best_model_family": best.get("model_family"),
+        "selection_policy": "promoted_then_net_sharpe_then_rank_ic",
+        "promoted": is_promoted,
+        "candidate_role": "promoted_champion" if is_promoted else "audit_only",
         "train_start_date": best.get("train_start_date"),
         "train_end_date": best.get("train_end_date"),
         "oos_rank_ic_mean": best.get("oos_rank_ic_mean"),
@@ -170,6 +174,23 @@ def _summarize_horizon_candidate(h_runs: List[Dict[str, Any]]) -> Dict[str, Any]
         "oos_dsr": hp.get("oos_dsr"),
         "n_oos_dates": hp.get("n_oos_dates"),
         "n_excess_days": hp.get("n_excess_days"),
+        "total_return_pct": hp.get("total_return_pct"),
+        "gross_return_pct": hp.get("gross_return_pct"),
+        "total_fees_paid": hp.get("total_fees_paid"),
+        "total_buy_fees": hp.get("total_buy_fees"),
+        "total_sell_fees": hp.get("total_sell_fees"),
+        "total_slippage_cost": hp.get("total_slippage_cost"),
+        "total_turnover_notional": hp.get("total_turnover_notional"),
+        "annualized_turnover_x": hp.get("annualized_turnover_x"),
+        "n_trades": hp.get("n_trades"),
+        "max_drawdown_pct": hp.get("max_drawdown_pct"),
+        "evaluation_valid": hp.get("evaluation_valid"),
+        "invalid_reason": hp.get("invalid_reason"),
+        "n_unresolved_trades": hp.get("n_unresolved_trades"),
+        "unresolved_trade_samples": hp.get("unresolved_trade_samples", []),
+        "n_missing_benchmark_days": hp.get("n_missing_benchmark_days"),
+        "failed_gates": hp.get("failed_gates", []),
+        "per_fold_metrics": hp.get("per_fold_metrics", []),
         "promotion_verdict": hp.get("promotion_verdict"),
     }
 
@@ -562,6 +583,7 @@ def run_and_verify(
     manifest = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "candidate_selection_policy": "promoted_then_net_sharpe_then_rank_ic",
         "status": "PROMOTED" if any_promoted else "NOT_PROMOTED",
         "is_runtime_fault": False,
         "data_provenance": provenance,

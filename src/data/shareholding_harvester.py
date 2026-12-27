@@ -205,6 +205,11 @@ class NSEShareholdingHarvester:
                     if resp.status_code in (401, 403, 429, 500, 502, 503):
                         last_err = RuntimeError(f"NSE Shareholding HTTP {resp.status_code} for {sym}")
                         if attempt < max_retries - 1:
+                            if owns_client and resp.status_code in (401, 403):
+                                try:
+                                    http.get(NSE_HOME_URL)
+                                except Exception:
+                                    pass
                             time.sleep(0.5 * (2 ** attempt) + random.uniform(0.0, 0.2))
                             continue
                     else:
@@ -269,4 +274,94 @@ class NSEShareholdingHarvester:
             "records_parsed": len(records),
             "records_persisted": persisted,
             "source": "NSE_SHAREHOLDING_OFFICIAL",
+        }
+
+    def harvest_batch(
+        self,
+        symbols: List[str],
+        client: Optional[httpx.Client] = None,
+        require_publication_date: bool = False,
+    ) -> Dict[str, Any]:
+        """Harvests shareholding patterns for a symbol list with per-symbol gap/error reporting."""
+        if not is_network_allowed():
+            raise RuntimeError("Network access disabled: offline_mode is enabled in settings.json.")
+
+        total_persisted = 0
+        succeeded: List[str] = []
+        empty_gaps: List[str] = []
+        failed: Dict[str, str] = {}
+
+        owns_client = client is None
+        http = client or httpx.Client(headers=NSE_HEADERS, timeout=self.timeout, follow_redirects=True)
+        try:
+            if owns_client:
+                try:
+                    http.get(NSE_HOME_URL)
+                except Exception:
+                    pass
+            for raw_sym in symbols:
+                sym = str(raw_sym).strip().upper()
+                if not sym:
+                    continue
+                try:
+                    res = self.harvest_symbol(
+                        sym,
+                        client=http,
+                        require_publication_date=require_publication_date,
+                    )
+                    total_persisted += int(res["records_persisted"])
+                    if res["records_parsed"] == 0:
+                        empty_gaps.append(sym)
+                    else:
+                        succeeded.append(sym)
+                except Exception as exc:
+                    failed[sym] = str(exc)
+        finally:
+            if owns_client:
+                http.close()
+
+        return {
+            "requested": len([s for s in symbols if str(s).strip()]),
+            "succeeded": len(succeeded),
+            "empty_gaps": empty_gaps,
+            "failed": failed,
+            "total_persisted": total_persisted,
+        }
+
+    def audit_shareholding_coverage(self, reference_date: Optional[str] = None) -> Dict[str, Any]:
+        """Read-only gap audit comparing active `securities_master` equities vs `shareholding_patterns`."""
+        ref_dt = reference_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self.db.get_readonly_connection() as conn:
+            active_syms = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT symbol FROM securities_master WHERE COALESCE(is_active, 1) = 1 ORDER BY symbol"
+                ).fetchall()
+            ]
+            latest_rows = conn.execute(
+                """
+                SELECT symbol, MAX(period_end_date) AS max_period, COUNT(*) AS cnt
+                FROM shareholding_patterns
+                GROUP BY symbol
+                """
+            ).fetchall()
+
+        by_sym = {str(r[0]): (str(r[1]), int(r[2])) for r in latest_rows}
+        missing_symbols = [s for s in active_syms if s not in by_sym]
+        stale_symbols = []
+        ref_ts = pd.Timestamp(ref_dt)
+        for s in active_syms:
+            if s in by_sym:
+                age_days = int((ref_ts - pd.Timestamp(by_sym[s][0])).days)
+                if age_days > 120:
+                    stale_symbols.append({"symbol": s, "latest_period": by_sym[s][0], "age_days": age_days})
+
+        return {
+            "reference_date": ref_dt,
+            "active_symbols": len(active_syms),
+            "covered_symbols": len(active_syms) - len(missing_symbols),
+            "missing_count": len(missing_symbols),
+            "missing_symbols_sample": missing_symbols[:20],
+            "stale_count": len(stale_symbols),
+            "stale_symbols_sample": stale_symbols[:20],
         }

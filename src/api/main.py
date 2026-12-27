@@ -1538,12 +1538,16 @@ def get_regime_status(symbol: Optional[str] = Query(None), horizon_days: int = Q
     try:
         from src.quant.regime_hmm import load_regime_hmm_state, REGIME_POLICIES
         from src.quant.conformal_cones import load_conformal_quantiles, compute_conformal_price_cone
+        from src.quant.policy_optimizer import load_optimal_execution_policy_with_status
 
         hmm_state = load_regime_hmm_state()
         conf_state = load_conformal_quantiles()
 
         latest_regime = hmm_state.get("latest_regime", "HIGH_VOL_CHOP")
         policy = hmm_state.get("active_policy") or REGIME_POLICIES.get(latest_regime, {})
+        exec_pol, exec_pol_status = load_optimal_execution_policy_with_status(
+            regime=latest_regime, ticket_size=5000.0
+        )
 
         payload: Dict[str, Any] = {
             "status": "ok",
@@ -1552,6 +1556,12 @@ def get_regime_status(symbol: Optional[str] = Query(None), horizon_days: int = Q
             "active_regime": latest_regime,
             "probabilities": hmm_state.get("latest_probabilities", {}),
             "policy": policy,
+            "execution_policy": {
+                "action_mode": (exec_pol or {}).get("action_mode") or ("UNAVAILABLE" if exec_pol is None else "LEGACY_UNSPECIFIED"),
+                "status": exec_pol_status,
+                "ticket_size": 5000,
+                "detail": exec_pol,
+            },
             "regime_distribution_pct": hmm_state.get("regime_distribution_pct", {}),
             "recent_history": (hmm_state.get("recent_history") or [])[-30:],
             "conformal": {

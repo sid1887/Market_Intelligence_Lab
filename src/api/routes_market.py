@@ -1605,6 +1605,104 @@ def get_system_accuracy():
         raise HTTPException(status_code=500, detail=f"Failed to retrieve accuracy metrics: {str(e)}")
 
 
+def build_data_readiness_report(db_path: str) -> Dict[str, Any]:
+    """
+    A-02 / A-03 read-only warehouse readiness & provenance diagnostic.
+    Separates EXCHANGE_OFFICIAL research-eligible bars from VENDOR_ADJUSTED / SYNTHETIC
+    and counts eligible OHLCV rows missing corresponding quant_factors_daily rows.
+    """
+    from src.data.price_policy import sql_verified_research_filter
+
+    tr_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
+    with DatabaseManager(db_path).get_readonly_connection() as conn:
+        row_official = conn.execute(
+            f"""
+            SELECT COUNT(*), COUNT(DISTINCT symbol), MIN(trading_date), MAX(trading_date)
+            FROM ohlcv_daily
+            WHERE {tr_filter}
+            """
+        ).fetchone()
+        row_vendor = conn.execute(
+            """
+            SELECT COUNT(*), MAX(trading_date)
+            FROM ohlcv_daily
+            WHERE series = 'EQ' AND provenance_class = 'VENDOR_ADJUSTED'
+            """
+        ).fetchone()
+        row_factors = conn.execute(
+            """
+            SELECT COUNT(*), COUNT(DISTINCT symbol), MAX(trading_date)
+            FROM quant_factors_daily
+            """
+        ).fetchone()
+        row_tri = conn.execute(
+            """
+            SELECT COUNT(*), MAX(trading_date)
+            FROM index_daily
+            WHERE index_name = 'NIFTY 50' AND index_type = 'TRI'
+            """
+        ).fetchone()
+        missing_factor_count = int(
+            conn.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM ohlcv_daily
+                WHERE {tr_filter}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM quant_factors_daily q
+                      WHERE q.symbol = ohlcv_daily.symbol AND q.trading_date = ohlcv_daily.trading_date
+                  )
+                """
+            ).fetchone()[0]
+        )
+
+    eligible_ohlcv_rows = int(row_official[0] or 0)
+    official_symbols = int(row_official[1] or 0)
+    min_official_date = row_official[2]
+    latest_official_date = row_official[3]
+    vendor_rows = int(row_vendor[0] or 0)
+    latest_vendor_date = row_vendor[1]
+    factor_rows = int(row_factors[0] or 0)
+    factor_symbols = int(row_factors[1] or 0)
+    latest_factor_date = row_factors[2]
+    tri_rows = int(row_tri[0] or 0)
+    latest_tri_date = row_tri[1]
+
+    if eligible_ohlcv_rows == 0:
+        readiness_status = "UNAVAILABLE"
+    elif missing_factor_count == 0 and latest_official_date and latest_factor_date and latest_factor_date >= latest_official_date:
+        readiness_status = "READY"
+    else:
+        readiness_status = "PARTIAL"
+
+    return {
+        "readiness_status": readiness_status,
+        "official_eligible_ohlcv_rows": eligible_ohlcv_rows,
+        "official_symbols": official_symbols,
+        "min_official_date": min_official_date,
+        "latest_official_date": latest_official_date,
+        "vendor_adjusted_rows": vendor_rows,
+        "latest_vendor_date": latest_vendor_date,
+        "factor_rows": factor_rows,
+        "factor_symbols": factor_symbols,
+        "latest_factor_date": latest_factor_date,
+        "missing_factor_count": missing_factor_count,
+        "tri_rows": tri_rows,
+        "latest_tri_date": latest_tri_date,
+    }
+
+
+@router.get("/system/data-readiness")
+@router.get("/api/v1/system/data-readiness")
+def get_system_data_readiness():
+    """Returns read-only official OHLCV, TRI, vendor, and factor coverage diagnostics."""
+    try:
+        return sanitize_for_json(build_data_readiness_report(DATABASE_PATH))
+    except Exception as e:
+        logger.error(f"Data readiness diagnostic error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to compute data readiness: {str(e)}")
+
+
 
 class IngestRequestBody(BaseModel):
     symbols: Optional[List[str]] = None

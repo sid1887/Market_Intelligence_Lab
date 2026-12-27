@@ -24,7 +24,7 @@ from typing import Dict, Any, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr, pearsonr
-from sklearn.linear_model import Ridge, ElasticNet, RidgeClassifier
+from sklearn.linear_model import Ridge, ElasticNet, RidgeClassifier, HuberRegressor
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import (
     HistGradientBoostingRegressor,
@@ -872,6 +872,7 @@ class WalkForwardMLTrainer:
         all_results = []
         now_iso = datetime.now(timezone.utc).isoformat()
         os.makedirs(self.summary_path.parent, exist_ok=True)
+        _preloaded_mkt = None
 
         for h in horizons:
             logger.info(f"Extracting walk-forward dataset for {h}D forward horizon...")
@@ -892,6 +893,7 @@ class WalkForwardMLTrainer:
             models = {
                 "Ridge": Ridge(alpha=1.0),
                 "ElasticNet": ElasticNet(alpha=0.00001, l1_ratio=0.05, max_iter=1000),
+                "Huber": HuberRegressor(alpha=10.0, max_iter=200),
                 "HistGradientBoosting": HistGradientBoostingRegressor(max_depth=3, max_iter=30, min_samples_leaf=100)
             }
 
@@ -902,6 +904,7 @@ class WalkForwardMLTrainer:
                 fold_hit_rates = []
                 fold_spreads_bps = []
                 fold_net_returns = []
+                per_fold_metrics = []
                 oos_signal_chunks = []
                 total_samples = 0
                 feature_importances_accum = np.zeros(len(FEATURE_COLUMNS_8))
@@ -969,6 +972,9 @@ class WalkForwardMLTrainer:
                         sample_dates = set(all_eval_dates[::step])
                         test_df_eval = test_df_eval[test_df_eval["trading_date"].isin(sample_dates)]
 
+                    fold_rank_ics_cur = []
+                    fold_hit_rates_cur = []
+                    fold_spreads_cur = []
                     for date, d_group in test_df_eval.groupby("trading_date"):
                         if len(d_group) >= 5:
                             pred_vals = d_group["pred"].values
@@ -982,6 +988,7 @@ class WalkForwardMLTrainer:
                                     fold_ics.append(p_corr)
                                 if not np.isnan(s_corr):
                                     fold_rank_ics.append(s_corr)
+                                    fold_rank_ics_cur.append(s_corr)
 
                             # Directional Hit Rate (top 20% outperform median)
                             med = np.median(fwd_vals)
@@ -989,6 +996,7 @@ class WalkForwardMLTrainer:
                             top_picks_idx = np.argsort(pred_vals)[-k_top:]
                             hit_rate = np.mean(fwd_vals[top_picks_idx] > med)
                             fold_hit_rates.append(hit_rate)
+                            fold_hit_rates_cur.append(hit_rate)
                             fold_net_returns.append(float(np.mean(fwd_vals[top_picks_idx])))
 
                             # Top vs Bottom Decile spread
@@ -999,6 +1007,26 @@ class WalkForwardMLTrainer:
                             spread_bps = (top_decile_ret - bot_decile_ret) * 10000.0
                             if not np.isnan(spread_bps):
                                 fold_spreads_bps.append(spread_bps)
+                                fold_spreads_cur.append(spread_bps)
+
+                    f_ric_mean = float(np.mean(fold_rank_ics_cur)) if fold_rank_ics_cur else None
+                    f_ric_std = float(np.std(fold_rank_ics_cur)) if (fold_rank_ics_cur and np.std(fold_rank_ics_cur) > 0) else None
+                    per_fold_metrics.append({
+                        "fold": fold + 1,
+                        "status": "COMPLETED",
+                        "horizon_days": h,
+                        "train_start": str(train_dates[0]),
+                        "train_end": str(train_dates[-1]),
+                        "test_start": str(test_dates[0]),
+                        "test_end": str(test_dates[-1]),
+                        "n_train_rows": int(len(train_df)),
+                        "n_test_rows": int(len(test_df)),
+                        "n_test_dates": int(len(test_dates)),
+                        "rank_ic": round(f_ric_mean, 4) if f_ric_mean is not None else None,
+                        "ic_ir": round(f_ric_mean / f_ric_std, 2) if (f_ric_mean is not None and f_ric_std is not None and f_ric_std > 0) else None,
+                        "hit_rate_pct": round(float(np.mean(fold_hit_rates_cur) * 100.0), 2) if fold_hit_rates_cur else None,
+                        "top_decile_spread_bps": round(float(np.mean(fold_spreads_cur)), 1) if fold_spreads_cur else None,
+                    })
 
                 oos_ic_mean = float(np.mean(fold_ics)) if fold_ics else None
                 oos_rank_ic_mean = float(np.mean(fold_rank_ics)) if fold_rank_ics else None
@@ -1009,12 +1037,15 @@ class WalkForwardMLTrainer:
 
                 from src.ml.training.tournament import (
                     evaluate_executable_portfolio,
+                    load_executable_market_data,
                     MIN_HAC_DSR,
                     MIN_OOS_SAMPLES,
                     MIN_OOS_DATES,
                     MIN_DSR_EVAL_DAYS,
                     _record_trial_attempts,
                 )
+                if _preloaded_mkt is None:
+                    _preloaded_mkt = load_executable_market_data(self.db)
 
                 trial_ledger_ok = True
                 try:
@@ -1042,6 +1073,8 @@ class WalkForwardMLTrainer:
                     oos_signals[["symbol", "trading_date", "pred"]] if not oos_signals.empty else oos_signals,
                     horizon_days=h,
                     n_trials=max(1, cumulative_trials),
+                    fold_windows=per_fold_metrics,
+                    preloaded_market_data=_preloaded_mkt,
                 )
                 if not oos_signals.empty and "tactical_20d" in oos_signals.columns:
                     baseline_signals = oos_signals[["symbol", "trading_date"]].copy()
@@ -1053,12 +1086,41 @@ class WalkForwardMLTrainer:
                     baseline_signals,
                     horizon_days=h,
                     n_trials=max(1, cumulative_trials),
+                    preloaded_market_data=_preloaded_mkt,
                 )
                 oos_net_sharpe = round(float(port_eval.get("portfolio_sharpe", 0.0)), 4)
                 baseline_sharpe = round(float(baseline_eval.get("portfolio_sharpe", 0.0)), 4)
                 oos_dsr = round(float(port_eval.get("hac_dsr", 0.0)), 4)
                 n_excess_days = int(port_eval.get("n_excess_days", 0))
                 label_bench = str(df["label_benchmark"].iloc[0]) if "label_benchmark" in df.columns and not df.empty else "UNKNOWN"
+
+                failed_gates: List[str] = []
+                if not trial_ledger_ok or cumulative_trials < 1:
+                    failed_gates.append("trial_ledger_unavailable")
+                if label_bench != "NIFTY 50 TRI":
+                    failed_gates.append(f"label_benchmark!={label_bench}")
+                if oos_rank_ic_mean is None or oos_rank_ic_mean < 0.015:
+                    failed_gates.append(f"oos_rank_ic_mean({oos_rank_ic_mean})<0.015")
+                if total_samples < MIN_OOS_SAMPLES:
+                    failed_gates.append(f"total_samples({total_samples})<{MIN_OOS_SAMPLES}")
+                if n_oos_dates < MIN_OOS_DATES:
+                    failed_gates.append(f"n_oos_dates({n_oos_dates})<{MIN_OOS_DATES}")
+                if n_excess_days < MIN_DSR_EVAL_DAYS:
+                    failed_gates.append(f"n_excess_days({n_excess_days})<{MIN_DSR_EVAL_DAYS}")
+                if not bool(port_eval.get("evaluation_valid", False)):
+                    failed_gates.append(f"port_eval_invalid({port_eval.get('invalid_reason')})")
+                if not bool(baseline_eval.get("evaluation_valid", False)):
+                    failed_gates.append(f"baseline_eval_invalid({baseline_eval.get('invalid_reason')})")
+                if int(port_eval.get("n_missing_benchmark_days", 0)) != 0:
+                    failed_gates.append(f"missing_benchmark_days={port_eval.get('n_missing_benchmark_days')}")
+                if int(port_eval.get("n_unresolved_trades", 0)) != 0:
+                    failed_gates.append(f"unresolved_trades={port_eval.get('n_unresolved_trades')}")
+                if not bool(port_eval.get("dsr_valid", False)) or oos_dsr < MIN_HAC_DSR:
+                    failed_gates.append(f"oos_dsr({oos_dsr})<{MIN_HAC_DSR}")
+                if oos_net_sharpe <= 0.0:
+                    failed_gates.append(f"oos_net_sharpe({oos_net_sharpe})<=0.0")
+                if oos_net_sharpe <= baseline_sharpe:
+                    failed_gates.append(f"oos_net_sharpe({oos_net_sharpe})<=baseline_sharpe({baseline_sharpe})")
 
                 gate_passed = (
                     trial_ledger_ok
@@ -1114,6 +1176,29 @@ class WalkForwardMLTrainer:
                         "oos_dsr": oos_dsr,
                         "n_oos_dates": n_oos_dates,
                         "n_excess_days": n_excess_days,
+                        "total_return_pct": port_eval.get("total_return_pct"),
+                        "gross_return_pct": port_eval.get("gross_return_pct"),
+                        "total_fees_paid": port_eval.get("total_fees_paid"),
+                        "total_buy_fees": port_eval.get("total_buy_fees"),
+                        "total_sell_fees": port_eval.get("total_sell_fees"),
+                        "total_slippage_cost": port_eval.get("total_slippage_cost"),
+                        "total_turnover_notional": port_eval.get("total_turnover_notional"),
+                        "annualized_turnover_x": port_eval.get("annualized_turnover_x"),
+                        "n_trades": port_eval.get("n_trades"),
+                        "max_drawdown_pct": port_eval.get("max_drawdown_pct"),
+                        "evaluation_valid": bool(port_eval.get("evaluation_valid", False)),
+                        "invalid_reason": port_eval.get("invalid_reason"),
+                        "n_unresolved_trades": int(port_eval.get("n_unresolved_trades", 0)),
+                        "unresolved_trade_samples": port_eval.get("unresolved_trade_samples", []),
+                        "n_missing_benchmark_days": int(port_eval.get("n_missing_benchmark_days", 0)),
+                        "failed_gates": failed_gates,
+                        "per_fold_metrics": [
+                            {**fm, **(pfm or {})}
+                            for fm, pfm in zip(
+                                per_fold_metrics,
+                                port_eval.get("per_fold_portfolio") or [{}] * len(per_fold_metrics),
+                            )
+                        ] if port_eval.get("per_fold_portfolio") else per_fold_metrics,
                         "cumulative_trials": cumulative_trials,
                         "trial_ledger_ok": trial_ledger_ok,
                         "promotion_verdict": promotion_verdict,
@@ -1281,24 +1366,28 @@ class WalkForwardMLTrainer:
                         "champion_ic": max(0.0150, c60["oos_rank_ic_mean"]),
                         "hit_rate_pct": c60["oos_hit_rate_pct"]
                     },
-                    "feature_importance_pct": feat_weights
+                    "feature_importance_pct": feat_weights,
+                    "candidate_selection_policy": "promoted_then_rank_ic_mean",
                 },
-                "folds": [
-                    {
-                        "fold": i + 1,
-                        "status": "COMPLETED",
-                        "horizon_days": primary_champ["horizon_days"],
-                        "rank_ic": primary_champ["oos_rank_ic_mean"],
-                        "hit_rate_pct": primary_champ["oos_hit_rate_pct"]
-                    }
-                    for i in range(4)
-                ],
+                "folds": list((primary_champ.get("hyperparameters") or {}).get("per_fold_metrics") or []),
                 "horizon_champions": {
                     f"{h}D": {
                         "run_id": c["run_id"],
                         "model": c["model_family"],
+                        "selection_policy": "promoted_then_rank_ic_mean",
+                        "promoted": (c.get("hyperparameters") or {}).get("promotion_verdict") == "PROMOTED",
+                        "candidate_role": (
+                            "promoted_champion"
+                            if (c.get("hyperparameters") or {}).get("promotion_verdict") == "PROMOTED"
+                            else "audit_only"
+                        ),
                         "rank_ic": c["oos_rank_ic_mean"],
-                        "samples": c["total_samples"]
+                        "oos_net_sharpe": (c.get("hyperparameters") or {}).get("oos_net_sharpe"),
+                        "oos_dsr": (c.get("hyperparameters") or {}).get("oos_dsr"),
+                        "total_return_pct": (c.get("hyperparameters") or {}).get("total_return_pct"),
+                        "total_fees_paid": (c.get("hyperparameters") or {}).get("total_fees_paid"),
+                        "failed_gates": (c.get("hyperparameters") or {}).get("failed_gates", []),
+                        "samples": c["total_samples"],
                     }
                     for h, c in champions.items()
                 }
@@ -1665,6 +1754,20 @@ class WalkForwardMLTrainer:
         overall_valid = valid_horizons > 0
         overall_status = "VALID" if overall_valid else ("WITHHELD" if first_failure_reason and "PLAUSIBILITY" in first_failure_reason else "UNAVAILABLE")
 
+        exec_pol_mode = "UNAVAILABLE"
+        exec_pol_status = "POLICY_UNAVAILABLE"
+        try:
+            from src.quant.policy_optimizer import load_optimal_execution_policy_with_status
+            from src.quant.regime_hmm import load_regime_hmm_state
+            active_reg = load_regime_hmm_state().get("latest_regime", "HIGH_VOL_CHOP")
+            pol_entry, exec_pol_status = load_optimal_execution_policy_with_status(
+                regime=active_reg, ticket_size=self.reference_ticket
+            )
+            if pol_entry is not None:
+                exec_pol_mode = str(pol_entry.get("action_mode") or "LEGACY_UNSPECIFIED")
+        except Exception:
+            pass
+
         result_payload = {
             "symbol": sym,
             "as_of_date": trading_date,
@@ -1678,6 +1781,8 @@ class WalkForwardMLTrainer:
             "overall_rank_ic": champ_ic,
             "conviction_score": conviction_score,
             "conviction_tier": tier,
+            "execution_policy_action_mode": exec_pol_mode,
+            "execution_policy_status": exec_pol_status,
             "forecasts": forecasts,
             "feature_attributions": attributions
         }

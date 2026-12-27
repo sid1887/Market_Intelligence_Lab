@@ -3,10 +3,10 @@
 - **Total `tests/test_*.py` in repository:** `105` (`89` original blueprint files + `16` post-blueprint overhaul/new files)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `16` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py` + `test_phase1_milz_prototype.py` + `test_study_disposable_compaction.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 11-shard matrix):** `83` files (`67` blueprint + `16` overhaul/new; `520` collected test IDs, `0` duplicates, `0` omissions)
-- **Excluded from `.github/workflows/ci.yml`:** `22` blueprint files (`16` reference `data/market_lab.db` historical warehouse invariants or live `yfinance` throughput directly; `6` legacy/timeout/live-export)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 13-shard matrix):** `85` files (`69` blueprint + `16` overhaul/new; `583` collected test IDs, `0` duplicates, `0` omissions)
+- **Excluded from `.github/workflows/ci.yml`:** `20` blueprint files (`16` reference `data/market_lab.db` historical warehouse invariants or live `yfinance` throughput directly; `4` legacy/timeout/live-export)
 
-> **Prod-DB Batch 4 Audit (2026-12-24):** Audited all `16` remaining `data/market_lab.db`-referencing exclusions individually (`0` additional files convertible without weakening assertions or fabricating production-scale warehouse history). Every remaining DB-dependent exclusion genuinely asserts real historical warehouse state (`50` NIFTY 50 constituents, `1,000+` stocks, `25k–200k+` OHLCV bars, `>=480` index sessions, `>=40k` migration-0005 orphans, or exact historical `INFY`/`NESTLEIND`/`SBIN`/`TMPV`/`SUZLON`/`RELIANCE`/`DRREDDY` corporate actions/disclosures/evidence IDs) or live `yfinance` network throughput. Hermetic CI remains at **`83 / 105`** files (`518` test IDs) with **`22`** documented exclusions (`16` warehouse/live-provider + `6` legacy/timeout/live-export).
+> **Prod-DB Batch 4 + Sprint Reconciliation:** Audited exclusions individually. Reconciled `tests/test_execution_engine.py` (pre-Phase-3 hardcoded fee numbers updated to canonical `calculate_order_charges`) and `tests/test_backend_enhancements.py` (isolated `tmp_path` DBs + canonical `busy_timeout=10000` & `FLAT_SELL_DP_CHARGE=23.60`), bringing hermetic CI to **`85 / 105`** files with **`20`** documented exclusions (`16` warehouse/live-provider + `4` legacy/timeout/live-export).
 
 ## Complete File-by-File Disposition
 
@@ -16,7 +16,7 @@
 | 2 | `tests/test_a13_shareholding_harvester.py` | Overhaul/New (+16) | Included (phase10-multimodal) | Isolated tmp_path/in-memory DB; zero network/live DB dependency (mocked NSE JSON payload) |
 | 3 | `tests/test_advanced_backtest_and_comparison.py` | Blueprint (89) | Included (phase7-governance-and-forecast) | Isolated from prod-DB list: tmp_path DB seeded with 2022/2024-2025 verified bars (20 equities + NIFTY 50 TRI) + patched DATABASE_PATH |
 | 4 | `tests/test_api_nan_handling.py` | Blueprint (89) | Included (phase3-validation) | Isolated from exclusion list: temp DBs (60-symbol screener/TATAPOWER + 2-symbol NaN/Inf) + patched DATABASE_PATH |
-| 5 | `tests/test_backend_enhancements.py` | Blueprint (89) | Excluded | Legacy DP/WAL/auto-close expectations (15.34 vs 23.60 DP fee, 30000 vs 10000 WAL); requires contract reconciliation |
+| 5 | `tests/test_backend_enhancements.py` | Blueprint (89) | Included (fast-2) | Isolated from exclusion list: tmp_path WAL/push DBs + canonical busy_timeout=10000 & FLAT_SELL_DP_CHARGE=23.60 |
 | 6 | `tests/test_backend_reliability.py` | Blueprint (89) | Included (fast-1) | Isolated from exclusion list: temp DB for UniverseIngestionManager + 1,050-symbol disposable DB for cloud-safe ingestion |
 | 7 | `tests/test_cache.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 8 | `tests/test_closed_loop_pipeline.py` | Blueprint (89) | Excluded | Legacy unverified NSE/DYNAMIC rows rejected by canonical filter; /internal/export-state reads live data/market_lab.db |
@@ -31,7 +31,7 @@
 | 17 | `tests/test_dynamic_ingestion.py` | Blueprint (89) | Excluded | Requires 50-constituent NIFTY 50 warehouse state + live `UniverseIngestionManager` (`TATAPOWER`/`CANBK` >=240 bars, >=4 quarters, >=2 disclosures) |
 | 18 | `tests/test_dynamic_ingestion_api.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: temp DB + patched DATABASE_PATH + mocked RSS XML + isolated UniverseIngestionManager |
 | 19 | `tests/test_event_study.py` | Blueprint (89) | Included (phase7-flow-pead) | Isolated from exclusion list: fixed synthetic OHLC fixture (high >= close) rejected by invariant validator |
-| 20 | `tests/test_execution_engine.py` | Blueprint (89) | Excluded | Legacy pre-Phase-3 fee assertions (98.6 vs 75.42 actual fee engine); requires fee-model reconciliation |
+| 20 | `tests/test_execution_engine.py` | Blueprint (89) | Included (fast-2) | Reconciled pre-Phase-3 hardcoded fee constants to canonical calculate_order_charges; already uses tmp_path DB |
 | 21 | `tests/test_external_api_telemetry.py` | Blueprint (89) | Included (fast-2) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 22 | `tests/test_factor_ohlcv_integrity.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 23 | `tests/test_fee_engine.py` | Blueprint (89) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |

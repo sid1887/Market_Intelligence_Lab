@@ -13,3 +13,8 @@ export async function POST(request: NextRequest, context: { params: { path?: str
   const subpath = context.params.path ? context.params.path.join("/") : "";
   return proxyBffRequest(request, "push", subpath);
 }
+
+export async function DELETE(request: NextRequest, context: { params: { path?: string[] } }) {
+  const subpath = context.params.path ? context.params.path.join("/") : "";
+  return proxyBffRequest(request, "push", subpath);
+}

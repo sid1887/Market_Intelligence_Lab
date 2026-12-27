@@ -84,6 +84,7 @@ def calibrate_regime_conformal_cell(
     decay_lambda: float = 0.996,
     rolling_window: int = 60,
     trading_dates: Optional[np.ndarray] = None,
+    purge_sessions: int = 0,
 ) -> Dict[str, Any]:
     """
     Calibrates (q_80, q_95) and rolling 60-session empirical coverage for a single
@@ -126,13 +127,15 @@ def calibrate_regime_conformal_cell(
         if n_sessions >= 25:
             eval_sessions = min(rolling_window, max(10, n_sessions // 4))
             cutoff_session = n_sessions - eval_sessions
-            prefix_mask = s_idx < cutoff_session
+            eff_purge = min(max(0, int(purge_sessions)), max(0, cutoff_session - 15))
+            prefix_end_session = cutoff_session - eff_purge
+            prefix_mask = s_idx < prefix_end_session
             tail_mask = s_idx >= cutoff_session
-            if cutoff_session >= 15 and int(np.sum(prefix_mask)) >= 20 and int(np.sum(tail_mask)) >= 1:
+            if prefix_end_session >= 15 and int(np.sum(prefix_mask)) >= 20 and int(np.sum(tail_mask)) >= 1:
                 pref_scores = scores[prefix_mask]
                 pref_s = s_idx[prefix_mask]
                 pref_counts = np.maximum(np.bincount(pref_s), 1).astype(np.float64)
-                pref_exp = ((cutoff_session - 1) - pref_s).astype(np.float64)
+                pref_exp = ((prefix_end_session - 1) - pref_s).astype(np.float64)
                 pref_w = np.power(decay_lambda, pref_exp) / pref_counts[pref_s]
                 pref_w /= np.sum(pref_w)
                 eval_q80 = weighted_conformal_quantile(pref_scores, pref_w, alpha=0.20)
@@ -275,7 +278,7 @@ def calibrate_and_export_conformal_cones(
         with DatabaseManager(db_path).get_readonly_connection() as conn:
             panel = pd.read_sql_query(
                 f"""
-                SELECT symbol, trading_date, close
+                SELECT symbol, trading_date, open, high, low, close, COALESCE(NULLIF(adj_close, 0), close) AS db_adj_close, volume
                 FROM ohlcv_daily
                 WHERE {tr_filter}
                 ORDER BY symbol, trading_date ASC
@@ -286,9 +289,22 @@ def calibrate_and_export_conformal_cones(
     if panel.empty:
         raise RuntimeError("No historical OHLCV data available for conformal cone calibration.")
 
+    from src.data.corporate_actions import CorporateActionsManager
+    from src.storage.database import DatabaseManager
     panel["trading_date"] = panel["trading_date"].astype(str)
+    panel = CorporateActionsManager(DatabaseManager(db_path)).apply_adjustments_to_ohlcv(panel, include_dividends=True)
     panel = panel.sort_values(["symbol", "trading_date"]).reset_index(drop=True)
-    panel["close"] = panel["close"].astype(float)
+    fallback_close = (
+        panel["db_adj_close"].where(panel["db_adj_close"].notna() & (panel["db_adj_close"] > 0), panel["close"])
+        if "db_adj_close" in panel.columns
+        else panel["close"]
+    )
+    has_ca_mult = panel["adj_multiplier"].notna() & (np.abs(panel["adj_multiplier"].astype(float) - 1.0) > 1e-6)
+    panel["close"] = (
+        panel["adj_close"]
+        .where(has_ca_mult & panel["adj_close"].notna() & (panel["adj_close"] > 0), fallback_close)
+        .astype(float)
+    )
     panel["ret_1d"] = panel.groupby("symbol")["close"].pct_change()
     # Strictly causal 20D realized daily volatility & momentum expectation
     panel["daily_vol_20d"] = (
@@ -325,6 +341,7 @@ def calibrate_and_export_conformal_cones(
                 sigmas=r_sub["sigma_hat"].to_numpy(),
                 decay_lambda=decay_lambda,
                 trading_dates=r_sub["trading_date"].to_numpy(),
+                purge_sessions=h,
             )
             quantiles_matrix[r][f"{h}D"] = cell
             if cell["drift_flag"] == "CONFORMAL_COVERAGE_DRIFT":

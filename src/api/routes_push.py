@@ -19,6 +19,7 @@ from src.api.security import verify_ui_session_or_api_key
 from src.notifications.web_push import (
     get_vapid_public_key,
     save_subscription,
+    remove_subscription,
     get_all_subscriptions,
     broadcast_push,
 )
@@ -37,6 +38,10 @@ class PushSubscriptionRequest(BaseModel):
     endpoint: str
     keys: PushSubscriptionKeys
     user_agent: Optional[str] = None
+
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: str
 
 
 class PushTestRequest(BaseModel):
@@ -94,6 +99,17 @@ def register_push_subscription(
         "endpoint": payload.endpoint[:40] + "...",
         "total_active_subscriptions": len(get_all_subscriptions())
     }
+
+
+@router.delete("/push/subscribe")
+def unregister_push_subscription(
+    payload: PushUnsubscribeRequest,
+    _auth: str = Depends(verify_ui_session_or_api_key),
+):
+    """Removes a browser push endpoint after local PushManager unsubscribe."""
+    if not remove_subscription(payload.endpoint):
+        raise HTTPException(status_code=500, detail="Failed to remove push subscription")
+    return {"status": "unsubscribed"}
 
 
 @router.post("/push/test")

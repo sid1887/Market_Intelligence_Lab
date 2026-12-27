@@ -21,7 +21,6 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 
 from src.storage.database import DatabaseManager
-from src.storage.migrations import run_all_migrations
 from src.notifications.web_push import init_push_tables
 from src.tasks.catalyst_engine import init_catalyst_tables, catalyst_engine
 from src.data.universe_expander import UniverseExpander
@@ -504,7 +503,11 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                                 batch.clear()
                                 chunk_counter += 1
                             if current_table and line_s in ("]", "],", "}", "},"):
-                                conn.commit()
+                                # Keep the entire snapshot import in one transaction.
+                                # Committing at table boundaries leaves already imported
+                                # tables behind if a later table is malformed, which
+                                # makes the durable-seed -> baked-seed fallback a mixed
+                                # dataset instead of a clean rollback.
                                 if chunk_counter >= 10:
                                     gc.collect()
                                     chunk_counter = 0
@@ -524,7 +527,6 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                                 batch.clear()
                                 chunk_counter += 1
                                 if chunk_counter % 10 == 0:
-                                    conn.commit()
                                     gc.collect()
                         elif current_table and line_s.startswith("{"):
                             if line_s.endswith(","):
@@ -535,7 +537,6 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                                 batch.clear()
                                 chunk_counter += 1
                                 if chunk_counter % 10 == 0:
-                                    conn.commit()
                                     gc.collect()
             else:
                 with gzip.open(snapshot_path, "rb") as f:
@@ -548,11 +549,9 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                         r_list = rows["__rows__"]
                         for i in range(0, len(r_list), chunk_size):
                             insert_columnar_batch(tbl, cols, r_list[i:i + chunk_size])
-                            conn.commit()
                     elif rows and isinstance(rows, list):
                         for i in range(0, len(rows), chunk_size):
                             insert_batch(tbl, rows[i:i + chunk_size])
-                            conn.commit()
                             chunk_counter += 1
                             time.sleep(0.005)
                             if chunk_counter % 20 == 0:
@@ -560,11 +559,10 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                 del snap
                 gc.collect()
 
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA foreign_keys = ON;")
-
-            # Ensure all schema migrations and triggers/indexes are applied after snapshot unpack
-            run_all_migrations(conn)
+            # `db.init_schema()` above applies current schema migrations before
+            # loading rows. Do not call the migration runner here: its migration
+            # ledger helper commits the connection, which would break the atomic
+            # snapshot transaction.
 
             # Repair any missing ret_20d in quant_factors_daily
             repair_null_ret_20d(conn)
@@ -597,7 +595,12 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                     )
                 """)
 
+            # Commit all imported rows and repairs together. Until this point an
+            # exception leaves snapshot row changes unapplied and the connection
+            # context rolls the transaction back.
             conn.commit()
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
 
         try:
             import ctypes
@@ -656,6 +659,122 @@ def verify_model_deployments(db: DatabaseManager) -> int:
     return fixed
 
 
+def _extract_local_snapshot_max_ohlcv_date(snapshot_path: str) -> Optional[str]:
+    """Reads __metadata__.source_date_range.max_ohlcv_date from a local runtime seed."""
+    if not snapshot_path or not os.path.exists(snapshot_path):
+        return None
+    try:
+        with gzip.open(snapshot_path, "rt", encoding="utf-8") as gz_f:
+            payload = json.load(gz_f)
+        if not isinstance(payload, dict):
+            return None
+        meta = payload.get("__metadata__") or {}
+        sdr = meta.get("source_date_range") or {}
+        max_dt = sdr.get("max_ohlcv_date")
+        if isinstance(max_dt, str) and len(max_dt) >= 10:
+            return max_dt[:10]
+    except Exception:
+        return None
+    return None
+
+
+def resolve_cold_start_snapshot_path(
+    local_snapshot_path: str = SNAPSHOT_PATH,
+    cache_dir: Optional[str] = None,
+    max_size_bytes: int = 4_500_000,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Resolves the cold-start runtime seed, preferring a verified fresher durable
+    Azure runtime snapshot when configured and falling back to local_snapshot_path.
+    Validates metadata, size budget, SHA-256, gzip/checksum integrity, and
+    embedded date/row-count agreement before accepting the remote seed.
+    """
+    import tempfile
+    from pathlib import Path
+
+    try:
+        from src.storage.durable_state import AzureBlobClient, CONTAINER_NAME
+        az = AzureBlobClient()
+    except Exception as exc:
+        return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": f"azure_init_error: {exc}"}
+
+    if not az.is_configured:
+        return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_unconfigured"}
+
+    tmp_path: Optional[Path] = None
+    try:
+        meta_bytes = az.download_blob(CONTAINER_NAME, "cloud_seed_snapshot_export_meta.json")
+        if not meta_bytes:
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_meta_missing"}
+        meta = json.loads(meta_bytes.decode("utf-8"))
+        if not isinstance(meta, dict):
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_meta_invalid"}
+        expected_sha = str(meta.get("snapshot_sha256") or "").strip().lower()
+        max_ohlcv_dt = str(meta.get("max_ohlcv_date") or "").strip()[:10]
+        ohlcv_rows = int(meta.get("ohlcv_rows") or 0)
+        if not expected_sha or not max_ohlcv_dt or ohlcv_rows <= 0:
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_meta_invalid"}
+
+        datetime.strptime(max_ohlcv_dt, "%Y-%m-%d")
+        local_max_dt = _extract_local_snapshot_max_ohlcv_date(local_snapshot_path)
+        if local_max_dt and max_ohlcv_dt < local_max_dt:
+            logger.warning(
+                f"Durable runtime snapshot ({max_ohlcv_dt}) is older than baked seed ({local_max_dt}); using baked seed."
+            )
+            return local_snapshot_path, {
+                "source": "LOCAL_BAKED_SEED",
+                "reason": "azure_snapshot_stale_vs_local",
+                "azure_max_ohlcv_date": max_ohlcv_dt,
+                "local_max_ohlcv_date": local_max_dt,
+            }
+
+        target_blob = str(meta.get("blob_name") or "cloud_seed_snapshot.json.gz").strip() or "cloud_seed_snapshot.json.gz"
+        blob_bytes = az.download_blob(CONTAINER_NAME, target_blob)
+        if not blob_bytes:
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_blob_missing"}
+        if len(blob_bytes) > max_size_bytes:
+            logger.warning(f"Durable runtime snapshot exceeds size budget ({len(blob_bytes)} > {max_size_bytes}); using baked seed.")
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_blob_oversized"}
+        actual_sha = hashlib.sha256(blob_bytes).hexdigest().lower()
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            logger.warning("Durable runtime snapshot SHA-256 mismatch; falling back to baked seed.")
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_sha256_mismatch"}
+
+        target_dir = Path(cache_dir or tempfile.gettempdir())
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = target_dir / "mil_durable_cloud_seed_snapshot.json.gz"
+        tmp_path = target_dir / f".mil_durable_cloud_seed_{os.getpid()}.tmp"
+        tmp_path.write_bytes(blob_bytes)
+
+        valid_emb, emb_reason, emb_meta = validate_snapshot_integrity(str(tmp_path))
+        if not valid_emb or not emb_meta:
+            tmp_path.unlink(missing_ok=True)
+            logger.warning(f"Durable runtime snapshot failed integrity validation ({emb_reason}); falling back to baked seed.")
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": f"azure_integrity_failed: {emb_reason}"}
+        emb_max_dt = str(((emb_meta.get("source_date_range") or {}).get("max_ohlcv_date") or ""))[:10]
+        emb_ohlcv_rows = int((emb_meta.get("row_counts") or {}).get("ohlcv_daily") or 0)
+        if emb_max_dt != max_ohlcv_dt:
+            tmp_path.unlink(missing_ok=True)
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_embedded_date_mismatch"}
+        if emb_ohlcv_rows != ohlcv_rows:
+            tmp_path.unlink(missing_ok=True)
+            return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": "azure_embedded_count_mismatch"}
+
+        os.replace(tmp_path, dest_path)
+        return str(dest_path), {
+            "source": "AZURE_DURABLE_RUNTIME_SNAPSHOT",
+            "blob_name": target_blob,
+            "max_ohlcv_date": max_ohlcv_dt,
+            "ohlcv_rows": ohlcv_rows,
+            "sha256": actual_sha,
+        }
+    except Exception as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        logger.warning(f"Durable runtime snapshot resolution failed ({exc}); falling back to baked seed.")
+        return local_snapshot_path, {"source": "LOCAL_BAKED_SEED", "reason": f"azure_error: {exc}"}
+
+
 def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[str, Any]:
     """
     Checks if the local SQLite database is uninitialized or missing core data.
@@ -691,37 +810,44 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
         # If database is fresh (0 securities), attempt instant snapshot hydration first!
         if sec_count == 0:
             logger.info("Fresh database detected (0 securities). Attempting instant snapshot hydration...")
-            if os.path.exists(SNAPSHOT_PATH):
-                success = hydrate_from_snapshot(db, SNAPSHOT_PATH)
-                if success:
-                    stats["hydrated_from_snapshot"] = True
-                    # Restore durable user state BEFORE verifying model deployments & default watchlists
-                    try:
-                        from src.storage.durable_state import DurableStateManager
-                        durable_res = DurableStateManager.get_instance(db=db).restore_on_startup()
-                        stats["durable_state"] = durable_res
-                    except Exception as e:
-                        logger.warning(f"Durable state restore non-fatal notice: {e}")
+            resolved_snap_path, snap_source_info = resolve_cold_start_snapshot_path(SNAPSHOT_PATH)
+            stats["snapshot_source"] = snap_source_info
+            success = False
+            if resolved_snap_path and os.path.exists(resolved_snap_path):
+                success = hydrate_from_snapshot(db, resolved_snap_path)
+                if not success and resolved_snap_path != SNAPSHOT_PATH and os.path.exists(SNAPSHOT_PATH):
+                    logger.warning("Durable runtime snapshot hydration failed; falling back to baked seed.")
+                    stats["snapshot_source"] = {"source": "LOCAL_BAKED_SEED", "reason": "azure_hydrate_failed"}
+                    success = hydrate_from_snapshot(db, SNAPSHOT_PATH)
+            if success:
+                stats["hydrated_from_snapshot"] = True
+                # Restore durable user state BEFORE verifying model deployments & default watchlists
+                try:
+                    from src.storage.durable_state import DurableStateManager
+                    durable_res = DurableStateManager.get_instance(db=db).restore_on_startup()
+                    stats["durable_state"] = durable_res
+                except Exception as e:
+                    logger.warning(f"Durable state restore non-fatal notice: {e}")
 
-                    # Seed default watchlists only if durable restore did not supply any
-                    now_iso = datetime.now(timezone.utc).isoformat()
-                    with db.get_connection() as conn:
-                        wl_count = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
-                        if wl_count == 0:
-                            logger.info("No durable watchlist restored; seeding default user watchlists...")
-                            for w in DEFAULT_WATCHLIST_SEED:
-                                conn.execute(
-                                    """
-                                    INSERT OR IGNORE INTO user_watchlists (
-                                        symbol, company_name, sector, added_date, notes
-                                    ) VALUES (?, ?, ?, ?, ?)
-                                    """,
-                                    (w["symbol"], w["company_name"], w["sector"], now_iso[:10], "Initial institutional seed"),
-                                )
-                            conn.commit()
-                        stats["securities_seeded"] = conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0]
-                        stats["watchlists_seeded"] = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
-                        stats["catalysts_seeded"] = conn.execute("SELECT COUNT(*) FROM market_catalysts").fetchone()[0]
+                # Seed default watchlists only if durable restore did not supply any
+                now_iso = datetime.now(timezone.utc).isoformat()
+                with db.get_connection() as conn:
+                    wl_count = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
+                    if wl_count == 0:
+                        logger.info("No durable watchlist restored; seeding default user watchlists...")
+                        for w in DEFAULT_WATCHLIST_SEED:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO user_watchlists (
+                                    symbol, company_name, sector, added_date, notes
+                                ) VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (w["symbol"], w["company_name"], w["sector"], now_iso[:10], "Initial institutional seed"),
+                            )
+                        conn.commit()
+                    stats["securities_seeded"] = conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0]
+                    stats["watchlists_seeded"] = conn.execute("SELECT COUNT(*) FROM user_watchlists").fetchone()[0]
+                    stats["catalysts_seeded"] = conn.execute("SELECT COUNT(*) FROM market_catalysts").fetchone()[0]
 
                     # Verify active ML model deployments after durable state restore
                     verify_model_deployments(db)

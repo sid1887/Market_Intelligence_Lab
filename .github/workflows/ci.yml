@@ -79,6 +79,8 @@ jobs:
               tests/test_web_push_sync.py
               tests/test_tearsheet_coalescing.py
               tests/test_study_disposable_compaction.py
+              tests/test_execution_engine.py
+              tests/test_backend_enhancements.py
           - name: phase3-validation
             needs_next_build: false
             run_invariants: false
@@ -100,10 +102,14 @@ jobs:
             needs_next_build: false
             run_invariants: false
             files: tests/test_phase3_validation.py -k "test_full_synthetic_tournament_execution"
-          - name: phase12-cloud-state
+          - name: phase12-cloud-state-a
             needs_next_build: false
             run_invariants: false
-            files: tests/test_phase12_dual_cloud_state.py
+            files: tests/test_phase12_dual_cloud_state.py -k "test_tournament_diagnostics_per_fold_failed_gates_and_selection_policy or test_cloud_eod_sync_workflow_verify_snapshot_command"
+          - name: phase12-cloud-state-b
+            needs_next_build: false
+            run_invariants: false
+            files: tests/test_phase12_dual_cloud_state.py -k "not (test_tournament_diagnostics_per_fold_failed_gates_and_selection_policy or test_cloud_eod_sync_workflow_verify_snapshot_command)"
           - name: phase4-recovery-a1
             needs_next_build: false
             run_invariants: false

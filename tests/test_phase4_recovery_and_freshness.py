@@ -1716,7 +1716,7 @@ def test_phase2_contract_missing_session_ca_fail_closed_intraday_pit_and_gates(m
     monkeypatch.setattr(trainer, "extract_training_dataset", lambda horizon_days=20, feature_set="alpha_v2_flow_pead": fake_df)
     monkeypatch.setattr(tourn_mod, "_record_trial_attempts", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("LEDGER_ERR")))
     res = trainer.run_training_tournament(horizons=[5], n_folds=2)
-    assert isinstance(res, list) and len(res) == 3
+    assert isinstance(res, list) and len(res) == 4
     assert all(
         (r.get("hyperparameters") or {}).get("promotion_verdict") == "NOT_PROMOTED"
         and (r.get("hyperparameters") or {}).get("trial_ledger_ok") is False
@@ -1840,10 +1840,10 @@ def test_deterministic_baseline_cold_start_trial_ledger_and_calendar_fail_closed
     fake_df = pd.DataFrame(rows)
     monkeypatch.setattr(trainer, "extract_training_dataset", lambda horizon_days=20, feature_set="alpha_v2_flow_pead": fake_df)
     res = trainer.run_training_tournament(horizons=[5], n_folds=3)
-    assert len(res) == 3
+    assert len(res) == 4
     # Every model invokes evaluate_executable_portfolio twice: [candidate_eval, baseline_eval]
     baseline_evals = eval_calls[1::2]
-    assert len(baseline_evals) == 3
+    assert len(baseline_evals) == 4
     assert all(b["evaluation_valid"] is True and b["n_resolved_trades"] > 0 for b in baseline_evals)
     assert all("baseline_sharpe" in (r.get("hyperparameters") or {}) for r in res)
 

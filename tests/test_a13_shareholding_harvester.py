@@ -408,3 +408,82 @@ def test_a13_shareholding_enqueue_worker_storage_end_to_end(tmp_path):
     assert sh_row["source"] == "NSE_SHAREHOLDING_OFFICIAL"
     assert sh_row["eligible_from_date"] == "2026-10-16"
     assert float(sh_row["fii_pct"]) == 33.40
+
+
+def test_shareholding_cookie_refresh_retry_batch_and_gap_audit(tmp_path):
+    """
+    A-13 offline regression:
+    - 403 triggers NSE_HOME_URL cookie re-warm before retry and succeeds on retry.
+    - harvest_batch reports succeeded, empty_gaps, and failed symbols without aborting.
+    - audit_shareholding_coverage reports missing and stale (>120d) symbols accurately.
+    """
+    db = DatabaseManager(str(tmp_path / "sh_batch.db"))
+    db.init_schema()
+    with db.write_transaction() as conn:
+        for i, sym in enumerate(("RELIANCE", "EMPTYCO", "FAILCO", "STALECO", "MISSCO")):
+            conn.execute(
+                "INSERT OR REPLACE INTO securities_master "
+                "(symbol, company_name, isin, industry, sector, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Tech', 'IT', '2026-12-24T00:00:00Z', 1)",
+                (sym, sym, f"INE00000090{i}"),
+            )
+        conn.execute(
+            "INSERT INTO shareholding_patterns "
+            "(symbol, period_end_date, eligible_from_date, promoter_pct, fii_pct, dii_pct, promoter_pledge_pct, source, retrieval_timestamp) "
+            "VALUES ('STALECO', '2026-03-31', '2026-04-20', 50.0, 10.0, 10.0, 0.0, 'NSE_SHAREHOLDING_OFFICIAL', '2026-04-20T00:00:00Z')"
+        )
+
+    calls = {"home": 0, "rel_api": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://www.nseindia.com" or url == "https://www.nseindia.com/":
+            calls["home"] += 1
+            return httpx.Response(200, text="ok")
+        if "symbol=RELIANCE" in url:
+            calls["rel_api"] += 1
+            if calls["rel_api"] == 1:
+                return httpx.Response(403, text="Forbidden")
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "date": "30-Sep-2026",
+                        "broadcastDate": "18-Oct-2026",
+                        "pr_and_prgrp": "50.30",
+                        "fii": "22.10",
+                        "dii": "15.20",
+                        "pledged_pr": "0.0",
+                    }
+                ],
+            )
+        if "symbol=EMPTYCO" in url:
+            return httpx.Response(200, json=[])
+        if "symbol=FAILCO" in url:
+            return httpx.Response(404, text="Not Found")
+        return httpx.Response(200, json=[])
+
+    harvester = NSEShareholdingHarvester(db=db)
+    orig_client_cls = httpx.Client
+    with patch("src.data.shareholding_harvester.is_network_allowed", return_value=True), patch(
+        "src.data.shareholding_harvester.time.sleep", return_value=None
+    ), patch(
+        "src.data.shareholding_harvester.httpx.Client",
+        side_effect=lambda *a, **kw: orig_client_cls(transport=httpx.MockTransport(_handler)),
+    ):
+        batch = harvester.harvest_batch(["RELIANCE", "EMPTYCO", "FAILCO"])
+
+    assert calls["home"] >= 1  # Cookie re-warm triggered on 403
+    assert calls["rel_api"] == 2
+    assert batch["requested"] == 3
+    assert batch["succeeded"] == 1
+    assert batch["empty_gaps"] == ["EMPTYCO"]
+    assert "FAILCO" in batch["failed"]
+    assert batch["total_persisted"] == 1
+
+    audit = harvester.audit_shareholding_coverage(reference_date="2026-12-24")
+    assert audit["active_symbols"] == 5
+    assert audit["covered_symbols"] == 2  # RELIANCE + STALECO
+    assert audit["missing_count"] == 3  # EMPTYCO, FAILCO, MISSCO
+    assert audit["stale_count"] == 1
+    assert audit["stale_symbols_sample"][0]["symbol"] == "STALECO"

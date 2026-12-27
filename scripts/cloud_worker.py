@@ -1038,6 +1038,92 @@ def run_eod_sync_pipeline(
     }
 
 
+def publish_runtime_snapshot_to_azure(
+    snapshot_path: Path,
+    meta_path: Path,
+    container: str = "mil-durable-state",
+    blob_name: Optional[str] = None,
+    meta_blob_name: str = "cloud_seed_snapshot_export_meta.json",
+    max_size_bytes: int = 4_500_000,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Verifies a runtime seed snapshot + metadata locally (SHA-256, embedded
+    __metadata__ checksum/schema/date/count agreement, freshness, and < 4.5 MB
+    size ceiling), uploads the content-addressed snapshot blob first, then
+    updates metadata last so a failed metadata upload cannot corrupt prior state.
+    """
+    from src.storage.durable_state import AzureBlobClient
+    from src.storage.hydration import validate_snapshot_integrity
+
+    snap_p = Path(snapshot_path)
+    meta_p = Path(meta_path)
+    meta = verify_exported_snapshot_metadata(snap_p, meta_p)
+    snap_bytes = snap_p.read_bytes()
+    if len(snap_bytes) > max_size_bytes:
+        raise RuntimeError(
+            f"Runtime snapshot exceeds size budget: {len(snap_bytes)} bytes > {max_size_bytes} bytes."
+        )
+
+    valid_emb, emb_reason, emb_meta = validate_snapshot_integrity(str(snap_p))
+    if not valid_emb or not emb_meta:
+        raise RuntimeError(f"Runtime snapshot embedded integrity check failed: {emb_reason}")
+    emb_sdr = emb_meta.get("source_date_range") or {}
+    emb_max_dt = str(emb_sdr.get("max_ohlcv_date") or "")[:10]
+    emb_ohlcv_rows = int((emb_meta.get("row_counts") or {}).get("ohlcv_daily") or 0)
+    if emb_max_dt != str(meta.get("max_ohlcv_date") or "")[:10]:
+        raise RuntimeError(
+            f"Runtime snapshot metadata date mismatch: embedded={emb_max_dt} vs meta={meta.get('max_ohlcv_date')}"
+        )
+    if emb_ohlcv_rows != int(meta.get("ohlcv_rows") or 0):
+        raise RuntimeError(
+            f"Runtime snapshot metadata ohlcv_rows mismatch: embedded={emb_ohlcv_rows} vs meta={meta.get('ohlcv_rows')}"
+        )
+
+    target_blob = blob_name or f"cloud_seed_snapshot_{meta['snapshot_sha256'][:12]}.json.gz"
+    schema_version = int(emb_meta.get("schema_version") or 0)
+    if dry_run:
+        return {
+            "dry_run": True,
+            "container": container,
+            "blob_name": target_blob,
+            "meta_blob_name": meta_blob_name,
+            "size_bytes": len(snap_bytes),
+            "snapshot_sha256": meta["snapshot_sha256"],
+            "max_ohlcv_date": meta["max_ohlcv_date"],
+            "ohlcv_rows": meta["ohlcv_rows"],
+            "schema_version": schema_version,
+        }
+
+    az = AzureBlobClient()
+    if not az.is_configured:
+        raise RuntimeError("AZURE_STORAGE_CONNECTION_STRING is not configured for runtime snapshot publication.")
+
+    if not az.upload_blob(container, target_blob, snap_bytes, content_type="application/gzip"):
+        raise RuntimeError(f"Failed to upload runtime snapshot blob {container}/{target_blob}.")
+
+    published_meta = dict(meta)
+    published_meta["blob_name"] = target_blob
+    published_meta["schema_version"] = schema_version
+    published_meta["embedded_checksum"] = emb_meta.get("checksum")
+    published_meta["durable_runtime_source"] = True
+    published_meta["published_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    meta_bytes = json.dumps(published_meta, indent=2).encode("utf-8")
+    if not az.upload_blob(container, meta_blob_name, meta_bytes, content_type="application/json"):
+        raise RuntimeError(f"Failed to upload runtime snapshot metadata {container}/{meta_blob_name}.")
+
+    return {
+        "container": container,
+        "blob_name": target_blob,
+        "meta_blob_name": meta_blob_name,
+        "size_bytes": len(snap_bytes),
+        "snapshot_sha256": meta["snapshot_sha256"],
+        "max_ohlcv_date": meta["max_ohlcv_date"],
+        "ohlcv_rows": meta["ohlcv_rows"],
+        "schema_version": published_meta["schema_version"],
+    }
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN CLI ENTRYPOINT
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1048,9 +1134,9 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["news", "news_radar", "eod", "ml", "backfill", "full_harvest", "verify_snapshot", "all"],
+        choices=["news", "news_radar", "eod", "ml", "backfill", "full_harvest", "verify_snapshot", "publish_runtime_snapshot", "dry_run_runtime_publish", "all"],
         default="all",
-        help="Pipeline mode to execute: 'news'/'news_radar', 'eod', 'ml', 'backfill', 'full_harvest', 'verify_snapshot', or 'all' (default: all)"
+        help="Pipeline mode to execute: 'news'/'news_radar', 'eod', 'ml', 'backfill', 'full_harvest', 'verify_snapshot', 'publish_runtime_snapshot', or 'all' (default: all)"
     )
     parser.add_argument(
         "--snapshot-path",
@@ -1096,6 +1182,16 @@ def main():
             "[EOD-GATE] NOTICE: Uploaded Actions artifact is an audit artifact only; "
             "Render cold-start runtime durability requires an authorized external store or Git persistence."
         )
+        return
+
+    if args.mode in ("publish_runtime_snapshot", "dry_run_runtime_publish"):
+        is_dry = args.dry_run or args.mode == "dry_run_runtime_publish"
+        pub_res = publish_runtime_snapshot_to_azure(
+            Path(args.snapshot_path),
+            Path(args.snapshot_meta_path),
+            dry_run=is_dry,
+        )
+        print(f"[RUNTIME-SEED] {'Dry-run validated' if is_dry else 'Published'} durable runtime snapshot: {json.dumps(pub_res)}")
         return
 
     logger.info("=====================================================")

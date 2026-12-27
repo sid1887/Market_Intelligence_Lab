@@ -1,24 +1,16 @@
 "use client";
 
 import { apiFetch, getApiBase } from "./api";
+import {
+  urlBase64ToUint8Array,
+  extractSubscriptionPayload,
+  normalizeTestPushResult,
+} from "./pushHelpers";
 
-/**
- * Converts a base64url encoded VAPID public key string into a Uint8Array
- * required by the browser's PushManager API.
- */
-export function urlBase64ToUint8Array(base64String: string): Uint8Array {
-  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
-  const base64 = (base64String + padding)
-    .replace(/-/g, "+")
-    .replace(/_/g, "/");
+export { urlBase64ToUint8Array, extractSubscriptionPayload, normalizeTestPushResult };
 
-  const rawData = window.atob(base64);
-  const outputArray = new Uint8Array(rawData.length);
-
-  for (let i = 0; i < rawData.length; ++i) {
-    outputArray[i] = rawData.charCodeAt(i);
-  }
-  return outputArray;
+function getPushApiUrl(subpath: string): string {
+  return typeof window !== "undefined" ? `/api/push/${subpath}` : `${getApiBase()}/push/${subpath}`;
 }
 
 export type PushPermissionStatus =
@@ -101,8 +93,9 @@ export async function subscribeToWebPush(): Promise<{
     });
     await navigator.serviceWorker.ready;
 
-    // 3. Fetch backend VAPID public key
-    const vapidRes = await apiFetch<{ public_key: string }>("/push/vapid-public-key");
+    // 3. Fetch backend VAPID public key via BFF proxy
+    const vapidResp = await fetch(getPushApiUrl("vapid-public-key"), { credentials: "same-origin" });
+    const vapidRes = vapidResp.ok ? ((await vapidResp.json()) as { public_key?: string }) : null;
     if (!vapidRes?.public_key) {
       throw new Error("Invalid VAPID public key received from backend API.");
     }
@@ -125,26 +118,17 @@ export async function subscribeToWebPush(): Promise<{
       applicationServerKey: applicationServerKey as unknown as BufferSource,
     });
 
-    // 5. Serialize subscription keys to base64
-    const rawKey = subscription.getKey("p256dh");
-    const rawAuth = subscription.getKey("auth");
-    if (!rawKey || !rawAuth) {
-      throw new Error("Unable to extract subscription crypto keys.");
-    }
-
-    const p256dh = btoa(String.fromCharCode.apply(null, Array.from(new Uint8Array(rawKey))));
-    const auth = btoa(String.fromCharCode.apply(null, Array.from(new Uint8Array(rawAuth))));
-
-    // 6. Post subscription to backend SQLite store
-    await apiFetch("/push/subscribe", {
+    // 5. Serialize & post subscription to backend SQLite store via BFF proxy
+    const subPayload = extractSubscriptionPayload(subscription);
+    const subResp = await fetch(getPushApiUrl("subscribe"), {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        endpoint: subscription.endpoint,
-        keys: { p256dh, auth },
-        user_agent: navigator.userAgent,
-      }),
+      body: JSON.stringify(subPayload),
     });
+    if (!subResp.ok) {
+      throw new Error(`Push registration failed with HTTP ${subResp.status}`);
+    }
 
     return { success: true, subscription };
   } catch (err: unknown) {
@@ -245,39 +229,40 @@ export async function sendTestPushAlert(): Promise<{
       message?: string;
       result?: { sent?: number; total?: number; failed?: number; errors?: string[] };
     };
-
-    const total = res.result?.total ?? 0;
-    const sent = res.result?.sent ?? 0;
-
-    if (res.status === "warning" || total === 0) {
-      return {
-        success: false,
-        total,
-        sent,
-        message:
-          res.message ||
-          "No active push subscriptions registered on server. Tap 'Enable Mobile Push Notifications' to register this device.",
-      };
-    }
-
-    if (res.status === "error" || sent === 0) {
-      const errDetail = res.result?.errors?.join("; ") || res.message || "Failed to deliver push notification.";
-      return {
-        success: false,
-        total,
-        sent,
-        message: errDetail,
-      };
-    }
-
-    return {
-      success: true,
-      total,
-      sent,
-      message: res.message || `Delivered test alert to ${sent} of ${total} device(s).`,
-    };
+    return normalizeTestPushResult(res);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { success: false, message: `Failed to trigger test push: ${msg}` };
+  }
+}
+
+export async function unsubscribeFromWebPush(): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  if (!isPushNotificationSupported()) {
+    return { success: false, error: "Web Push is not supported in this browser environment." };
+  }
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+      return { success: true };
+    }
+    const endpoint = subscription.endpoint;
+    await subscription.unsubscribe();
+    const deleteResp = await fetch(getPushApiUrl("subscribe"), {
+      method: "DELETE",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint }),
+    });
+    if (!deleteResp.ok) {
+      return { success: false, error: `Push subscription removal failed with HTTP ${deleteResp.status}` };
+    }
+    return { success: true };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { success: false, error: msg };
   }
 }

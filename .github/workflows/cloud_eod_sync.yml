@@ -46,6 +46,14 @@ jobs:
         run: |
           python scripts/cloud_worker.py --mode verify_snapshot --snapshot-path data/cloud_seed_snapshot.json.gz --snapshot-meta-path data/cloud_seed_snapshot_export_meta.json
 
+      - name: Publish Durable Runtime Snapshot to Azure Blob (Disabled By Default)
+        if: ${{ vars.MIL_ENABLE_EOD_RUNTIME_SNAPSHOT_PUBLISH == 'true' }}
+        env:
+          AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python scripts/cloud_worker.py --mode publish_runtime_snapshot --snapshot-path data/cloud_seed_snapshot.json.gz --snapshot-meta-path data/cloud_seed_snapshot_export_meta.json
+
       - name: Upload Downloadable EOD Snapshot Audit Artifact (Non-Runtime)
         uses: actions/upload-artifact@v4
         with:

@@ -124,6 +124,7 @@ class DatabaseManager:
         conn.execute("PRAGMA busy_timeout = 10000;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute(f"PRAGMA cache_size = {self._default_cache_size_kb()};")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         conn.execute(f"PRAGMA mmap_size = {self._default_mmap_bytes()};")
         conn.execute("PRAGMA query_only = ON;")
         try:
@@ -160,7 +161,8 @@ class DatabaseManager:
                 conn.rollback()
                 raise
             finally:
-                conn.close()
+                if self._mem_conn is None:
+                    conn.close()
 
     def wal_checkpoint(self, mode: str = "PASSIVE") -> Tuple[int, int, int]:
         """

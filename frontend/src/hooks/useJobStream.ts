@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import { getJob, getEventStreamUrl, JobRun } from "@/lib/api";
+import { deriveJobStatusFromEvent } from "@/lib/sseParser";
 
 export interface JobStreamOptions {
   onComplete?: (result: Record<string, unknown> | null) => void;
@@ -80,11 +81,15 @@ export function useJobStream(jobId: string | null, options: JobStreamOptions = {
         }));
 
         if (job.status === "SUCCEEDED") {
+          closeStream();
           onCompleteRef.current?.(job.result_payload);
           return;
         }
-        if (job.status === "FAILED") {
-          onErrorRef.current?.(job.error_detail || "Job failed");
+        if (job.status === "FAILED" || job.status === "CANCELLED") {
+          closeStream();
+          onErrorRef.current?.(
+            job.error_detail || (job.status === "CANCELLED" ? "Job cancelled" : "Job execution failed")
+          );
           return;
         }
       })
@@ -106,22 +111,7 @@ export function useJobStream(jobId: string | null, options: JobStreamOptions = {
         const nested = (raw.payload && typeof raw.payload === "object" ? raw.payload : {}) as Record<string, unknown>;
         const rawStage = (raw.stage ?? nested.stage ?? null) as string | null;
 
-        let derivedStatus: JobStreamState["status"] | undefined =
-          (nested.status as JobStreamState["status"] | undefined) ||
-          (raw.status as JobStreamState["status"] | undefined);
-        if (!derivedStatus) {
-          if (eventType === "TERMINAL") {
-            if (rawStage === "FAILED") derivedStatus = "FAILED";
-            else if (rawStage === "CANCELLED") derivedStatus = "CANCELLED";
-            else derivedStatus = "SUCCEEDED";
-          } else if (eventType === "STATE_CHANGE" && rawStage) {
-            derivedStatus = rawStage as JobStreamState["status"];
-          } else if (eventType === "PROGRESS") {
-            derivedStatus = "RUNNING";
-          } else if (eventType !== "message" && eventType !== "HEARTBEAT") {
-            derivedStatus = eventType as JobStreamState["status"];
-          }
-        }
+        const derivedStatus = deriveJobStatusFromEvent(eventType, raw);
 
         const newProgress =
           typeof nested.progress_pct === "number"
@@ -147,8 +137,16 @@ export function useJobStream(jobId: string | null, options: JobStreamOptions = {
           if (autoCloseOnTerminal) {
             closeStream();
           }
-        } else if (derivedStatus === "FAILED" || eventType === "FAILED") {
-          onErrorRef.current?.(errorDetail || "Job execution failed");
+        } else if (
+          derivedStatus === "FAILED" ||
+          eventType === "FAILED" ||
+          derivedStatus === "CANCELLED" ||
+          eventType === "CANCELLED"
+        ) {
+          onErrorRef.current?.(
+            errorDetail ||
+              (derivedStatus === "CANCELLED" ? "Job cancelled" : "Job execution failed")
+          );
           if (autoCloseOnTerminal) {
             closeStream();
           }
@@ -162,7 +160,7 @@ export function useJobStream(jobId: string | null, options: JobStreamOptions = {
       handlePayload("message", event.data);
     };
 
-    const eventNames = ["STATE_CHANGE", "QUEUED", "RUNNING", "PROGRESS", "STAGE_UPDATE", "TERMINAL", "SUCCEEDED", "FAILED", "HEARTBEAT"];
+    const eventNames = ["STATE_CHANGE", "QUEUED", "RUNNING", "PROGRESS", "STAGE_UPDATE", "TERMINAL", "SUCCEEDED", "FAILED", "CANCELLED", "HEARTBEAT"];
     eventNames.forEach((evName) => {
       source.addEventListener(evName, (e: MessageEvent) => {
         handlePayload(evName, e.data);

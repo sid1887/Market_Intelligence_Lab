@@ -62,6 +62,205 @@ export class SseBackoffController {
   }
 }
 
+export type NormalizedJobStatus = "QUEUED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
+
+/**
+ * Normalizes backend SSE / /events/poll job event payloads across
+ * STATE_CHANGE, PROGRESS, TERMINAL, SUCCEEDED, FAILED, and CANCELLED events.
+ */
+export function deriveJobStatusFromEvent(
+  eventType: string,
+  raw: Record<string, unknown>
+): NormalizedJobStatus | undefined {
+  const nested =
+    raw.payload && typeof raw.payload === "object"
+      ? (raw.payload as Record<string, unknown>)
+      : {};
+  const rawStage = String(raw.stage ?? nested.stage ?? "").toUpperCase();
+  const explicit =
+    typeof nested.status === "string"
+      ? nested.status.toUpperCase()
+      : typeof raw.status === "string"
+        ? raw.status.toUpperCase()
+        : "";
+
+  if (
+    explicit === "QUEUED" ||
+    explicit === "RUNNING" ||
+    explicit === "SUCCEEDED" ||
+    explicit === "FAILED" ||
+    explicit === "CANCELLED"
+  ) {
+    return explicit;
+  }
+
+  const ev = eventType.toUpperCase();
+  if (ev === "TERMINAL") {
+    if (rawStage === "FAILED" || nested.error || raw.error) return "FAILED";
+    if (rawStage === "CANCELLED") return "CANCELLED";
+    return "SUCCEEDED";
+  }
+  if (ev === "STATE_CHANGE") {
+    if (
+      rawStage === "QUEUED" ||
+      rawStage === "RUNNING" ||
+      rawStage === "SUCCEEDED" ||
+      rawStage === "FAILED" ||
+      rawStage === "CANCELLED"
+    ) {
+      return rawStage;
+    }
+  }
+  if (ev === "PROGRESS") return "RUNNING";
+  if (
+    ev === "QUEUED" ||
+    ev === "RUNNING" ||
+    ev === "SUCCEEDED" ||
+    ev === "FAILED" ||
+    ev === "CANCELLED"
+  ) {
+    return ev;
+  }
+  return undefined;
+}
+
+export interface NormalizedPlatformJobUpdate {
+  job_id: string;
+  stage: string;
+  progress_pct: number;
+  symbol?: string;
+  records_processed?: number;
+  records_total?: number;
+  status: NormalizedJobStatus;
+  message?: string;
+  result?: Record<string, unknown>;
+  error?: string;
+  isTerminal: boolean;
+}
+
+/**
+ * Shared job-event payload normalizer for both SSE streams and GET /events/poll.
+ */
+export function normalizePlatformJobEvent(
+  eventType: string,
+  raw: Record<string, unknown>,
+  prev?: { records_processed?: number; records_total?: number } | null
+): NormalizedPlatformJobUpdate | null {
+  const status = deriveJobStatusFromEvent(eventType, raw);
+  if (!status || !raw.job_id) return null;
+
+  const p =
+    raw.payload && typeof raw.payload === "object"
+      ? (raw.payload as Record<string, unknown>)
+      : {};
+  const isTerminal = status === "SUCCEEDED" || status === "FAILED" || status === "CANCELLED";
+  const progressRaw =
+    typeof p.progress_pct === "number"
+      ? p.progress_pct
+      : typeof raw.progress_pct === "number"
+        ? raw.progress_pct
+        : isTerminal
+          ? 100
+          : 0;
+
+  return {
+    job_id: String(raw.job_id),
+    stage: String(raw.stage ?? p.stage ?? status),
+    progress_pct: progressRaw,
+    symbol: isTerminal
+      ? undefined
+      : ((p.current_symbol ?? p.symbol) as string | undefined),
+    records_processed:
+      (p.records_processed as number | undefined) ??
+      (p.processed as number | undefined) ??
+      prev?.records_processed,
+    records_total:
+      (p.records_total as number | undefined) ??
+      (p.total as number | undefined) ??
+      prev?.records_total,
+    status,
+    message:
+      (p.message as string | undefined) ||
+      (status === "FAILED"
+        ? "Job execution failed"
+        : status === "CANCELLED"
+          ? "Job cancelled"
+          : status === "SUCCEEDED"
+            ? "Job completed successfully"
+            : undefined),
+    result: p.result as Record<string, unknown> | undefined,
+    error: p.error as string | undefined,
+    isTerminal,
+  };
+}
+
+/**
+ * Guards GET /events/poll against overlapping in-flight requests, stale
+ * out-of-order responses, duplicate event replay, and backward cursor moves.
+ */
+export class RemotePollController<TEvent extends { event_id?: number | string }> {
+  private cursor = 0;
+  private inFlight = false;
+  private latestSeq = 0;
+
+  public get currentCursor(): number {
+    return this.cursor;
+  }
+
+  public get isPolling(): boolean {
+    return this.inFlight;
+  }
+
+  public advanceCursor(rawId?: string | number | null): number {
+    const parsed = typeof rawId === "number" ? rawId : Number(rawId);
+    if (Number.isInteger(parsed) && parsed > this.cursor) {
+      this.cursor = parsed;
+    }
+    return this.cursor;
+  }
+
+  public beginPoll(): number | null {
+    if (this.inFlight) return null;
+    this.inFlight = true;
+    this.latestSeq += 1;
+    return this.latestSeq;
+  }
+
+  public finishPoll(
+    seq: number,
+    response?: { next_cursor?: number; events?: TEvent[] } | null
+  ): { accepted: boolean; events: TEvent[] } {
+    if (seq === this.latestSeq) {
+      this.inFlight = false;
+    }
+    if (seq !== this.latestSeq || !response) {
+      return { accepted: false, events: [] };
+    }
+
+    const incoming = Array.isArray(response.events) ? response.events : [];
+    const fresh: TEvent[] = [];
+    const seen = new Set<number>();
+    let maxSeenId = this.cursor;
+
+    for (const ev of incoming) {
+      const evId = typeof ev.event_id === "number" ? ev.event_id : Number(ev.event_id);
+      if (Number.isInteger(evId) && evId > 0) {
+        if (evId <= this.cursor || seen.has(evId)) continue;
+        seen.add(evId);
+        if (evId > maxSeenId) maxSeenId = evId;
+      }
+      fresh.push(ev);
+    }
+
+    fresh.sort((a, b) => Number(a.event_id ?? 0) - Number(b.event_id ?? 0));
+    this.advanceCursor(maxSeenId);
+    if (typeof response.next_cursor === "number") {
+      this.advanceCursor(response.next_cursor);
+    }
+    return { accepted: true, events: fresh };
+  }
+}
+
 export class RobustSSEParser {
   private buffer = "";
 
