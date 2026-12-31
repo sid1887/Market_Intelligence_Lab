@@ -256,6 +256,7 @@ def repair_null_ret_20d(target: Any) -> int:
 def validate_snapshot_integrity(
     snapshot_path: str,
     max_schema_version: int = 25,
+    require_core_tables: bool = False,
 ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
     """
     Validates snapshot __metadata__ (schema_version, row_counts, and SHA-256 checksum).
@@ -368,6 +369,12 @@ def validate_snapshot_integrity(
         ).hexdigest()
         if not expected_checksum or not hmac.compare_digest(expected_checksum, actual_checksum):
             return False, "INVALID_SNAPSHOT_CHECKSUM", metadata
+
+        if require_core_tables:
+            sec_rows = int(row_counts.get("securities_master") or 0)
+            ohlcv_rows = int(row_counts.get("ohlcv_daily") or 0)
+            if sec_rows <= 0 or ohlcv_rows <= 0:
+                return False, "SNAPSHOT_CORE_TABLES_EMPTY", metadata
 
         return True, None, metadata
     except Exception as exc:
@@ -746,7 +753,10 @@ def resolve_cold_start_snapshot_path(
         tmp_path = target_dir / f".mil_durable_cloud_seed_{os.getpid()}.tmp"
         tmp_path.write_bytes(blob_bytes)
 
-        valid_emb, emb_reason, emb_meta = validate_snapshot_integrity(str(tmp_path))
+        valid_emb, emb_reason, emb_meta = validate_snapshot_integrity(
+            str(tmp_path),
+            require_core_tables=True,
+        )
         if not valid_emb or not emb_meta:
             tmp_path.unlink(missing_ok=True)
             logger.warning(f"Durable runtime snapshot failed integrity validation ({emb_reason}); falling back to baked seed.")
@@ -802,14 +812,17 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
             "hydrated_from_snapshot": False
         }
 
-        # 2. Check securities_master count
+        # 2. Check securities_master and ohlcv_daily counts
         with db.get_connection() as conn:
-            cur = conn.execute("SELECT COUNT(*) FROM securities_master")
-            sec_count = cur.fetchone()[0]
+            sec_count = conn.execute("SELECT COUNT(*) FROM securities_master").fetchone()[0]
+            ohlcv_count = conn.execute("SELECT COUNT(*) FROM ohlcv_daily").fetchone()[0]
 
-        # If database is fresh (0 securities), attempt instant snapshot hydration first!
-        if sec_count == 0:
-            logger.info("Fresh database detected (0 securities). Attempting instant snapshot hydration...")
+        # If database is fresh or missing OHLCV history (0 securities or 0 OHLCV rows), attempt instant snapshot hydration
+        if sec_count == 0 or ohlcv_count == 0:
+            logger.info(
+                f"Incomplete/fresh database detected (securities={sec_count}, ohlcv={ohlcv_count}). "
+                "Attempting instant snapshot hydration..."
+            )
             resolved_snap_path, snap_source_info = resolve_cold_start_snapshot_path(SNAPSHOT_PATH)
             stats["snapshot_source"] = snap_source_info
             success = False

@@ -374,13 +374,13 @@ def calibrate_and_export_conformal_cones(
 _cached_conformal_state: Optional[Dict[str, Any]] = None
 
 
-def load_conformal_quantiles(path: str | Path = DEFAULT_CONFORMAL_PATH) -> Dict[str, Any]:
+def load_conformal_quantiles(path: Optional[str | Path] = None) -> Dict[str, Any]:
     """Sub-millisecond cached loader for Render runtime conformal quantile lookup."""
     global _cached_conformal_state
     if _cached_conformal_state is not None:
         return _cached_conformal_state
 
-    p = Path(path)
+    p = Path(path if path is not None else DEFAULT_CONFORMAL_PATH)
     if p.exists():
         try:
             with open(p, "r", encoding="utf-8") as f:
@@ -389,18 +389,18 @@ def load_conformal_quantiles(path: str | Path = DEFAULT_CONFORMAL_PATH) -> Dict[
         except Exception as e:
             logger.warning(f"Failed to load {p}: {e}")
 
-    # Graceful fallback
+    # Explicit fallback when artifact is missing or unreadable (never claim CALIBRATED)
     return {
         "version": "fallback",
-        "global_drift_status": "CALIBRATED",
-        "drift_alerts": [],
+        "global_drift_status": "UNAVAILABLE_FALLBACK",
+        "drift_alerts": ["CONFORMAL_ARTIFACT_UNAVAILABLE"],
         "quantiles_by_regime": {
             r: {
                 f"{h}D": {
                     "q_80": 1.35 if r == "LOW_VOL_TREND" else (1.60 if r == "HIGH_VOL_CHOP" else 2.10),
                     "q_95": 2.15 if r == "LOW_VOL_TREND" else (2.55 if r == "HIGH_VOL_CHOP" else 3.30),
-                    "rolling_60_coverage_80": 0.80,
-                    "drift_flag": "CALIBRATED",
+                    "rolling_60_coverage_80": None,
+                    "drift_flag": "UNAVAILABLE_FALLBACK",
                 }
                 for h in HORIZONS
             }
@@ -426,7 +426,12 @@ def compute_conformal_price_cone(
     conf_data = load_conformal_quantiles()
     h_key = f"{horizon_days}D"
     regime_map = conf_data.get("quantiles_by_regime", {}).get(regime, {})
-    cell = regime_map.get(h_key) or regime_map.get("20D") or {"q_80": 1.45, "q_95": 2.35, "rolling_60_coverage_80": 0.80, "drift_flag": "CALIBRATED"}
+    cell = regime_map.get(h_key) or regime_map.get("20D") or {
+        "q_80": 1.45,
+        "q_95": 2.35,
+        "rolling_60_coverage_80": None,
+        "drift_flag": "UNAVAILABLE_FALLBACK",
+    }
 
     q80 = float(cell.get("q_80", 1.45))
     q95 = float(cell.get("q_95", 2.35))
@@ -450,8 +455,8 @@ def compute_conformal_price_cone(
         "horizon_days": int(horizon_days),
         "q_80": round(q80, 4),
         "q_95": round(q95, 4),
-        "rolling_60_coverage_80": cell.get("rolling_60_coverage_80", 0.80),
-        "drift_flag": cell.get("drift_flag", "CALIBRATED"),
+        "rolling_60_coverage_80": cell.get("rolling_60_coverage_80"),
+        "drift_flag": cell.get("drift_flag", "UNAVAILABLE_FALLBACK"),
         "expected_return_pct": round(point_ret * 100.0, 2),
         "lower_95_return_pct": round(ret_l95 * 100.0, 2),
         "lower_80_return_pct": round(ret_l80 * 100.0, 2),

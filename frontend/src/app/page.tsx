@@ -31,6 +31,7 @@ import {
   readOfflineScreenerSnapshot,
   saveOfflineScreenerSnapshot,
 } from "@/lib/offlineScreenerCache";
+import { streamRemainingScreenerChunks } from "@/lib/screenerPagination";
 import { milEvents } from "@/lib/store";
 import { registerServiceWorkerSafely } from "@/lib/offlineStore";
 import { usePlatformEvents } from "@/hooks/usePlatformEvents";
@@ -206,45 +207,46 @@ export default function CockpitPage() {
             if (streamRunIdRef.current === runId) void loadPageData(true);
           }, 3000);
         } else if (total > firstChunk.length && firstChunk.length > 0) {
-          // Stream remaining 100-stock chunks automatically in background
+          // Stream remaining chunks automatically in background with retry + partial-cache protection
           setIsStreamingMore(true);
           void (async () => {
-            const bySymbol = new Map<string, ScreenerCandidate>();
-            for (const item of firstChunk) bySymbol.set(item.symbol, item);
-            let offset = firstChunk.length;
-            while (offset < total && streamRunIdRef.current === runId) {
-              await new Promise((r) => setTimeout(r, 35));
-              if (streamRunIdRef.current !== runId) return;
-              try {
+            const streamRes = await streamRemainingScreenerChunks<ScreenerCandidate>({
+              firstChunk,
+              total,
+              chunkSize: CHUNK_SIZE,
+              isCancelled: () => streamRunIdRef.current !== runId,
+              fetchChunk: async (offset, limit) => {
                 const chunkRes = await apiFetch<ScreenerResponse>(
-                  `/screener?screen_mode=${screenMode}&offset=${offset}&limit=${CHUNK_SIZE}`,
+                  `/screener?screen_mode=${screenMode}&offset=${offset}&limit=${limit}`,
                   !invalidateCache
                 );
-                const rows = chunkRes.results || [];
-                if (rows.length === 0) break;
-                for (const item of rows) bySymbol.set(item.symbol, item);
-                const merged = Array.from(bySymbol.values());
-                if (streamRunIdRef.current !== runId) return;
-                setCandidates(merged);
-                offset += rows.length;
-                if (rows.length < CHUNK_SIZE) break;
-              } catch {
-                break;
-              }
-            }
+                return chunkRes.results || [];
+              },
+              onMerged: (merged) => {
+                if (streamRunIdRef.current === runId) {
+                  setCandidates(merged);
+                }
+              },
+            });
             if (streamRunIdRef.current === runId) {
-              const finalMerged = Array.from(bySymbol.values());
               setIsStreamingMore(false);
-              setTotalCandidatesCount(finalMerged.length);
+              if (streamRes.chunkFailed) {
+                setIsScreenerStale(true);
+                setCoverageNote(
+                  `Partial universe loaded (${streamRes.merged.length}/${total} symbols); background pagination interrupted.`
+                );
+                return;
+              }
+              setTotalCandidatesCount(streamRes.merged.length);
               primeScreenerCache({
                 as_of_date: scrRes.value.as_of_date,
-                total_candidates: finalMerged.length,
-                returned_count: finalMerged.length,
-                results: finalMerged,
+                total_candidates: streamRes.merged.length,
+                returned_count: streamRes.merged.length,
+                results: streamRes.merged,
               });
               void saveOfflineScreenerSnapshot(screenMode, {
                 as_of_date: scrRes.value.as_of_date,
-                results: finalMerged,
+                results: streamRes.merged,
               });
             }
           })();

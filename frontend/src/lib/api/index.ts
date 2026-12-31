@@ -786,6 +786,15 @@ export interface StockBundleResponse {
     history?: CandleData[];
     history_bar_count?: number;
     history_backfill_pending?: boolean;
+    history_sources?: {
+      first_date?: string | null;
+      last_date?: string | null;
+      total_bars?: number;
+      sqlite_official_bars?: number;
+      sqlite_vendor_bars?: number;
+      milz_verified_bars?: number;
+      archive_available?: boolean;
+    };
     [key: string]: unknown;
   };
   forecast?: ForecastData | null;

@@ -212,7 +212,9 @@ def export_cloud_snapshot(
                             )
                             params = tuple(([min_factor_date] if min_factor_date else []) + list(active_syms))
                         elif tbl == "screener_latest_mv":
-                            live_ohlcv_o2_pred = sql_verified_live_analytics_filter("o2")
+                            from src.quant.screener import resolve_screener_date_coverage
+                            cov_mv = resolve_screener_date_coverage(conn)
+                            mv_target_dt = cov_mv.get("common_session_date") or cov_mv.get("latest_date") or ""
                             query = (
                                 f"SELECT m.* "
                                 f"FROM screener_latest_mv m "
@@ -224,19 +226,10 @@ def export_cloud_snapshot(
                                 f"  AND s.is_active = 1 "
                                 f"  AND COALESCE(s.instrument_type, 'EQ') = 'EQ' "
                                 f"  AND {live_ohlcv_o_pred} "
-                                f"  AND m.as_of_date = ("
-                                f"      SELECT MAX(q2.trading_date) "
-                                f"      FROM quant_factors_daily q2 "
-                                f"      JOIN ohlcv_daily o2 ON o2.symbol = q2.symbol AND o2.trading_date = q2.trading_date "
-                                f"      JOIN securities_master s2 ON s2.symbol = q2.symbol "
-                                f"      WHERE COALESCE(q2.is_orphaned, 0) = 0 "
-                                f"        AND s2.is_active = 1 "
-                                f"        AND COALESCE(s2.instrument_type, 'EQ') = 'EQ' "
-                                f"        AND {live_ohlcv_o2_pred}"
-                                f"  ) "
+                                f"  AND m.as_of_date = ? "
                                 f"ORDER BY m.rank ASC"
                             )
-                            params = tuple(active_syms)
+                            params = tuple(list(active_syms) + [mv_target_dt])
                         elif tbl == "index_daily" and min_ohlcv_date:
                             query = "SELECT * FROM index_daily WHERE trading_date >= ? ORDER BY index_name, trading_date ASC"
                             params = (min_ohlcv_date,)

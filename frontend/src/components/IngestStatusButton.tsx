@@ -11,6 +11,9 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+const MAX_POLL_ELAPSED_MS = 120_000;
+const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+
 interface IngestStatusButtonProps {
   compact?: boolean;
   className?: string;
@@ -69,9 +72,38 @@ export default function IngestStatusButton({
 
   const startPolling = useCallback(() => {
     stopPolling();
+    const startedAt = Date.now();
+    let consecutiveErrors = 0;
+
+    const failPolling = (message: string) => {
+      stopPolling();
+      setStatus("error");
+      setStatusStage("POLL_FAILED");
+      setStatusMessage(message);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("mil:ingest-progress", {
+            detail: { status: "error", stage: "POLL_FAILED", message },
+          })
+        );
+      }
+      if (revertTimerRef.current) clearTimeout(revertTimerRef.current);
+      revertTimerRef.current = setTimeout(() => {
+        setStatus("idle");
+        setStatusMessage("");
+        setStatusStage("");
+        setExchangeOfficialReady(false);
+      }, 6000);
+    };
+
     pollTimerRef.current = setInterval(async () => {
+      if (Date.now() - startedAt > MAX_POLL_ELAPSED_MS) {
+        failPolling("Ingestion status polling timed out after 120s. Please retry or refresh.");
+        return;
+      }
       try {
         const data: IngestStatusResponse = await fetchIngestStatus();
+        consecutiveErrors = 0;
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("mil:ingest-progress", { detail: data }));
         }
@@ -88,7 +120,11 @@ export default function IngestStatusButton({
           applyTerminalStatus(data);
         }
       } catch (err) {
+        consecutiveErrors += 1;
         console.warn("[IngestStatusButton] Poll error:", err);
+        if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          failPolling("Ingestion status polling failed repeatedly. Check backend connection.");
+        }
       }
     }, 2000);
   }, [applyTerminalStatus, stopPolling]);

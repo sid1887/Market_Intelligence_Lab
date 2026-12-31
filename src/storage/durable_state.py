@@ -187,10 +187,17 @@ class GitHubRepoStateClient:
         repo: Optional[str] = None,
         state_path: Optional[str] = None,
     ):
-        self.token = (token if token is not None else os.environ.get("MIL_STATE_GITHUB_TOKEN", "")).strip()
-        self.repo = (repo if repo is not None else os.environ.get("MIL_STATE_GITHUB_REPO", "")).strip().strip("/")
+        env_token = os.environ.get("MIL_STATE_GITHUB_TOKEN", "").strip() or os.environ.get("GITHUB_STATE_TOKEN", "").strip()
+        env_repo = os.environ.get("MIL_STATE_GITHUB_REPO", "").strip() or os.environ.get("GITHUB_STATE_REPO", "").strip()
+        env_path = (
+            os.environ.get("MIL_STATE_GITHUB_PATH", "").strip()
+            or os.environ.get("GITHUB_STATE_PATH", "").strip()
+            or "state/user_state_bundle.json.gz"
+        )
+        self.token = (token if token is not None else env_token).strip()
+        self.repo = (repo if repo is not None else env_repo).strip().strip("/")
         self.state_path = (
-            state_path if state_path is not None else os.environ.get("MIL_STATE_GITHUB_PATH", "state/user_state_bundle.json.gz")
+            state_path if state_path is not None else env_path
         ).strip().lstrip("/")
         self.tradebook_path = "state/master_tradebook.enc"
         self.api_base = "https://api.github.com"

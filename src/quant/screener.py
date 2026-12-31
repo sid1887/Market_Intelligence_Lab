@@ -22,6 +22,80 @@ from src.data.price_policy import sql_verified_live_analytics_filter
 logger = logging.getLogger(__name__)
 
 
+def resolve_screener_date_coverage(conn) -> Dict[str, Any]:
+    """
+    Canonical resolver for screener date coverage on a SQLite connection.
+    Distinguishes `latest_date` (absolute newest verified factor+OHLCV date) from
+    `common_session_date` (the most recent date with broad universe coverage >= max(50, 50% of peak)),
+    preventing a partial cloud sync (<=35 symbols) from collapsing the common-session screener.
+    """
+    live_ohlcv_pred = sql_verified_live_analytics_filter("o")
+    date_rows = conn.execute(
+        f"""
+        SELECT q.trading_date, COUNT(DISTINCT q.symbol) AS sym_cnt
+        FROM quant_factors_daily q
+        JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+        JOIN securities_master s ON s.symbol = q.symbol
+        WHERE COALESCE(q.is_orphaned, 0) = 0
+          AND s.is_active = 1
+          AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+          AND {live_ohlcv_pred}
+        GROUP BY q.trading_date
+        ORDER BY q.trading_date DESC
+        LIMIT 30
+        """
+    ).fetchall()
+    act_row = conn.execute(
+        "SELECT COUNT(*) FROM securities_master WHERE is_active = 1 AND COALESCE(instrument_type, 'EQ') = 'EQ'"
+    ).fetchone()
+    active_universe_count = int(act_row[0] or 0) if act_row else 0
+
+    if not date_rows:
+        return {
+            "latest_date": None,
+            "common_session_date": None,
+            "active_universe_count": active_universe_count,
+            "same_session_verified_count": 0,
+            "partial_latest_count": 0,
+            "latest_available_count": 0,
+        }
+
+    latest_date = str(date_rows[0][0])
+    partial_latest_count = int(date_rows[0][1] or 0)
+    max_recent_cnt = max(int(r[1] or 0) for r in date_rows)
+    min_broad_cnt = max(50, int(0.5 * max_recent_cnt))
+    broad_row = next(((str(r[0]), int(r[1])) for r in date_rows if int(r[1] or 0) >= min_broad_cnt), None)
+    if broad_row is not None:
+        common_session_date, same_session_verified_count = broad_row
+    else:
+        common_session_date, same_session_verified_count = latest_date, partial_latest_count
+
+    la_row = conn.execute(
+        f"""
+        SELECT COUNT(DISTINCT q.symbol)
+        FROM quant_factors_daily q
+        JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+        JOIN securities_master s ON s.symbol = q.symbol
+        WHERE q.trading_date <= ?
+          AND COALESCE(q.is_orphaned, 0) = 0
+          AND s.is_active = 1
+          AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+          AND {live_ohlcv_pred}
+        """,
+        (latest_date,),
+    ).fetchone()
+    latest_available_count = int(la_row[0] or 0) if la_row else 0
+
+    return {
+        "latest_date": latest_date,
+        "common_session_date": common_session_date,
+        "active_universe_count": active_universe_count,
+        "same_session_verified_count": same_session_verified_count,
+        "partial_latest_count": partial_latest_count,
+        "latest_available_count": latest_available_count,
+    }
+
+
 class FactorScreener:
     """
     Programmatic multi-factor screening and ranking engine.
@@ -277,33 +351,12 @@ class FactorScreener:
         effective_date = trading_date or as_of_date
         if not effective_date:
             with self.db.get_connection() as conn:
-                date_rows = conn.execute(
-                    f"""
-                    SELECT q.trading_date, COUNT(DISTINCT q.symbol) AS sym_cnt
-                    FROM quant_factors_daily q
-                    JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
-                    WHERE COALESCE(q.is_orphaned, 0) = 0
-                      AND {sql_verified_live_analytics_filter(alias="o")}
-                    GROUP BY q.trading_date
-                    ORDER BY q.trading_date DESC
-                    LIMIT 30
-                    """
-                ).fetchall()
-                if date_rows:
-                    max_recent_cnt = max(int(r[1]) for r in date_rows)
-                    if normalized_mode == "common_session":
-                        # Avoid collapsing the universe to a 35-symbol partial cloud sync when
-                        # the bulk universe sits on an earlier settled session.
-                        min_broad_cnt = max(50, int(0.5 * max_recent_cnt))
-                        broad_match = next(
-                            (str(r[0]) for r in date_rows if int(r[1]) >= min_broad_cnt),
-                            str(date_rows[0][0]),
-                        )
-                        effective_date = broad_match
-                    else:
-                        effective_date = str(date_rows[0][0])
-                else:
-                    effective_date = None
+                cov = resolve_screener_date_coverage(conn)
+                effective_date = (
+                    cov["common_session_date"]
+                    if normalized_mode == "common_session"
+                    else cov["latest_date"]
+                )
 
         # 1. Fetch universe factors as of effective_date
         with self.db.get_connection() as conn:

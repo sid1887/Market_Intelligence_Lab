@@ -2910,18 +2910,38 @@ def test_screener_partial_sync_no_collapse_and_sparse_tearsheet_backfill_signal(
     latest_df = screener.screen(mode="latest_available", limit=100)
     assert len(latest_df) == 60
 
-    # Tearsheet for HAL (25 bars < 60) must signal history_backfill_pending=True and schedule backfill
-    scheduled = []
+    # API-level regression: GET /api/v1/screener must NOT collapse to 5 symbols when 5 symbols
+    # advance to D+1 while 60 symbols remain on D; keep latest_verified_date == partial_dt.
+    import src.api.main as main_mod
     from src.api.utils import get_db_connection
+    scheduled = []
     def _override_conn():
         with db.get_connection() as conn:
             yield conn
 
     app.dependency_overrides[get_db_connection] = _override_conn
+    monkeypatch.setattr(main_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(main_mod, "_screener_snapshot_cache", None)
+    monkeypatch.setattr(main_mod, "_screener_cache_time", None)
     monkeypatch.setattr(rm_mod, "DATABASE_PATH", str(db_p))
     monkeypatch.setattr(rm_mod, "sync_yfinance_history_for_symbol", lambda s: scheduled.append(s))
     try:
         client = TestClient(app)
+        scr_common = client.get("/api/v1/screener?limit=200")
+        assert scr_common.status_code == 200
+        scr_common_body = scr_common.json()
+        assert scr_common_body["total_candidates"] == 60
+        assert len(scr_common_body["results"]) == 60
+        assert scr_common_body["common_session_date"] == base_dt
+        assert scr_common_body["latest_verified_date"] == partial_dt
+        assert scr_common_body["same_session_verified_count"] == 60
+
+        scr_latest = client.get("/api/v1/screener?screen_mode=latest_available&limit=200")
+        assert scr_latest.status_code == 200
+        scr_latest_body = scr_latest.json()
+        assert scr_latest_body["total_candidates"] == 60
+        assert scr_latest_body["latest_verified_date"] == partial_dt
+
         resp = client.get("/api/v1/stocks/HAL/tearsheet")
     finally:
         app.dependency_overrides.pop(get_db_connection, None)
@@ -2935,3 +2955,319 @@ def test_screener_partial_sync_no_collapse_and_sparse_tearsheet_backfill_signal(
     assert consistency["screener"]["coverage_ratio"] == 1.0
     assert "HAL" in consistency["flagship_chart_bars"]
     assert consistency["flagship_chart_bars"]["HAL"] == 25
+
+
+def test_screener_api_rejects_stale_partial_mv_and_materializes_common_session(tmp_path, monkeypatch):
+    """
+    F-21 / F-27 regression:
+    1. materialize_screener_mv persists common_session_date (60 symbols), not partial D+1 (10 symbols).
+    2. export_cloud_snapshot filters screener_latest_mv by common_session_date.
+    3. GET /api/v1/screener rejects both stale warm server cache and stale partial screener_latest_mv rows on D+1,
+       keeping total_candidates=60 on D while reporting latest_verified_date=D+1.
+    4. GET /api/v1/stocks/HAL/tearsheet reports history_sources provenance breakdown.
+    """
+    import gzip
+    import json
+    from datetime import date, timedelta
+    import src.api.main as main_mod
+    import src.api.routes_market as rm_mod
+    from src.api.utils import get_db_connection
+    from src.quant.universe_maintenance import materialize_screener_mv
+    from src.storage.cloud_snapshot import export_cloud_snapshot
+
+    db_p = tmp_path / "screener_mv_partial.db"
+    db = DatabaseManager(str(db_p))
+    db.init_schema()
+
+    dates = [(date(2026, 11, 1) + timedelta(days=i)).isoformat() for i in range(25)]
+    base_dt = dates[-2]
+    partial_dt = dates[-1]
+    syms = ["HAL"] + [f"SYM{i:02d}" for i in range(59)]
+
+    with db.write_transaction() as conn:
+        for idx, sym in enumerate(syms):
+            conn.execute(
+                "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Software', 'Tech', '2026-12-24T00:00:00Z', 1)",
+                (sym, f"INE000002{idx:03d}", sym),
+            )
+            sym_dates = dates[:-1] if idx >= 10 else dates
+            for d_i, td in enumerate(sym_dates):
+                px = 100.0 + d_i
+                conn.execute(
+                    "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                    "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+                    "VALUES (?, ?, 'EQ', ?, ?, ?, ?, ?, 50000, 'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)",
+                    (sym, td, px, px * 1.01, px * 0.99, px, px),
+                )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, sma_20, sma_50, sma_200, rsi_14, ret_1d, ret_5d, ret_20d, vol_20d_annualized, sessions_available, is_orphaned) "
+                "VALUES (?, ?, 110, 105, 100, 55, 0.01, 0.02, 0.05, 0.2, 25, 0)",
+                (sym, base_dt),
+            )
+            if idx < 10:
+                conn.execute(
+                    "INSERT INTO quant_factors_daily (symbol, trading_date, sma_20, sma_50, sma_200, rsi_14, ret_1d, ret_5d, ret_20d, vol_20d_annualized, sessions_available, is_orphaned) "
+                    "VALUES (?, ?, 112, 106, 101, 58, 0.02, 0.03, 0.06, 0.2, 25, 0)",
+                    (sym, partial_dt),
+                )
+
+    mv_res = materialize_screener_mv(db)
+    assert mv_res["as_of_date"] == base_dt
+    assert mv_res["rows_materialized"] == 60
+
+    snap_p = tmp_path / "mv_snap.json.gz"
+    export_cloud_snapshot(db, output_path=str(snap_p), max_ohlcv_days=45, max_factor_days=10)
+    with gzip.open(snap_p, "rt", encoding="utf-8") as f:
+        snap_data = json.load(f)
+    mv_block = snap_data["screener_latest_mv"]
+    mv_rows = mv_block["__rows__"] if isinstance(mv_block, dict) else mv_block
+    assert len(mv_rows) == 60
+    as_of_col_idx = mv_block["__cols__"].index("as_of_date") if isinstance(mv_block, dict) else None
+    for r in mv_rows:
+        row_dt = r[as_of_col_idx] if as_of_col_idx is not None else r["as_of_date"]
+        assert str(row_dt) == base_dt
+
+    # Corrupt screener_latest_mv + server cache with partial D+1 rows to prove API boundary rejects both
+    with db.write_transaction() as conn:
+        conn.execute("DELETE FROM screener_latest_mv")
+        for rank_i, sym in enumerate(syms[:10], start=1):
+            conn.execute(
+                "INSERT INTO screener_latest_mv (symbol, as_of_date, rank, blended_score, payload_json, updated_at) "
+                "VALUES (?, ?, ?, 75.0, ?, '2026-12-24T00:00:00Z')",
+                (sym, partial_dt, rank_i, json.dumps({"symbol": sym, "as_of_date": partial_dt, "close": 125.0})),
+            )
+
+    def _override_conn():
+        with db.get_connection() as conn:
+            yield conn
+
+    app.dependency_overrides[get_db_connection] = _override_conn
+    monkeypatch.setattr(main_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(rm_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(rm_mod, "sync_yfinance_history_for_symbol", lambda s: None)
+    main_mod.invalidate_screener_cache()
+    try:
+        client = TestClient(app)
+        # First warm the in-memory cache with 60 common_session rows, then simulate cache invalidation + corrupt MV
+        warm_resp = client.get("/api/v1/screener?screen_mode=common_session&limit=200")
+        assert warm_resp.status_code == 200
+        assert warm_resp.json()["total_candidates"] == 60
+
+        main_mod.invalidate_screener_cache()
+        resp = client.get("/api/v1/screener?screen_mode=common_session&limit=200")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["as_of_date"] == base_dt
+        assert body["common_session_date"] == base_dt
+        assert body["latest_verified_date"] == partial_dt
+        assert body["total_candidates"] == 60
+        assert len(body["results"]) == 60
+
+        ts_resp = client.get("/api/v1/stocks/HAL/tearsheet")
+        assert ts_resp.status_code == 200
+        ts = ts_resp.json()
+        hs = ts["history_sources"]
+        assert hs["first_date"] == dates[0]
+        assert hs["last_date"] == dates[-1]
+        assert hs["total_bars"] == 25
+        assert hs["sqlite_official_bars"] == 25
+        assert hs["sqlite_vendor_bars"] == 0
+    finally:
+        app.dependency_overrides.pop(get_db_connection, None)
+        main_mod.invalidate_screener_cache()
+
+
+def test_sparse_history_backfill_deduplicates_and_releases_inflight_lock(tmp_path, monkeypatch):
+    """
+    F-19 / F-29 regression:
+    1. Concurrent sparse-history requests for the same symbol queue at most one
+       background yfinance backfill task via _schedule_sparse_history_backfill.
+    2. Real sync_yfinance_history_for_symbol clears _backfill_inflight in its finally block even on failure.
+    3. Both /stocks/{sym}/tearsheet and /stocks/{sym}/history schedule via the deduplicated helper.
+    """
+    import builtins
+    from datetime import date, timedelta
+    from fastapi import BackgroundTasks
+    import src.api.routes_market as rm_mod
+    from src.api.utils import get_db_connection
+
+    db_p = tmp_path / "sparse_backfill_dedupe.db"
+    db = DatabaseManager(str(db_p))
+    db.init_schema()
+    dates = [(date(2026, 11, 1) + timedelta(days=i)).isoformat() for i in range(20)]
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+            "VALUES ('HAL', 'INE066F01020', 'HAL', 'Industrials', 'Aerospace', 'Industrials', '2026-12-24T00:00:00Z', 1)"
+        )
+        for i, td in enumerate(dates):
+            px = 4000.0 + i
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+                "VALUES ('HAL', ?, 'EQ', ?, ?, ?, ?, ?, 10000, 'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)",
+                (td, px, px + 10.0, px - 10.0, px, px),
+            )
+
+    with rm_mod._backfill_lock:
+        rm_mod._backfill_inflight.clear()
+
+    # 1. Deduplication across overlapping background requests
+    bt1 = BackgroundTasks()
+    bt2 = BackgroundTasks()
+    with monkeypatch.context() as mp:
+        mp.setattr(rm_mod, "sync_yfinance_history_for_symbol", lambda s: s)
+        assert rm_mod._schedule_sparse_history_backfill(bt1, "hal") is True
+        assert rm_mod._schedule_sparse_history_backfill(bt2, "HAL") is False
+    assert len(bt1.tasks) == 1
+    assert len(bt2.tasks) == 0
+
+    # 2. Real sync_yfinance_history_for_symbol clears inflight guard on error
+    real_import = builtins.__import__
+
+    def _boom_import(name, *args, **kwargs):
+        if name == "yfinance":
+            raise RuntimeError("offline yfinance test boom")
+        return real_import(name, *args, **kwargs)
+
+    with rm_mod._backfill_lock:
+        rm_mod._backfill_inflight.add("HAL")
+    with monkeypatch.context() as mp:
+        mp.setattr(builtins, "__import__", _boom_import)
+        res = rm_mod.sync_yfinance_history_for_symbol("HAL")
+    assert res is None
+    with rm_mod._backfill_lock:
+        assert "HAL" not in rm_mod._backfill_inflight
+
+    # 3. End-to-end /tearsheet and /history sparse-history scheduling
+    calls = []
+
+    def _override_conn():
+        with db.get_connection() as conn:
+            yield conn
+
+    app.dependency_overrides[get_db_connection] = _override_conn
+    monkeypatch.setattr(rm_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(
+        rm_mod,
+        "sync_yfinance_history_for_symbol",
+        lambda s: calls.append(s) or None,
+    )
+    try:
+        client = TestClient(app)
+        ts = client.get("/api/v1/stocks/HAL/tearsheet")
+        assert ts.status_code == 200
+        ts_body = ts.json()
+        assert ts_body["history_backfill_pending"] is True
+        assert ts_body["history_sources"]["sqlite_official_bars"] == 20
+        hist = client.get("/api/v1/stocks/HAL/history?limit=365")
+        assert hist.status_code == 200
+        assert len(hist.json()) == 20
+        assert calls == ["HAL", "HAL"]
+    finally:
+        app.dependency_overrides.pop(get_db_connection, None)
+        with rm_mod._backfill_lock:
+            rm_mod._backfill_inflight.clear()
+
+
+def test_hydrate_initial_cloud_database_repairs_empty_ohlcv_and_rejects_empty_core_snapshot(tmp_path, monkeypatch):
+    """
+    F-07 / F-25 / F-26 regression:
+    1. A database with securities_master > 0 but ohlcv_daily == 0 still triggers snapshot hydration.
+    2. validate_snapshot_integrity(..., require_core_tables=True) rejects snapshots with empty core tables.
+    """
+    import gzip
+    import hashlib
+    import json
+    from datetime import datetime, timezone
+    import src.storage.hydration as hyd_mod
+    from src.storage.cloud_snapshot import export_cloud_snapshot
+
+    src_db = DatabaseManager(str(tmp_path / "source.db"))
+    src_db.init_schema()
+    with src_db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+            "VALUES ('TCS', 'INE467B01029', 'TCS', 'IT', 'Software', 'Tech', '2026-12-24T00:00:00Z', 1)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+            "VALUES ('TCS', '2026-12-24', 'EQ', 4000, 4050, 3980, 4020, 4020, 100000, "
+            "'NSE_BHAVCOPY_ARCHIVE', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)"
+        )
+
+    valid_snap = tmp_path / "valid_seed.json.gz"
+    export_cloud_snapshot(src_db, output_path=str(valid_snap), max_ohlcv_days=45, max_factor_days=10)
+
+    # Empty-OHLCV database with pre-existing securities_master row
+    broken_db_path = tmp_path / "broken.db"
+    broken_db = DatabaseManager(str(broken_db_path))
+    broken_db.init_schema()
+    with broken_db.write_transaction() as conn:
+        hyd_mod.ensure_core_tables_exist(conn)
+        conn.execute(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+            "VALUES ('INFY', 'INE009A01021', 'Infosys', 'IT', 'Software', 'Tech', '2026-12-24T00:00:00Z', 1)"
+        )
+
+    monkeypatch.delenv("AZURE_STORAGE_CONNECTION_STRING", raising=False)
+    monkeypatch.delenv("MIL_STATE_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_STATE_TOKEN", raising=False)
+    monkeypatch.setattr(hyd_mod, "SNAPSHOT_PATH", str(valid_snap))
+    stats = hyd_mod.hydrate_initial_cloud_database(str(broken_db_path))
+    assert stats["hydrated_from_snapshot"] is True
+    with broken_db.get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv_daily").fetchone()[0] == 1
+
+    # Snapshot with valid checksum but empty ohlcv_daily should fail when require_core_tables=True
+    h_sec = hashlib.sha256()
+    sec_row = {"symbol": "TCS"}
+    h_sec.update(json.dumps(sec_row, separators=(",", ":"), default=str).encode("utf-8"))
+    h_ohlcv = hashlib.sha256()
+    meta_body = {
+        "schema_version": 2,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "row_counts": {"securities_master": 1, "ohlcv_daily": 0},
+        "table_hashes": {"securities_master": h_sec.hexdigest(), "ohlcv_daily": h_ohlcv.hexdigest()},
+    }
+    meta_body["checksum"] = hashlib.sha256(
+        json.dumps(meta_body, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+    empty_snap = tmp_path / "empty_core.json.gz"
+    with gzip.open(empty_snap, "wt", encoding="utf-8") as f:
+        json.dump({"__metadata__": meta_body, "securities_master": [sec_row], "ohlcv_daily": []}, f)
+
+    ok_compat, _, _ = hyd_mod.validate_snapshot_integrity(str(empty_snap))
+    assert ok_compat is True
+    ok_strict, reason_strict, _ = hyd_mod.validate_snapshot_integrity(str(empty_snap), require_core_tables=True)
+    assert ok_strict is False
+    assert reason_strict == "SNAPSHOT_CORE_TABLES_EMPTY"
+
+
+def test_github_state_client_honors_render_env_var_fallback(monkeypatch):
+    """F-05 regression: GitHubRepoStateClient falls back to Render's GITHUB_STATE_* env vars."""
+    for k in (
+        "MIL_STATE_GITHUB_TOKEN",
+        "MIL_STATE_GITHUB_REPO",
+        "MIL_STATE_GITHUB_PATH",
+        "GITHUB_STATE_TOKEN",
+        "GITHUB_STATE_REPO",
+        "GITHUB_STATE_PATH",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    monkeypatch.setenv("GITHUB_STATE_TOKEN", "ghp_render_fallback_token")
+    monkeypatch.setenv("GITHUB_STATE_REPO", "owner/mil-user-state/")
+    monkeypatch.setenv("GITHUB_STATE_PATH", "/custom/bundle.json.gz")
+
+    client = GitHubRepoStateClient()
+    assert client.token == "ghp_render_fallback_token"
+    assert client.repo == "owner/mil-user-state"
+    assert client.state_path == "custom/bundle.json.gz"
+    assert client.is_configured is True
+
+    monkeypatch.setenv("MIL_STATE_GITHUB_TOKEN", "ghp_primary_override")
+    client2 = GitHubRepoStateClient()
+    assert client2.token == "ghp_primary_override"

@@ -701,64 +701,27 @@ def _serialize_screener_dataframe(df: pd.DataFrame, start_rank: int = 1) -> List
 
 
 def _compute_screener_coverage(db: DatabaseManager) -> Dict[str, Any]:
-    """Computes latest verified factor+OHLCV date, active EQ universe count, and SQL verified symbol coverage."""
-    live_ohlcv_pred = sql_verified_live_analytics_filter("o")
-    active_universe_count = 0
-    same_session_verified_count = 0
-    latest_available_count = 0
+    """
+    Computes latest verified factor+OHLCV date, broad common-session date (guarding
+    against partial <=35-symbol cloud syncs collapsing the universe), active EQ universe
+    count, and SQL verified symbol coverage.
+    """
+    from src.quant.screener import resolve_screener_date_coverage
+
     with db.get_connection() as conn:
-        cur = conn.execute(
-            f"""
-            SELECT MAX(q.trading_date)
-            FROM quant_factors_daily q
-            JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
-            JOIN securities_master s ON s.symbol = q.symbol
-            WHERE COALESCE(q.is_orphaned, 0) = 0
-              AND s.is_active = 1
-              AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
-              AND {live_ohlcv_pred}
-            """
-        )
-        latest_date = cur.fetchone()[0]
-        act_row = conn.execute(
-            "SELECT COUNT(*) FROM securities_master WHERE is_active = 1 AND COALESCE(instrument_type, 'EQ') = 'EQ'"
-        ).fetchone()
-        active_universe_count = int(act_row[0] or 0) if act_row else 0
-        if latest_date:
-            vf_row = conn.execute(
-                f"""
-                SELECT COUNT(DISTINCT q.symbol)
-                FROM quant_factors_daily q
-                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
-                JOIN securities_master s ON s.symbol = q.symbol
-                WHERE q.trading_date = ?
-                  AND COALESCE(q.is_orphaned, 0) = 0
-                  AND s.is_active = 1
-                  AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
-                  AND {live_ohlcv_pred}
-                """,
-                (latest_date,),
-            ).fetchone()
-            same_session_verified_count = int(vf_row[0] or 0) if vf_row else 0
-            la_row = conn.execute(
-                f"""
-                SELECT COUNT(DISTINCT q.symbol)
-                FROM quant_factors_daily q
-                JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
-                JOIN securities_master s ON s.symbol = q.symbol
-                WHERE q.trading_date <= ?
-                  AND COALESCE(q.is_orphaned, 0) = 0
-                  AND s.is_active = 1
-                  AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
-                  AND {live_ohlcv_pred}
-                """,
-                (latest_date,),
-            ).fetchone()
-            latest_available_count = int(la_row[0] or 0) if la_row else 0
+        raw_cov = resolve_screener_date_coverage(conn)
+
+    latest_date = raw_cov["latest_date"]
+    active_universe_count = raw_cov["active_universe_count"]
+    same_session_verified_count = raw_cov["same_session_verified_count"]
+    partial_latest_count = raw_cov["partial_latest_count"]
+    latest_available_count = raw_cov["latest_available_count"]
+    common_session_date = raw_cov["common_session_date"]
 
     if not latest_date:
         return {
             "latest_date": None,
+            "common_session_date": None,
             "active_universe_count": active_universe_count,
             "same_session_verified_count": 0,
             "latest_available_count": 0,
@@ -767,18 +730,25 @@ def _compute_screener_coverage(db: DatabaseManager) -> Dict[str, Any]:
             "coverage_note": "No verified market data available.",
         }
 
+    effective_common = common_session_date or latest_date
     try:
-        days_old = (datetime.date.today() - datetime.date.fromisoformat(str(latest_date)[:10])).days
+        days_old = (datetime.date.today() - datetime.date.fromisoformat(str(effective_common)[:10])).days
     except Exception:
         days_old = 999
+    is_partial_sync = effective_common != latest_date
     is_stale = days_old > 3 or (active_universe_count > 0 and same_session_verified_count < active_universe_count * 0.5)
-    coverage_note = (
-        f"Showing {same_session_verified_count} same-session verified symbols of {active_universe_count} active equities (as of {latest_date})."
-        if is_stale and active_universe_count > 0
-        else None
-    )
+    if is_partial_sync:
+        coverage_note = (
+            f"Showing {same_session_verified_count} same-session verified symbols of {active_universe_count} active equities "
+            f"(as of {effective_common}; {partial_latest_count} synced to {latest_date} — switch to Latest Available for mixed-date prices)."
+        )
+    elif is_stale and active_universe_count > 0:
+        coverage_note = f"Showing {same_session_verified_count} same-session verified symbols of {active_universe_count} active equities (as of {effective_common})."
+    else:
+        coverage_note = None
     return {
         "latest_date": latest_date,
+        "common_session_date": effective_common,
         "active_universe_count": active_universe_count,
         "same_session_verified_count": same_session_verified_count,
         "latest_available_count": latest_available_count,
@@ -810,8 +780,8 @@ def _build_screener_payload(
     return {
         "trading_date": latest_date,
         "as_of_date": latest_date,
-        "latest_verified_date": latest_date,
-        "common_session_date": latest_date if screen_mode == "common_session" else None,
+        "latest_verified_date": cov.get("latest_date") or latest_date,
+        "common_session_date": cov.get("common_session_date") or latest_date if screen_mode == "common_session" else None,
         "screen_mode": screen_mode,
         "total_candidates": total_candidates,
         "active_universe_count": cov.get("active_universe_count", 0),
@@ -875,7 +845,9 @@ def get_screener(
         def _serve_cached_screener_snapshot(stale: bool = False) -> Optional[Response]:
             if _screener_snapshot_cache is None:
                 return None
-            cached_items = _screener_snapshot_cache["items"]
+            cached_items = _screener_snapshot_cache.get("items")
+            if not isinstance(cached_items, list):
+                return None
             cached_date = _screener_cache_date
             extra_headers = {"X-Cache": "STALE" if stale else "HIT"}
             if offset == 0 and limit == 1000:
@@ -940,7 +912,7 @@ def get_screener(
                 db = DatabaseManager(DATABASE_PATH)
                 live_ohlcv_pred = sql_verified_live_analytics_filter("o")
                 cov = _compute_screener_coverage(db)
-                latest_date = cov["latest_date"]
+                latest_date = cov.get("common_session_date") or cov["latest_date"]
                 verified_coverage_count = cov["verified_coverage_count"]
 
                 if not latest_date:
@@ -1081,7 +1053,11 @@ def get_screener(
         db = DatabaseManager(DATABASE_PATH)
         screener = FactorScreener(db)
         cov = _compute_screener_coverage(db)
-        latest_date = cov["latest_date"]
+        latest_date = (
+            (cov.get("common_session_date") or cov["latest_date"])
+            if normalized_mode == "common_session"
+            else cov["latest_date"]
+        )
 
         if not latest_date:
             return sanitize_for_json(_build_screener_payload(
@@ -1565,7 +1541,7 @@ def get_regime_status(symbol: Optional[str] = Query(None), horizon_days: int = Q
             "regime_distribution_pct": hmm_state.get("regime_distribution_pct", {}),
             "recent_history": (hmm_state.get("recent_history") or [])[-30:],
             "conformal": {
-                "global_drift_status": conf_state.get("global_drift_status", "CALIBRATED"),
+                "global_drift_status": conf_state.get("global_drift_status", "UNAVAILABLE_FALLBACK"),
                 "drift_alerts": conf_state.get("drift_alerts", []),
                 "quantiles_active_regime": conf_state.get("quantiles_by_regime", {}).get(latest_regime, {}),
             },

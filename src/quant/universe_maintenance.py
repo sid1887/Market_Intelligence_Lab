@@ -257,28 +257,15 @@ def expand_active_universe_from_ohlcv(
 
 def materialize_screener_mv(db: DatabaseManager) -> Dict[str, Any]:
     """
-    Materializes the latest FactorScreener output into screener_latest_mv so
-    cold API /screener requests serve in < 25ms without heavy multi-table joins.
+    Materializes the latest broad common-session FactorScreener output into screener_latest_mv
+    so cold API /screener requests serve in < 25ms without partial-sync collapse.
     """
-    from src.data.price_policy import sql_verified_live_analytics_filter
-    from src.quant.screener import FactorScreener
+    from src.quant.screener import FactorScreener, resolve_screener_date_coverage
     from src.api.main import _serialize_screener_dataframe
 
-    live_ohlcv_pred = sql_verified_live_analytics_filter("o")
     with db.get_connection() as conn:
-        row = conn.execute(
-            f"""
-            SELECT MAX(q.trading_date)
-            FROM quant_factors_daily q
-            JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
-            JOIN securities_master s ON s.symbol = q.symbol
-            WHERE COALESCE(q.is_orphaned, 0) = 0
-              AND s.is_active = 1
-              AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
-              AND {live_ohlcv_pred}
-            """
-        ).fetchone()
-        latest_dt = str(row[0]) if row and row[0] else None
+        cov = resolve_screener_date_coverage(conn)
+        latest_dt = cov.get("common_session_date") or cov.get("latest_date")
 
     if not latest_dt:
         return {"rows_materialized": 0, "as_of_date": None}

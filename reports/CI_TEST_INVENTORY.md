@@ -3,7 +3,7 @@
 - **Total `tests/test_*.py` in repository:** `105` (`89` original blueprint files + `16` post-blueprint overhaul/new files)
 - **Original blueprint inventory (`Appendix E`):** `89` files
 - **Post-blueprint additions:** `16` files (`10` overhaul phase/feature suites + `test_a13_harvester_and_index_client.py` + `test_a13_shareholding_harvester.py` + `test_phase7_soak_and_chaos.py` + `test_production_truth_and_copilot_integrity.py` + `test_phase1_milz_prototype.py` + `test_study_disposable_compaction.py`)
-- **Included in `.github/workflows/ci.yml` (`backend-quality` 13-shard matrix):** `85` files (`69` blueprint + `16` overhaul/new; `583` collected test IDs, `0` duplicates, `0` omissions)
+- **Included in `.github/workflows/ci.yml` (`backend-quality` 13-shard matrix):** `85` files (`69` blueprint + `16` overhaul/new; `590` collected test IDs, `0` duplicates, `0` omissions)
 - **Excluded from `.github/workflows/ci.yml`:** `20` blueprint files (`16` reference `data/market_lab.db` historical warehouse invariants or live `yfinance` throughput directly; `4` legacy/timeout/live-export)
 
 > **Prod-DB Batch 4 + Sprint Reconciliation:** Audited exclusions individually. Reconciled `tests/test_execution_engine.py` (pre-Phase-3 hardcoded fee numbers updated to canonical `calculate_order_charges`) and `tests/test_backend_enhancements.py` (isolated `tmp_path` DBs + canonical `busy_timeout=10000` & `FLAT_SELL_DP_CHARGE=23.60`), bringing hermetic CI to **`85 / 105`** files with **`20`** documented exclusions (`16` warehouse/live-provider + `4` legacy/timeout/live-export).
@@ -75,7 +75,7 @@
 | 61 | `tests/test_phase0_security_and_routing.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 62 | `tests/test_phase10_multimodal_alpha.py` | Blueprint (89) | Included (phase10-multimodal) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 63 | `tests/test_phase11_tr_and_nse_quarterly.py` | Blueprint (89) | Included (phase3-validation) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
-| 64 | `tests/test_phase12_dual_cloud_state.py` | Blueprint (89) | Included (phase3-validation) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
+| 64 | `tests/test_phase12_dual_cloud_state.py` | Blueprint (89) | Included (phase12-cloud-state-a / -b) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 65 | `tests/test_phase1_market_data_truth.py` | Overhaul/New (+16) | Included (phase7-flow-pead) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |
 | 66 | `tests/test_phase1_milz_prototype.py` | Overhaul/New (+16) | Included (phase3-validation) | Hermetic MILZ0003 lossless inner-format round-trip & MILZ0002 magic rejection tests (zero real archive access) |
 | 67 | `tests/test_phase1_storage_compaction.py` | Overhaul/New (+16) | Included (fast-1) | Isolated tmp_path/in-memory DB; zero network/live DB dependency |

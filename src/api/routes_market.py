@@ -49,13 +49,44 @@ _CLOUD_INGEST_STATUS: Dict[str, Any] = {
 }
 
 
+_backfill_lock = threading.Lock()
+_backfill_inflight: set[str] = set()
+
+
+def _run_sparse_history_backfill(sym: str) -> Optional[List[Dict[str, Any]]]:
+    """Executes sparse history backfill and always clears inflight tracking."""
+    norm_sym = sym.upper().strip()
+    try:
+        return sync_yfinance_history_for_symbol(norm_sym)
+    finally:
+        with _backfill_lock:
+            _backfill_inflight.discard(norm_sym)
+
+
+def _schedule_sparse_history_backfill(background_tasks: BackgroundTasks, symbol: str) -> bool:
+    """Schedules background yfinance history backfill at most once concurrently per symbol."""
+    sym = symbol.upper().strip()
+    with _backfill_lock:
+        if sym in _backfill_inflight:
+            return False
+        _backfill_inflight.add(sym)
+    try:
+        background_tasks.add_task(_run_sparse_history_backfill, sym)
+    except Exception:
+        with _backfill_lock:
+            _backfill_inflight.discard(sym)
+        raise
+    return True
+
+
 def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]:
     """
-    On-demand helper to fetch 1y daily bars via yfinance.
-    Uses DatabaseManager(DATABASE_PATH).get_connection() as write_conn to avoid readonly DB errors.
+    On-demand helper to fetch 5y daily bars via yfinance (live provisional backfill).
+    Uses DatabaseManager(DATABASE_PATH).write_transaction() to serialize writes safely.
     Immediately updates ohlcv_daily and quant_factors_daily (ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200).
     Returns the list of candlestick dicts in memory even if SQLite write locks or fails.
     """
+    sym = sym.upper().strip()
     try:
         import yfinance as yf
         from src.data.price_policy import upsert_ohlcv_records
@@ -156,6 +187,9 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
             pass
         logger.warning(f"On-demand yfinance fetch failed for {sym}: {e}")
         return None
+    finally:
+        with _backfill_lock:
+            _backfill_inflight.discard(sym)
 
 
 def run_dynamic_ingestion(symbol: str) -> None:
@@ -537,9 +571,9 @@ def get_stock_tearsheet(
     )
     factors_row = cur.fetchone()
 
-    # If history is sparse (0 < bars < 60), schedule non-blocking background yfinance backfill
+    # If history is sparse (0 < bars < 60), schedule deduplicated non-blocking background yfinance backfill
     if 0 < ohlcv_count < 60:
-        background_tasks.add_task(sync_yfinance_history_for_symbol, sym)
+        _schedule_sparse_history_backfill(background_tasks, sym)
 
     # Fallback to factors_daily if quant_factors_daily is missing
     if not factors_row:
@@ -702,13 +736,23 @@ def get_stock_tearsheet(
             for r in chart_rows
         ]
 
+    sqlite_official_bars = sum(
+        1 for r in chart_rows if (r["provenance_class"] or "EXCHANGE_OFFICIAL") == "EXCHANGE_OFFICIAL"
+    )
+    sqlite_vendor_bars = sum(
+        1 for r in chart_rows if r["provenance_class"] in ("VENDOR_OBSERVED", "VENDOR_ADJUSTED")
+    )
+    milz_verified_bars = 0
+
     # Merge cold historical candlesticks from .milz archive only when verified against EXCHANGE_OFFICIAL SQLite rows
     milz_archive_path = Path("data/archive/bhavcopy_10y.milz")
-    if milz_archive_path.exists():
+    archive_available = milz_archive_path.exists()
+    if archive_available:
         try:
             from src.data.price_policy import load_verified_milz_panel
             milz_df = load_verified_milz_panel(milz_archive_path, DATABASE_PATH, symbol=sym)
             if not milz_df.empty:
+                milz_verified_bars = int(len(milz_df))
                 merged_map: Dict[str, Dict[str, Any]] = {}
                 for _, mrow in milz_df.iterrows():
                     t_str = str(mrow["trading_date"])[:10]
@@ -1106,6 +1150,15 @@ def get_stock_tearsheet(
         "quarterly_statements": quarterly_statements,
         "history_bar_count": len(history),
         "history_backfill_pending": bool(0 < len(history) < 60),
+        "history_sources": {
+            "first_date": history[0]["time"] if history else None,
+            "last_date": history[-1]["time"] if history else None,
+            "total_bars": len(history),
+            "sqlite_official_bars": sqlite_official_bars,
+            "sqlite_vendor_bars": sqlite_vendor_bars,
+            "milz_verified_bars": milz_verified_bars,
+            "archive_available": archive_available,
+        },
         "history": history
     }
 
@@ -1230,7 +1283,7 @@ def get_stock_history(
             )
             should_backfill = cur.fetchone()[0] < 60
         if should_backfill:
-            background_tasks.add_task(sync_yfinance_history_for_symbol, sym)
+            _schedule_sparse_history_backfill(background_tasks, sym)
 
     history = [
         {
