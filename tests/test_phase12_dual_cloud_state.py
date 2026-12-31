@@ -3438,3 +3438,139 @@ def test_tournament_endpoint_stale_rejected_candidate_keeps_deterministic_baseli
     assert t_body["is_stale"] is True
     assert t_body["freshness_status"] == "STALE"
     assert t_body["age_days"] >= 35
+
+
+def test_quarterly_financials_source_unit_contract_preserves_crores_and_scales_legacy_rupees(tmp_path):
+    """
+    Verify both get_stock_tearsheet and hydrate_from_snapshot enforce the
+    1e7 (₹10,000,000) magnitude-based unit-detection rule:
+    - ₹10,000,000 Cr (₹100 lakh Cr/quarter) exceeds India's annual GDP, while the
+      largest NSE quarterly revenues/equities in Crores are ~₹300,000 Cr (<< 1e7).
+    - Therefore source_url IS NULL rows <= 1e7 (e.g. HAL 7613.25 Cr, LICI 276668.39 Cr)
+      are preserved as INR Crores, while > 1e7 rows are scaled by 1e-7 as raw INR Rupees.
+    """
+    import gzip
+    import json
+    import pytest
+    from src.api.utils import get_db_connection
+    from src.storage.hydration import hydrate_from_snapshot
+
+    db_p = tmp_path / "quarterly_units.db"
+    db = DatabaseManager(str(db_p))
+    db.init_schema()
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+            "VALUES ('HAL', 'INE066F01020', 'Hindustan Aeronautics Ltd', 'Industrials', 'Aerospace', 'Industrials', '2026-12-31T00:00:00Z', 1)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+            "VALUES ('HAL', '2026-12-31', 'EQ', 4100, 4150, 4080, 4125, 4125, 500000, "
+            "'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)"
+        )
+        # 1. Newer source_url IS NULL row already stored in INR Crores
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('HAL', '2026-09-30', '2026-11-12', NULL, 0, 7613.25, 2569.32, 1935.67, 28.94, 0.0, 32000.0, 1200.0, '2026-12-31T00:00:00Z')"
+        )
+        # 2. Legacy raw-Rupee row (>1e7 magnitude) with source_url IS NULL
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('HAL', '2026-06-30', '2026-08-12', NULL, 0, 55151700000.0, 21391400000.0, 15896800000.0, 23.77, 0.0, 300000000000.0, 9000000000.0, '2026-12-31T00:00:00Z')"
+        )
+        # 3. Official-URL row already in INR Crores
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('HAL', '2026-03-31', '2026-05-15', 'https://hal-india.co.in/results', 1, 13942.4, 5592.81, 4196.08, 62.74, 0.0, 29000.0, 2500.0, '2026-12-31T00:00:00Z')"
+        )
+
+    def _override_db():
+        with db.get_connection() as c:
+            yield c
+
+    app.dependency_overrides[get_db_connection] = _override_db
+    try:
+        client = TestClient(app)
+        resp = client.get("/api/v1/stocks/HAL/tearsheet")
+        assert resp.status_code == 200
+        q_list = resp.json()["quarterly_statements"]
+        by_period = {q["period_end_date"]: q for q in q_list}
+        assert by_period["2026-09-30"]["revenue"] == pytest.approx(7613.25)
+        assert by_period["2026-09-30"]["ebitda"] == pytest.approx(2569.32)
+        assert by_period["2026-09-30"]["net_profit"] == pytest.approx(1935.67)
+        assert by_period["2026-06-30"]["revenue"] == pytest.approx(5515.17)
+        assert by_period["2026-06-30"]["ebitda"] == pytest.approx(2139.14)
+        assert by_period["2026-06-30"]["net_profit"] == pytest.approx(1589.68)
+        assert by_period["2026-03-31"]["revenue"] == pytest.approx(13942.4)
+    finally:
+        app.dependency_overrides.pop(get_db_connection, None)
+
+    # Verify cold-boot snapshot hydration also preserves Crore source_url=NULL rows
+    snap_p = tmp_path / "snap_units.json.gz"
+    snap_payload = {
+        "securities_master": [
+            {
+                "symbol": "HAL",
+                "isin": "INE066F01020",
+                "company_name": "Hindustan Aeronautics Ltd",
+                "sector": "Industrials",
+                "industry": "Aerospace",
+                "macro_sector": "Industrials",
+                "updated_at": "2026-12-31T00:00:00Z",
+                "is_active": 1,
+            }
+        ],
+        "financial_statements_quarterly": [
+            {
+                "symbol": "HAL",
+                "period_end_date": "2026-09-30",
+                "filing_date": "2026-11-12",
+                "source_url": None,
+                "is_audited": 0,
+                "revenue": 7613.25,
+                "ebitda": 2569.32,
+                "net_profit": 1935.67,
+                "eps": 28.94,
+                "total_debt": 0.0,
+                "total_equity": 32000.0,
+                "cash_flow_from_ops": 1200.0,
+                "created_at": "2026-12-31T00:00:00Z",
+            },
+            {
+                "symbol": "HAL",
+                "period_end_date": "2026-06-30",
+                "filing_date": "2026-08-12",
+                "source_url": None,
+                "is_audited": 0,
+                "revenue": 55151700000.0,
+                "ebitda": 21391400000.0,
+                "net_profit": 15896800000.0,
+                "eps": 23.77,
+                "total_debt": 0.0,
+                "total_equity": 300000000000.0,
+                "cash_flow_from_ops": 9000000000.0,
+                "created_at": "2026-12-31T00:00:00Z",
+            },
+        ],
+    }
+    with gzip.open(snap_p, "wt", encoding="utf-8") as f:
+        json.dump(snap_payload, f)
+
+    hyd_db_p = tmp_path / "hydrated_units.db"
+    hyd_db = DatabaseManager(str(hyd_db_p))
+    hyd_db.init_schema()
+    res = hydrate_from_snapshot(hyd_db, snapshot_path=str(snap_p))
+    assert res is True
+    with hyd_db.get_connection() as conn:
+        rows = {
+            r["period_end_date"]: dict(r)
+            for r in conn.execute("SELECT * FROM financial_statements_quarterly WHERE symbol='HAL'").fetchall()
+        }
+    assert rows["2026-09-30"]["revenue"] == pytest.approx(7613.25)
+    assert rows["2026-09-30"]["source_url"] is None
+    assert rows["2026-06-30"]["revenue"] == pytest.approx(5515.17)
+    assert rows["2026-06-30"]["source_url"] == "yfinance_quarterly_cr_normalized"

@@ -689,8 +689,17 @@ def get_stock_tearsheet(
         )
         q_rows = cur.fetchall()
         for qr in q_rows:
-            # Rows ingested from raw yfinance without source_url were stored in INR Rupees (1e7x Crores)
-            scale = 1e-7 if qr["source_url"] is None else 1.0
+            # Magnitude-based unit-detection rule (matching universe_maintenance.py):
+            # ₹10,000,000 Cr (₹100 lakh Cr/quarter) exceeds India's annual GDP, so any
+            # source_url IS NULL monetary value > 1e7 is unambiguously a legacy raw-Rupee
+            # row (1e7x Crores), whereas newer source_url IS NULL rows are already in Crores.
+            monetary_vals = [
+                abs(v)
+                for k in ("revenue", "ebitda", "net_profit", "total_debt", "total_equity", "cash_flow_from_ops")
+                if (v := safe_float(qr[k], 2)) is not None
+            ]
+            is_raw_rupee_row = qr["source_url"] is None and any(v > 10_000_000.0 for v in monetary_vals)
+            scale = 1e-7 if is_raw_rupee_row else 1.0
             def _scaled(v):
                 f = safe_float(v, 2)
                 return round(f * scale, 2) if f is not None and scale != 1.0 else f

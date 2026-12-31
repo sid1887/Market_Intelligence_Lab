@@ -574,7 +574,10 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
             # Repair any missing ret_20d in quant_factors_daily
             repair_null_ret_20d(conn)
 
-            # Normalize any raw-Rupee yfinance quarterly rows (source_url IS NULL) to INR Crores
+            # Magnitude-based unit-detection rule (matching universe_maintenance.py):
+            # ₹10,000,000 Cr (₹100 lakh Cr/quarter) exceeds India's annual GDP, so any
+            # source_url IS NULL monetary value > 1e7 is unambiguously a legacy raw-Rupee
+            # row, whereas newer source_url IS NULL rows are already stored in INR Crores.
             conn.execute("""
                 UPDATE financial_statements_quarterly
                 SET
@@ -585,7 +588,15 @@ def hydrate_from_snapshot(db: DatabaseManager, snapshot_path: str = SNAPSHOT_PAT
                     total_equity = CASE WHEN total_equity IS NOT NULL THEN ROUND(total_equity / 10000000.0, 2) ELSE NULL END,
                     cash_flow_from_ops = CASE WHEN cash_flow_from_ops IS NOT NULL THEN ROUND(cash_flow_from_ops / 10000000.0, 2) ELSE NULL END,
                     source_url = 'yfinance_quarterly_cr_normalized'
-                WHERE source_url IS NULL;
+                WHERE source_url IS NULL
+                  AND (
+                    ABS(COALESCE(revenue, 0)) > 10000000
+                    OR ABS(COALESCE(ebitda, 0)) > 10000000
+                    OR ABS(COALESCE(net_profit, 0)) > 10000000
+                    OR ABS(COALESCE(total_debt, 0)) > 10000000
+                    OR ABS(COALESCE(total_equity, 0)) > 10000000
+                    OR ABS(COALESCE(cash_flow_from_ops, 0)) > 10000000
+                  );
             """)
 
             # Ensure supervisor state is valid and points to an approved champion
