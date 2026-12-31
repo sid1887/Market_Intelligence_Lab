@@ -30,21 +30,45 @@ def resolve_screener_date_coverage(conn) -> Dict[str, Any]:
     preventing a partial cloud sync (<=35 symbols) from collapsing the common-session screener.
     """
     live_ohlcv_pred = sql_verified_live_analytics_filter("o")
-    date_rows = conn.execute(
-        f"""
-        SELECT q.trading_date, COUNT(DISTINCT q.symbol) AS sym_cnt
-        FROM quant_factors_daily q
-        JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
-        JOIN securities_master s ON s.symbol = q.symbol
-        WHERE COALESCE(q.is_orphaned, 0) = 0
-          AND s.is_active = 1
-          AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
-          AND {live_ohlcv_pred}
-        GROUP BY q.trading_date
-        ORDER BY q.trading_date DESC
-        LIMIT 30
-        """
-    ).fetchall()
+    max_q_row = conn.execute("SELECT MAX(trading_date) FROM quant_factors_daily").fetchone()
+    max_q_date = str(max_q_row[0])[:10] if max_q_row and max_q_row[0] else None
+
+    date_rows = []
+    if max_q_date:
+        date_rows = conn.execute(
+            f"""
+            SELECT q.trading_date, COUNT(DISTINCT q.symbol) AS sym_cnt
+            FROM quant_factors_daily q
+            JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+            JOIN securities_master s ON s.symbol = q.symbol
+            WHERE q.trading_date >= date(?, '-90 days')
+              AND COALESCE(q.is_orphaned, 0) = 0
+              AND s.is_active = 1
+              AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+              AND {live_ohlcv_pred}
+            GROUP BY q.trading_date
+            ORDER BY q.trading_date DESC
+            LIMIT 30
+            """,
+            (max_q_date,),
+        ).fetchall()
+
+    if not date_rows or all(int(r[1] or 0) < 50 for r in date_rows):
+        date_rows = conn.execute(
+            f"""
+            SELECT q.trading_date, COUNT(DISTINCT q.symbol) AS sym_cnt
+            FROM quant_factors_daily q
+            JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+            JOIN securities_master s ON s.symbol = q.symbol
+            WHERE COALESCE(q.is_orphaned, 0) = 0
+              AND s.is_active = 1
+              AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
+              AND {live_ohlcv_pred}
+            GROUP BY q.trading_date
+            ORDER BY q.trading_date DESC
+            LIMIT 30
+            """
+        ).fetchall()
     act_row = conn.execute(
         "SELECT COUNT(*) FROM securities_master WHERE is_active = 1 AND COALESCE(instrument_type, 'EQ') = 'EQ'"
     ).fetchone()
@@ -72,15 +96,19 @@ def resolve_screener_date_coverage(conn) -> Dict[str, Any]:
 
     la_row = conn.execute(
         f"""
-        SELECT COUNT(DISTINCT q.symbol)
-        FROM quant_factors_daily q
-        JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
-        JOIN securities_master s ON s.symbol = q.symbol
-        WHERE q.trading_date <= ?
-          AND COALESCE(q.is_orphaned, 0) = 0
-          AND s.is_active = 1
+        SELECT COUNT(*)
+        FROM securities_master s
+        WHERE s.is_active = 1
           AND COALESCE(s.instrument_type, 'EQ') = 'EQ'
-          AND {live_ohlcv_pred}
+          AND EXISTS (
+              SELECT 1
+              FROM quant_factors_daily q
+              JOIN ohlcv_daily o ON o.symbol = q.symbol AND o.trading_date = q.trading_date
+              WHERE q.symbol = s.symbol
+                AND q.trading_date <= ?
+                AND COALESCE(q.is_orphaned, 0) = 0
+                AND {live_ohlcv_pred}
+          )
         """,
         (latest_date,),
     ).fetchone()

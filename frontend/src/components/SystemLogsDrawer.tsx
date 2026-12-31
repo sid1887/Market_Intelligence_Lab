@@ -367,7 +367,15 @@ export default function SystemLogsDrawer() {
                     {tournament?.active_champion || "Deterministic Baseline (Momentum+LowVol+PIT)"}
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono flex items-center gap-2 flex-wrap">
-                    <span>Verdict: <strong className="text-amber-300">{tournament?.promotion_verdict || "REJECTED_BELOW_BASELINE"}</strong></span>
+                    <span>
+                      Latest Candidate Verdict:{" "}
+                      <strong className="text-amber-300">
+                        {tournament?.promotion_verdict || "REJECTED_BELOW_BASELINE"}
+                      </strong>
+                      {tournament?.promotion_verdict !== "CHAMPION" && tournament?.promotion_verdict !== "PROMOTED"
+                        ? " (not serving forecasts)"
+                        : ""}
+                    </span>
                     <span>•</span>
                     <span>DSR Hurdle: DSR &gt;= 0.90 &amp; Excess Sharpe &gt; 0</span>
                   </div>

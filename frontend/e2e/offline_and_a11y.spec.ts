@@ -1077,4 +1077,151 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("surfaces partial API failure banners on /portfolio, /backtest, and /stocks/[symbol] plus watchlist rollback", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+
+    // 1. /portfolio: fail /portfolio/orders while summary/positions/rebalance succeed
+    await page.route("**/api/**/portfolio/summary*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          account_id: "paper_alpha_2",
+          initial_capital: 1600,
+          net_capital_deployed: 1600,
+          account_type: "SYSTEMATIC",
+          engine_version: "V8",
+          fee_tier: "RETAIL_MICRO",
+          cash_balance: 1600,
+          invested_value: 0,
+          equity_value: 0,
+          total_nav: 1600,
+          unrealized_pnl: 0,
+          unrealized_pnl_pct: 0,
+          total_pnl: 0,
+          total_pnl_pct: 0,
+          total_friction_paid: 0,
+          positions_count: 0,
+          updated_at: "2026-12-24T10:00:00Z",
+        }),
+      });
+    });
+    await page.route("**/api/**/portfolio/positions*", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([]) });
+    });
+    await page.route("**/api/**/portfolio/rebalance*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          status: "OK",
+          account_id: "paper_alpha_2",
+          action_mode: "ACTIVE",
+          proposals: [],
+          candidate_buys: [],
+          sells: [],
+          total_estimated_friction: 0,
+          regime: "LOW_VOL_TREND",
+        }),
+      });
+    });
+    await page.route("**/api/**/orders*", async (route) => {
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "orders outage" }) });
+    });
+    await page.goto("/portfolio?tab=paper_alpha_2", { waitUntil: "domcontentloaded" });
+    await expect(page.getByText(/Partial portfolio telemetry failed to load \(1 endpoint unavailable\)/i)).toBeVisible({ timeout: 8000 });
+
+    // 2. /backtest: fail /backtest/presets
+    await page.route("**/api/v1/backtest/presets*", async (route) => {
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "presets outage" }) });
+    });
+    await page.goto("/backtest", { waitUntil: "domcontentloaded" });
+    await expect(page.getByText("Backend backtest presets unavailable; using local default parameters.")).toBeVisible({ timeout: 8000 });
+
+    // 3. /stocks/HAL: valid tearsheet, failed /forecast, failed watchlist POST -> rollback
+    await page.route("**/api/v1/stocks/HAL/tearsheet*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          symbol: "HAL",
+          company_name: "Hindustan Aeronautics Ltd",
+          isin: "INE066F01020",
+          sector: "Industrials",
+          industry: "Aerospace",
+          is_nifty50: true,
+          is_watchlist: false,
+          as_of_date: "2026-12-24",
+          latest_ohlcv: {
+            trading_date: "2026-12-24",
+            open: 4100,
+            high: 4150,
+            low: 4080,
+            close: 4125,
+            volume: 500000,
+            delivery_pct: 52.0,
+            turnover_cr: 206.25,
+          },
+          technicals: {
+            ret_1d: 0.012,
+            ret_1d_pct: 1.2,
+            ret_5d: 0.03,
+            ret_20d: 0.06,
+            sma_20: 4050,
+            sma_50: 3980,
+            sma_200: 3800,
+            dist_sma200_pct: 8.5,
+            price_above_sma200: true,
+            volatility_annualized: 0.24,
+            beta_60d_nifty: 1.05,
+            volume_ratio_20d: 1.1,
+            volume_zscore_50d: 0.4,
+            pct_from_52w_high: -4.2,
+          },
+          fundamentals: { roe_pct: 28.4, debt_to_equity: 0.01, ttm_pe: 34.2, opm_pct: 26.8 },
+          recent_disclosures: [],
+          quarterly_statements: [],
+          history: [
+            { time: "2026-12-23", open: 4060, high: 4100, low: 4050, close: 4075, volume: 420000 },
+            { time: "2026-12-24", open: 4100, high: 4150, low: 4080, close: 4125, volume: 500000 },
+          ],
+        }),
+      });
+    });
+    await page.route("**/api/v1/stocks/HAL/forecast*", async (route) => {
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "forecast outage" }) });
+    });
+    await page.route("**/api/v1/stocks/HAL/news*", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ articles: [] }) });
+    });
+    await page.route("**/api/v1/stocks/HAL/memo*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ symbol: "HAL", verdict: "HOLD_FAIRLY_VALUED", conviction_score: 62, thesis: "Steady." }),
+      });
+    });
+    await page.route("**/api/v1/watchlist*", async (route) => {
+      if (route.request().method() === "POST") {
+        await route.abort("failed");
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [] }) });
+    });
+
+    await page.goto("/stocks/HAL", { waitUntil: "domcontentloaded" });
+    await expect(page.getByText("Partial telemetry unavailable (forecast failed to load).")).toBeVisible({ timeout: 8000 });
+
+    const pinBtn = page.locator('button[title="Pin to Watchlist"]').first();
+    await expect(pinBtn).toBeVisible();
+    await pinBtn.click();
+    await expect(page.getByText(/Watchlist update (failed|rejected)/i)).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('button[title="Pin to Watchlist"]').first()).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
 });

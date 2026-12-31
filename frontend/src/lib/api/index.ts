@@ -539,6 +539,8 @@ export interface ScreenerResponse {
   is_stale?: boolean;
   coverage_note?: string | null;
   returned_count: number;
+  cache_source?: string;
+  cache_age_seconds?: number | null;
   results: ScreenerCandidate[];
 }
 

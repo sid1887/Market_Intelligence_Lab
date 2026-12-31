@@ -90,6 +90,7 @@ export default function BacktestPage() {
         setInitialCapital(cap);
       } catch (err) {
         console.warn("Could not fetch backtest presets:", err);
+        setError("Backend backtest presets unavailable; using local default parameters.");
       }
     }
     void initBacktest();

@@ -2482,12 +2482,17 @@ def get_stock_bundle(
         logger.warning(f"Bundle forecast generation non-fatal error for {sym}: {e}")
         forecast_data = {"error": str(e), "cones": None}
 
-    # 3. Investment Memo
+    # 3. Investment Memo (reuse 20D forecast when available to avoid duplicate GARCH/OU work)
     memo_data = None
     try:
         from src.explanation.decision_engine import InvestmentDecisionEngine
         engine = InvestmentDecisionEngine(db_mgr)
-        memo_data = engine.generate_memo(sym)
+        reusable_fc = (
+            forecast_data
+            if horizon_days == 20 and isinstance(forecast_data, dict) and forecast_data.get("projections")
+            else None
+        )
+        memo_data = engine.generate_memo(sym, precomputed_forecast=reusable_fc)
     except Exception as e:
         logger.warning(f"Bundle memo generation non-fatal error for {sym}: {e}")
         memo_data = {"error": str(e), "memo": "Investment memo generation pending sufficient history."}

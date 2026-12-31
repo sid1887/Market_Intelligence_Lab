@@ -78,9 +78,10 @@ class InvestmentDecisionEngine:
         self.forecaster = EconometricForecaster(self.db)
         self.feedback_evaluator = FeedbackEvaluator(self.db)
 
-    def generate_memo(self, symbol: str) -> Dict[str, Any]:
+    def generate_memo(self, symbol: str, precomputed_forecast: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Synthesizes all platform analytics into a structured one-page Investment Decision Memo.
+        Reuses `precomputed_forecast` when supplied to avoid redundant GARCH/OU recalculation.
         """
         sym = symbol.strip().upper()
 
@@ -171,7 +172,11 @@ class InvestmentDecisionEngine:
 
         # 3. Fetch Forecast Cone Summary (Read-Only: No audit ledger writes, P0-08, ADR-0011)
         try:
-            fc_res = self.forecaster.generate_forecast(sym, horizon_days=20, cutoff_date=as_of_date)
+            fc_res = (
+                precomputed_forecast
+                if isinstance(precomputed_forecast, dict) and precomputed_forecast.get("projections")
+                else self.forecaster.generate_forecast(sym, horizon_days=20, cutoff_date=as_of_date)
+            )
             projections = fc_res.get("projections", [])
             last_proj = projections[-1] if projections else {}
             exp_20d = safe_float(last_proj.get("expected"), 2) or current_price

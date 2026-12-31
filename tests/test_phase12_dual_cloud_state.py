@@ -3271,3 +3271,170 @@ def test_github_state_client_honors_render_env_var_fallback(monkeypatch):
     monkeypatch.setenv("MIL_STATE_GITHUB_TOKEN", "ghp_primary_override")
     client2 = GitHubRepoStateClient()
     assert client2.token == "ghp_primary_override"
+
+
+def test_resolve_screener_date_coverage_window_fallback_and_exists_semantics(tmp_path):
+    """
+    Verifies resolve_screener_date_coverage uses fast EXISTS + 90-day window while
+    falling back to unbounded scan if verified rows sit >90 days before an orphaned max date.
+    """
+    from src.quant.screener import resolve_screener_date_coverage
+
+    db = DatabaseManager(str(tmp_path / "cov_fallback.db"))
+    db.init_schema()
+    with db.write_transaction() as conn:
+        for i, sym in enumerate(["AAA", "BBB"]):
+            conn.execute(
+                "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, 'IT', 'Software', 'Tech', '2026-12-31T00:00:00Z', 1)",
+                (sym, f"INE000009{i:03d}", sym),
+            )
+            dt = "2025-01-10" if i == 0 else "2025-01-09"
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+                "VALUES (?, ?, 'EQ', 100, 105, 95, 102, 102, 10000, 'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)",
+                (sym, dt),
+            )
+            conn.execute(
+                "INSERT INTO quant_factors_daily (symbol, trading_date, sma_20, ret_1d, ret_20d, sessions_available, is_orphaned) "
+                "VALUES (?, ?, 100, 0.01, 0.02, 25, 0)",
+                (sym, dt),
+            )
+        # Orphaned row >90 days later so the 90-day window is empty and triggers fallback
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, sma_20, ret_1d, ret_20d, sessions_available, is_orphaned) "
+            "VALUES ('AAA', '2026-12-31', 100, 0.01, 0.02, 25, 1)"
+        )
+
+    with db.get_connection() as conn:
+        cov = resolve_screener_date_coverage(conn)
+    assert cov["latest_date"] == "2025-01-10"
+    assert cov["common_session_date"] == "2025-01-10"
+    assert cov["same_session_verified_count"] == 1
+    assert cov["latest_available_count"] == 2
+    assert cov["active_universe_count"] == 2
+
+
+def test_screener_cache_metadata_bundle_forecast_reuse_and_copilot_conformal_cones(tmp_path, monkeypatch):
+    """
+    1. /api/v1/screener exposes cache_source (LIVE_QUERY -> MEMORY_HIT) and cache_age_seconds.
+    2. /api/v1/stocks/HAL/bundle calls EconometricForecaster.generate_forecast only once when horizon_days=20.
+    3. MultiAgentDeliberationEngine._build_grounded_context populates conformal_cones with honest drift_flag.
+    """
+    from datetime import date, timedelta
+    import src.api.main as main_mod
+    import src.api.routes_market as rm_mod
+    import src.quant.conformal_cones as cc_mod
+    from src.api.utils import get_db_connection
+    from src.copilot.deliberation import MultiAgentDeliberationEngine
+    from src.quant.forecasting import EconometricForecaster
+
+    db_p = tmp_path / "bundle_conformal.db"
+    db = DatabaseManager(str(db_p))
+    db.init_schema()
+    dates = [(date(2026, 7, 1) + timedelta(days=i)).isoformat() for i in range(140)]
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+            "VALUES ('HAL', 'INE066F01020', 'HAL', 'Industrials', 'Aerospace', 'Industrials', '2026-12-31T00:00:00Z', 1)"
+        )
+        for i, td in enumerate(dates):
+            px = 4000.0 + i
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+                "VALUES ('HAL', ?, 'EQ', ?, ?, ?, ?, ?, 10000, 'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)",
+                (td, px, px + 10.0, px - 10.0, px, px),
+            )
+        conn.execute(
+            "INSERT INTO quant_factors_daily (symbol, trading_date, sma_20, sma_50, sma_200, rsi_14, ret_1d, ret_5d, ret_20d, vol_20d_annualized, sessions_available, is_orphaned) "
+            "VALUES ('HAL', ?, 4050, 4030, 4000, 60, 0.01, 0.02, 0.05, 0.22, 140, 0)",
+            (dates[-1],),
+        )
+
+    def _override_conn():
+        with db.get_connection() as conn:
+            yield conn
+
+    fc_calls = []
+    orig_fc = EconometricForecaster.generate_forecast
+
+    def _counted_fc(self, sym, horizon_days=20, cutoff_date=None):
+        fc_calls.append((sym, horizon_days))
+        return orig_fc(self, sym, horizon_days=horizon_days, cutoff_date=cutoff_date)
+
+    app.dependency_overrides[get_db_connection] = _override_conn
+    monkeypatch.setattr(main_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(rm_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(EconometricForecaster, "generate_forecast", _counted_fc)
+    main_mod.invalidate_screener_cache()
+    try:
+        client = TestClient(app)
+        s1 = client.get("/api/v1/screener?screen_mode=common_session&limit=50")
+        assert s1.status_code == 200
+        assert s1.json()["cache_source"] == "LIVE_QUERY"
+
+        s2 = client.get("/api/v1/screener?screen_mode=common_session&limit=50")
+        assert s2.status_code == 200
+        assert s2.headers.get("x-cache") == "HIT"
+
+        s3 = client.get("/api/v1/screener?screen_mode=common_session&offset=1&limit=50")
+        assert s3.status_code == 200
+        assert s3.headers.get("x-cache") == "HIT"
+        assert s3.json()["cache_source"] == "MEMORY_HIT"
+        assert s3.json()["cache_age_seconds"] is not None
+
+        b = client.get("/api/v1/stocks/HAL/bundle?horizon_days=20")
+        assert b.status_code == 200
+        assert len(fc_calls) == 1
+    finally:
+        app.dependency_overrides.pop(get_db_connection, None)
+        main_mod.invalidate_screener_cache()
+
+    # Copilot _build_grounded_context populates conformal_cones and propagates UNAVAILABLE_FALLBACK
+    monkeypatch.setattr(cc_mod, "_cached_conformal_state", None)
+    monkeypatch.setattr(cc_mod, "DEFAULT_CONFORMAL_PATH", tmp_path / "missing_conformal.json")
+    engine = MultiAgentDeliberationEngine(db)
+    ctx = engine._build_grounded_context(["HAL"])
+    assert ctx["conformal_cones"] is not None
+    assert ctx["conformal_cones"]["drift_flag"] == "UNAVAILABLE_FALLBACK"
+
+
+def test_tournament_endpoint_stale_rejected_candidate_keeps_deterministic_baseline_active(tmp_path, monkeypatch):
+    """
+    A 36-day-old REJECTED_BELOW_BASELINE tournament summary must report is_stale=True
+    without replacing the active Deterministic Baseline in /api/v1/models/tournament or /api/v1/health.
+    """
+    import json
+    from datetime import datetime, timedelta, timezone
+    import src.api.main as main_mod
+
+    stale_ts = (datetime.now(timezone.utc) - timedelta(days=36)).isoformat()
+    summary_p = tmp_path / "tournament_summary.json"
+    summary_p.write_text(
+        json.dumps({
+            "run_id": "run_stale_36d",
+            "created_at": stale_ts,
+            "horizon_days": 20,
+            "baseline": {"name": "Deterministic Baseline (Momentum+LowVol+PIT)", "mean_net_sharpe": 0.2923},
+            "champion": {"candidate_name": "OverfitMLCandidate", "promotion_status": "REJECTED_BELOW_BASELINE"},
+            "promotion_verdict": "REJECTED_BELOW_BASELINE",
+            "candidates": [],
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data" / "models").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "data" / "models" / "tournament_summary.json").write_text(summary_p.read_text(encoding="utf-8"), encoding="utf-8")
+
+    client = TestClient(app)
+    t_resp = client.get("/api/v1/models/tournament")
+    assert t_resp.status_code == 200
+    t_body = t_resp.json()
+    assert t_body["active_champion"] == "Deterministic Baseline (Momentum+LowVol+PIT)"
+    assert t_body["promotion_verdict"] == "REJECTED_BELOW_BASELINE"
+    assert t_body["is_stale"] is True
+    assert t_body["freshness_status"] == "STALE"
+    assert t_body["age_days"] >= 35

@@ -472,6 +472,27 @@ class MultiAgentDeliberationEngine:
         primary_sym = target_syms[0] if target_syms else "NIFTY 50"
         primary_data = stocks_data.get(primary_sym, {})
 
+        conformal_cones = None
+        try:
+            px_now = float(primary_data.get("latest_close", primary_data.get("current_price", 0.0)) or 0.0)
+            if px_now > 0:
+                from src.quant.conformal_cones import compute_conformal_price_cone
+                from src.quant.regime_hmm import load_regime_hmm_state
+
+                hmm_reg = load_regime_hmm_state().get("latest_regime", "HIGH_VOL_CHOP")
+                fc20 = primary_data.get("forecast_20d") or {}
+                exp_ret = float(fc20.get("expected_return_pct", 0.0) or 0.0) / 100.0
+                ann_vol = float((primary_data.get("technicals") or {}).get("volatility_annualized") or 0.25)
+                conformal_cones = compute_conformal_price_cone(
+                    current_price=px_now,
+                    expected_return=exp_ret,
+                    annual_vol=ann_vol,
+                    horizon_days=20,
+                    regime=hmm_reg,
+                )
+        except Exception:
+            conformal_cones = None
+
         return {
             "symbols": target_syms,
             "primary_symbol": primary_sym,
@@ -498,6 +519,7 @@ class MultiAgentDeliberationEngine:
             "fundamentals": primary_data.get("fundamentals", {}),
             "historical_drawdowns": primary_data.get("historical_drawdowns", {}),
             "forecast_20d": primary_data.get("forecast_20d", {}),
+            "conformal_cones": conformal_cones,
             "ml_forecast": primary_data.get("ml_forecast", {}),
             "recent_actions": self.bridge.get_nse_corporate_actions(primary_sym)[:3],
             "macro_environment": macro,

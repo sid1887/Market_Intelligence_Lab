@@ -230,6 +230,8 @@ function PortfolioContent() {
       if (ordRes.status === "fulfilled") setOrders(ordRes.value);
       if (propRes.status === "fulfilled") setProposal(propRes.value);
 
+      let failedCount = [sumRes, posRes, ordRes, propRes].filter((r) => r.status === "rejected").length;
+
       if (includeSystemTelemetry) {
         const [univRes, mlRes] = await Promise.allSettled([
           fetchUniverseStatus(),
@@ -238,6 +240,11 @@ function PortfolioContent() {
         if (loadSeqRef.current !== seq) return;
         if (univRes.status === "fulfilled") setUniverseStatus(univRes.value);
         if (mlRes.status === "fulfilled") setMLTelemetry(mlRes.value);
+        failedCount += [univRes, mlRes].filter((r) => r.status === "rejected").length;
+      }
+
+      if (failedCount > 0) {
+        setError(`Partial portfolio telemetry failed to load (${failedCount} endpoint${failedCount === 1 ? "" : "s"} unavailable). Displayed values may be incomplete.`);
       }
     } catch (err) {
       if (loadSeqRef.current !== seq) return;

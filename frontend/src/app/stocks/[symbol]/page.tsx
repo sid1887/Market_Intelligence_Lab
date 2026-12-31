@@ -173,6 +173,7 @@ export default function StockTearsheetPage() {
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [secondaryWarning, setSecondaryWarning] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<string>("tearsheet-overview");
   const [isBookmarked, setIsBookmarked] = useState<boolean>(Boolean(data?.is_watchlist));
 
@@ -186,9 +187,15 @@ export default function StockTearsheetPage() {
     if (!symbol) return;
     const nextState = !isBookmarked;
     setIsBookmarked(nextState);
-    const res = await toggleWatchlist(symbol, nextState);
-    if (!res.success) {
+    try {
+      const res = await toggleWatchlist(symbol, nextState);
+      if (!res.success) {
+        setIsBookmarked(!nextState);
+        setSecondaryWarning("Watchlist update rejected by backend.");
+      }
+    } catch {
       setIsBookmarked(!nextState);
+      setSecondaryWarning("Watchlist update failed; reverted local state.");
     }
   };
 
@@ -365,6 +372,16 @@ export default function StockTearsheetPage() {
       if (mRes.status === "fulfilled" && mRes.value) {
         setMemo(mRes.value);
       }
+
+      const failedPanels: string[] = [];
+      if (fRes.status === "rejected") failedPanels.push("forecast");
+      if (nRes.status === "rejected") failedPanels.push("news");
+      if (mRes.status === "rejected") failedPanels.push("memo");
+      setSecondaryWarning(
+        failedPanels.length > 0
+          ? `Partial telemetry unavailable (${failedPanels.join(", ")} failed to load).`
+          : null
+      );
 
       setIngestion({ isIngesting: false, progressPct: 100, step: "READY", detail: "Ready" });
       setNotFound(false);
@@ -716,6 +733,14 @@ export default function StockTearsheetPage() {
             </button>
           ))}
         </div>
+
+        {/* Partial Secondary Failure Banner */}
+        {secondaryWarning && (
+          <div className="px-3.5 py-2 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs font-mono flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{secondaryWarning}</span>
+          </div>
+        )}
 
         {/* Hero Header Card */}
         <div

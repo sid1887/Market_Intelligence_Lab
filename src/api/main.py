@@ -768,6 +768,8 @@ def _build_screener_payload(
     offset: int,
     limit: int,
     cached: bool,
+    cache_source: str = "LIVE_QUERY",
+    cache_age_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Builds a uniform /screener response envelope across cached, paginated, filtered, and empty paths."""
     coverage_note = cov.get("coverage_note")
@@ -797,6 +799,8 @@ def _build_screener_payload(
         "results": items,
         "items": items,
         "cached": cached,
+        "cache_source": cache_source,
+        "cache_age_seconds": cache_age_seconds,
     }
 
 
@@ -862,6 +866,11 @@ def get_screener(
                     return Response(content=gzip.decompress(_screener_cached_gzip), media_type="application/json", headers=extra_headers)
 
             sliced_items = cached_items[offset: offset + limit]
+            cache_age = (
+                round(max(0.0, time.monotonic() - _screener_cache_time), 3)
+                if _screener_cache_time is not None
+                else None
+            )
             payload = _build_screener_payload(
                 latest_date=cached_date,
                 screen_mode="common_session",
@@ -871,6 +880,8 @@ def get_screener(
                 offset=offset,
                 limit=limit,
                 cached=True,
+                cache_source="MEMORY_STALE" if stale else "MEMORY_HIT",
+                cache_age_seconds=cache_age,
             )
             chunk_bytes = json.dumps(payload).encode("utf-8")
             if accepts_gzip:
@@ -959,7 +970,9 @@ def get_screener(
 
                 df = None
                 df_clean = None
+                build_source = "MATERIALIZED_VIEW"
                 if results is None:
+                    build_source = "LIVE_QUERY"
                     screener = FactorScreener(db)
                     df = screener.screen(
                         trading_date=latest_date,
@@ -981,6 +994,8 @@ def get_screener(
                     offset=0,
                     limit=len(results),
                     cached=True,
+                    cache_source=build_source,
+                    cache_age_seconds=0.0,
                 )
                 raw_bytes = json.dumps(payload).encode("utf-8")
                 raw_gzip = gzip.compress(raw_bytes, compresslevel=6)
@@ -994,6 +1009,8 @@ def get_screener(
                     offset=0,
                     limit=1000,
                     cached=True,
+                    cache_source=build_source,
+                    cache_age_seconds=0.0,
                 )).encode("utf-8")
                 raw_1000_gzip = gzip.compress(raw_1000_bytes, compresslevel=6)
 
