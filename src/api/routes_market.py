@@ -53,6 +53,11 @@ _backfill_lock = threading.Lock()
 _backfill_inflight: set[str] = set()
 
 
+from contextvars import ContextVar
+
+_backfill_db_path_ctx: ContextVar[Optional[str]] = ContextVar("backfill_db_path", default=None)
+
+
 def _resolve_conn_db_path(conn: Optional[sqlite3.Connection]) -> Optional[str]:
     """
     Extracts the SQLite file path from an active connection so background writes stay isolated.
@@ -74,9 +79,11 @@ def _resolve_conn_db_path(conn: Optional[sqlite3.Connection]) -> Optional[str]:
 def _run_sparse_history_backfill(sym: str, db_path: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
     """Executes sparse history backfill and always clears inflight tracking."""
     norm_sym = sym.upper().strip()
+    ctx_token = _backfill_db_path_ctx.set(db_path)
     try:
-        return sync_yfinance_history_for_symbol(norm_sym, db_path=db_path)
+        return sync_yfinance_history_for_symbol(norm_sym)
     finally:
+        _backfill_db_path_ctx.reset(ctx_token)
         with _backfill_lock:
             _backfill_inflight.discard(norm_sym)
 
@@ -115,9 +122,10 @@ def sync_yfinance_history_for_symbol(sym: str, db_path: Optional[str] = None) ->
     Returns the list of candlestick dicts in memory even if SQLite write locks or fails.
     """
     sym = sym.upper().strip()
-    if db_path is not None and (db_path == "" or db_path == ":memory:"):
+    effective_db_path = db_path if db_path is not None else _backfill_db_path_ctx.get()
+    if effective_db_path is not None and (effective_db_path == "" or effective_db_path == ":memory:"):
         return None
-    target_db_path = db_path or DATABASE_PATH
+    target_db_path = effective_db_path or DATABASE_PATH
     try:
         import yfinance as yf
         from src.data.price_policy import upsert_ohlcv_records
