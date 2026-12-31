@@ -54,18 +54,21 @@ _backfill_inflight: set[str] = set()
 
 
 def _resolve_conn_db_path(conn: Optional[sqlite3.Connection]) -> Optional[str]:
-    """Extracts the SQLite file path from an active connection so background writes stay isolated."""
+    """
+    Extracts the SQLite file path from an active connection so background writes stay isolated.
+    Returns "" (empty string) for in-memory/pathless connections so callers never fall back to DATABASE_PATH.
+    """
     if conn is None:
         return None
     try:
         for row in conn.execute("PRAGMA database_list").fetchall():
             name = row[1] if len(row) > 1 else ""
             path = row[2] if len(row) > 2 else ""
-            if name == "main" and path:
-                return str(path)
+            if name == "main":
+                return str(path) if path else ""
     except Exception:
-        pass
-    return None
+        return ""
+    return ""
 
 
 def _run_sparse_history_backfill(sym: str, db_path: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
@@ -86,7 +89,11 @@ def _schedule_sparse_history_backfill(
 ) -> bool:
     """Schedules background yfinance history backfill at most once concurrently per symbol."""
     sym = symbol.upper().strip()
-    target_db_path = db_path or _resolve_conn_db_path(conn)
+    target_db_path = db_path if db_path is not None else _resolve_conn_db_path(conn)
+    if target_db_path is not None and (target_db_path == "" or target_db_path == ":memory:"):
+        # In-memory / pathless injected DB connection: disable background backfill rather
+        # than silently falling back to the canonical repository DATABASE_PATH.
+        return False
     with _backfill_lock:
         if sym in _backfill_inflight:
             return False
@@ -108,6 +115,8 @@ def sync_yfinance_history_for_symbol(sym: str, db_path: Optional[str] = None) ->
     Returns the list of candlestick dicts in memory even if SQLite write locks or fails.
     """
     sym = sym.upper().strip()
+    if db_path is not None and (db_path == "" or db_path == ":memory:"):
+        return None
     target_db_path = db_path or DATABASE_PATH
     try:
         import yfinance as yf

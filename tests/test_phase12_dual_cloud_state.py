@@ -3574,3 +3574,56 @@ def test_quarterly_financials_source_unit_contract_preserves_crores_and_scales_l
     assert rows["2026-09-30"]["source_url"] is None
     assert rows["2026-06-30"]["revenue"] == pytest.approx(5515.17)
     assert rows["2026-06-30"]["source_url"] == "yfinance_quarterly_cr_normalized"
+
+
+def test_in_memory_injected_connection_disables_background_backfill_without_touching_canonical_db(tmp_path, monkeypatch):
+    """
+    When get_db_connection yields an in-memory or pathless SQLite connection,
+    sparse-history background backfill must be disabled (never silently falling back
+    to data/market_lab.db).
+    """
+    import sqlite3
+    import src.api.routes_market as rm_mod
+    from src.api.utils import get_db_connection
+
+    tmpl_db = DatabaseManager(str(tmp_path / "schema_tmpl.db"))
+    tmpl_db.init_schema()
+    mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
+    mem_conn.row_factory = sqlite3.Row
+    with tmpl_db.get_connection() as src_conn:
+        src_conn.backup(mem_conn)
+    mem_conn.execute(
+        "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+        "VALUES ('HAL', 'INE066F01020', 'HAL', 'Industrials', 'Aerospace', 'Industrials', '2026-12-31T00:00:00Z', 1)"
+    )
+    mem_conn.execute(
+        "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+        "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+        "VALUES ('HAL', '2026-12-31', 'EQ', 4100, 4150, 4080, 4125, 4125, 500000, "
+        "'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)"
+    )
+    mem_conn.commit()
+
+    calls = []
+    monkeypatch.setattr(rm_mod, "sync_yfinance_history_for_symbol", lambda sym, db_path=None: calls.append((sym, db_path)))
+
+    def _override_mem():
+        yield mem_conn
+
+    app.dependency_overrides[get_db_connection] = _override_mem
+    try:
+        client = TestClient(app)
+        t_resp = client.get("/api/v1/stocks/HAL/tearsheet")
+        assert t_resp.status_code == 200
+        h_resp = client.get("/api/v1/stocks/HAL/history")
+        assert h_resp.status_code == 200
+        assert calls == []
+    finally:
+        app.dependency_overrides.pop(get_db_connection, None)
+        mem_conn.close()
+
+    # Also verify direct sync_yfinance_history_for_symbol("", ":memory:") fails closed without DB writes
+    monkeypatch.undo()
+    assert rm_mod._resolve_conn_db_path(sqlite3.connect(":memory:")) == ""
+    assert rm_mod.sync_yfinance_history_for_symbol("HAL", db_path="") is None
+    assert rm_mod.sync_yfinance_history_for_symbol("HAL", db_path=":memory:") is None
