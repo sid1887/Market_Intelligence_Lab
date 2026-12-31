@@ -72,3 +72,7 @@ data/secure/*.enc
 # Local environment secrets & 15Y local archive
 .env
 data/archive/*.milz
+
+# Local editor state and generated Playwright results
+.vscode/
+frontend/test-results/
