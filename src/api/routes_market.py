@@ -53,25 +53,46 @@ _backfill_lock = threading.Lock()
 _backfill_inflight: set[str] = set()
 
 
-def _run_sparse_history_backfill(sym: str) -> Optional[List[Dict[str, Any]]]:
+def _resolve_conn_db_path(conn: Optional[sqlite3.Connection]) -> Optional[str]:
+    """Extracts the SQLite file path from an active connection so background writes stay isolated."""
+    if conn is None:
+        return None
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            name = row[1] if len(row) > 1 else ""
+            path = row[2] if len(row) > 2 else ""
+            if name == "main" and path:
+                return str(path)
+    except Exception:
+        pass
+    return None
+
+
+def _run_sparse_history_backfill(sym: str, db_path: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
     """Executes sparse history backfill and always clears inflight tracking."""
     norm_sym = sym.upper().strip()
     try:
-        return sync_yfinance_history_for_symbol(norm_sym)
+        return sync_yfinance_history_for_symbol(norm_sym, db_path=db_path)
     finally:
         with _backfill_lock:
             _backfill_inflight.discard(norm_sym)
 
 
-def _schedule_sparse_history_backfill(background_tasks: BackgroundTasks, symbol: str) -> bool:
+def _schedule_sparse_history_backfill(
+    background_tasks: BackgroundTasks,
+    symbol: str,
+    conn: Optional[sqlite3.Connection] = None,
+    db_path: Optional[str] = None,
+) -> bool:
     """Schedules background yfinance history backfill at most once concurrently per symbol."""
     sym = symbol.upper().strip()
+    target_db_path = db_path or _resolve_conn_db_path(conn)
     with _backfill_lock:
         if sym in _backfill_inflight:
             return False
         _backfill_inflight.add(sym)
     try:
-        background_tasks.add_task(_run_sparse_history_backfill, sym)
+        background_tasks.add_task(_run_sparse_history_backfill, sym, target_db_path)
     except Exception:
         with _backfill_lock:
             _backfill_inflight.discard(sym)
@@ -79,14 +100,15 @@ def _schedule_sparse_history_backfill(background_tasks: BackgroundTasks, symbol:
     return True
 
 
-def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]:
+def sync_yfinance_history_for_symbol(sym: str, db_path: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
     """
     On-demand helper to fetch 5y daily bars via yfinance (live provisional backfill).
-    Uses DatabaseManager(DATABASE_PATH).write_transaction() to serialize writes safely.
+    Uses DatabaseManager(db_path or DATABASE_PATH).write_transaction() to serialize writes safely.
     Immediately updates ohlcv_daily and quant_factors_daily (ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200).
     Returns the list of candlestick dicts in memory even if SQLite write locks or fails.
     """
     sym = sym.upper().strip()
+    target_db_path = db_path or DATABASE_PATH
     try:
         import yfinance as yf
         from src.data.price_policy import upsert_ohlcv_records
@@ -147,7 +169,7 @@ def sync_yfinance_history_for_symbol(sym: str) -> Optional[List[Dict[str, Any]]]
         latest_date = df.index[-1].strftime("%Y-%m-%d")
 
         try:
-            with DatabaseManager(DATABASE_PATH).write_transaction() as write_conn:
+            with DatabaseManager(target_db_path).write_transaction() as write_conn:
                 upsert_ohlcv_records(write_conn, insert_rows, default_source="YFINANCE_DYNAMIC_BACKFILL", auto_adjust=False)
 
                 write_conn.execute("""
@@ -573,7 +595,7 @@ def get_stock_tearsheet(
 
     # If history is sparse (0 < bars < 60), schedule deduplicated non-blocking background yfinance backfill
     if 0 < ohlcv_count < 60:
-        _schedule_sparse_history_backfill(background_tasks, sym)
+        _schedule_sparse_history_backfill(background_tasks, sym, conn=conn)
 
     # Fallback to factors_daily if quant_factors_daily is missing
     if not factors_row:
@@ -1292,7 +1314,7 @@ def get_stock_history(
             )
             should_backfill = cur.fetchone()[0] < 60
         if should_backfill:
-            _schedule_sparse_history_backfill(background_tasks, sym)
+            _schedule_sparse_history_backfill(background_tasks, sym, conn=conn)
 
     history = [
         {
