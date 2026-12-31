@@ -136,7 +136,7 @@ export default function IngestionProgressBanner({
 
             {currentJob.records_total !== undefined && currentJob.records_total > 0 && (
               <span className="text-slate-400 text-[11px] tabular-nums">
-                {currentJob.records_processed ?? 0} / {currentJob.records_total} bars
+                {currentJob.records_processed ?? 0} / {currentJob.records_total} symbols
               </span>
             )}
 

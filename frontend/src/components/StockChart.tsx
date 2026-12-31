@@ -23,6 +23,8 @@ export interface CandleData {
   low: number;
   close: number;
   volume: number;
+  provenance_class?: string;
+  is_synthetic?: boolean | number;
 }
 
 export interface ProjectionStep {
@@ -513,6 +515,11 @@ export default function StockChart({
   const isUp = latest ? latest.close >= latest.open : true;
   const changeVal = latest ? latest.close - latest.open : 0;
   const changePct = latest && latest.open > 0 ? (changeVal / latest.open) * 100 : 0;
+  const provenanceAnnotatedCount = data ? data.filter((d) => Boolean(d.provenance_class)).length : 0;
+  const vendorBarCount = data
+    ? data.filter((d) => d.provenance_class && d.provenance_class !== "EXCHANGE_OFFICIAL").length
+    : 0;
+  const officialBarCount = provenanceAnnotatedCount - vendorBarCount;
 
   return (
     <motion.div
@@ -526,11 +533,35 @@ export default function StockChart({
         {/* Left: Telemetry Readout */}
         <div>
           {!compact && (
-            <div className="flex items-center space-x-2.5 mb-1">
+            <div className="flex flex-wrap items-center gap-2 mb-1">
               <h2 className="text-base font-bold text-slate-100 font-mono tracking-tight">{symbol} Price Action</h2>
               <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300 font-mono">
                 NSE Cash (EQ)
               </span>
+              {provenanceAnnotatedCount > 0 && vendorBarCount === provenanceAnnotatedCount && (
+                <span
+                  title="All displayed bars are VENDOR_OBSERVED provisional history, not EXCHANGE_OFFICIAL"
+                  className="text-[10px] px-2 py-0.5 rounded-full bg-amber-950/70 border border-amber-500/40 text-amber-300 font-mono font-semibold"
+                >
+                  Vendor Observed (Provisional)
+                </span>
+              )}
+              {provenanceAnnotatedCount > 0 && vendorBarCount > 0 && vendorBarCount < provenanceAnnotatedCount && (
+                <span
+                  title={`${officialBarCount} EXCHANGE_OFFICIAL + ${vendorBarCount} VENDOR_OBSERVED bars`}
+                  className="text-[10px] px-2 py-0.5 rounded-full bg-amber-950/50 border border-amber-600/30 text-amber-200 font-mono"
+                >
+                  {officialBarCount} Official · {vendorBarCount} Vendor
+                </span>
+              )}
+              {provenanceAnnotatedCount > 0 && vendorBarCount === 0 && (
+                <span
+                  title="All displayed bars are EXCHANGE_OFFICIAL"
+                  className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-950/60 border border-emerald-700/40 text-emerald-300 font-mono"
+                >
+                  Exchange Official
+                </span>
+              )}
               {data && data.length > 0 && (
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-950/60 border border-cyan-800/40 text-cyan-300 font-mono">
                   {data.length.toLocaleString()} Bars ({(data.length / 252).toFixed(1)}Y)
