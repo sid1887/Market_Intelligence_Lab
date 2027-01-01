@@ -2,13 +2,18 @@
 
 import React, { useState } from "react";
 import { motion } from "framer-motion";
-import { BarChart3, TrendingUp, TrendingDown, ShieldCheck, FileText } from "lucide-react";
+import { BarChart3, TrendingUp, TrendingDown, ShieldCheck, FileText, AlertTriangle } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export interface QuarterlyStatement {
   period_end_date: string;
   filing_date?: string;
   is_audited?: boolean;
+  source_url?: string | null;
+  filing_source?: string;
+  filing_source_kind?: string;
+  statement_status?: "COMPLETE" | "PARTIAL_FIELDS" | "CORRUPTED_OR_MISSING_PNL" | "NO_PNL_DATA" | string;
+  field_statuses?: Record<string, "REPORTED" | "FIELD_UNAVAILABLE" | "CORRUPTED_OR_UNAVAILABLE" | string>;
   revenue: number | null;
   ebitda: number | null;
   net_profit: number | null;
@@ -20,12 +25,24 @@ export interface QuarterlyStatement {
   observed_timestamp?: string;
 }
 
+export interface QuarterlyStatus {
+  status: "AVAILABLE" | "AVAILABLE_PARTIAL" | "PARTIAL_CORRUPTED" | "QUEUED" | "NOT_INGESTED" | "NOT_IN_UNIVERSE" | string;
+  symbol_in_universe?: boolean;
+  rows_count?: number;
+  latest_period?: string | null;
+  latest_source?: string | null;
+  active_job_id?: string | null;
+  active_job_status?: string | null;
+  message?: string;
+}
+
 interface QuarterlyFinancialsCardProps {
   symbol: string;
   statements?: QuarterlyStatement[];
+  quarterlyStatus?: QuarterlyStatus | null;
 }
 
-export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFinancialsCardProps) {
+export function QuarterlyFinancialsCard({ symbol, statements = [], quarterlyStatus }: QuarterlyFinancialsCardProps) {
   const [activeMetric, setActiveMetric] = useState<"revenue" | "net_profit" | "ebitda">("revenue");
 
   // Sort chronological for charts (oldest -> newest)
@@ -34,27 +51,44 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
   const recentFirst = [...statements].sort((a, b) => (a.period_end_date < b.period_end_date ? 1 : -1));
 
   if (!statements || statements.length === 0) {
+    const isActuallyQueued = quarterlyStatus?.status === "QUEUED" && Boolean(quarterlyStatus?.active_job_id);
+    const isUnknownSymbol = quarterlyStatus?.status === "NOT_IN_UNIVERSE";
+    const heading = isActuallyQueued
+      ? "Quarterly Filings Hydration Active"
+      : isUnknownSymbol
+      ? "Symbol Not in Active Equity Universe"
+      : "Quarterly Filings Not Ingested";
+    const bodyText =
+      quarterlyStatus?.message ||
+      (isActuallyQueued
+        ? `Quarterly statement job ${quarterlyStatus?.active_job_id} is ${quarterlyStatus?.active_job_status || "QUEUED"} for ${symbol}.`
+        : isUnknownSymbol
+        ? `${symbol} is not in securities_master; no quarterly filings are stored or queued.`
+        : `Discrete quarterly financial statements for ${symbol} have not yet been ingested from exchange archives. No automated hydration job is currently queued.`);
     return (
       <div className="bg-[#080c14] border border-white/[0.08] rounded-2xl p-6 text-center space-y-3">
         <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-400 flex items-center justify-center mx-auto">
           <FileText className="w-5 h-5" />
         </div>
-        <h3 className="text-sm font-mono font-bold text-slate-200">
-          Quarterly Filings Pending Ingestion
-        </h3>
-        <p className="text-xs font-mono text-slate-400 max-w-md mx-auto">
-          Discrete quarterly financial statements (revenue, EBITDA, net profit) for {symbol} are queued for automated pipeline hydration from exchange archives.
-        </p>
+        <h3 className="text-sm font-mono font-bold text-slate-200">{heading}</h3>
+        <p className="text-xs font-mono text-slate-400 max-w-md mx-auto">{bodyText}</p>
+        {isActuallyQueued && quarterlyStatus?.active_job_id && (
+          <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-cyan-950/60 border border-cyan-500/30 text-[11px] font-mono text-cyan-300">
+            Job ID: {quarterlyStatus.active_job_id} ({quarterlyStatus.active_job_status || "QUEUED"})
+          </div>
+        )}
       </div>
     );
   }
 
-  // Calculate highest and lowest values for relative bar heights and zero-variance check
-  const metricValues = chronological.map((s) => s[activeMetric] ?? 0);
-  const minMetricVal = metricValues.length > 0 ? Math.min(...metricValues) : 0;
-  const maxMetricVal = metricValues.length > 0 ? Math.max(...metricValues) : 0;
-  const isZeroVariancePositive = metricValues.length > 0 && maxMetricVal === minMetricVal && maxMetricVal > 0;
-  const safeMaxVal = Math.max(...chronological.map((s) => Math.abs(s[activeMetric] || 0)), 1);
+  // Calculate highest and lowest values across available numeric entries only
+  const numericVals = chronological
+    .map((s) => s[activeMetric])
+    .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
+  const minMetricVal = numericVals.length > 0 ? Math.min(...numericVals) : 0;
+  const maxMetricVal = numericVals.length > 0 ? Math.max(...numericVals) : 0;
+  const isZeroVariancePositive = numericVals.length > 0 && maxMetricVal === minMetricVal && maxMetricVal > 0;
+  const safeMaxVal = Math.max(...numericVals.map((v) => Math.abs(v)), 1);
 
   const formatPeriod = (dt: string) => {
     try {
@@ -67,8 +101,10 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
     }
   };
 
-  const formatCr = (val: number | null | undefined) => {
-    if (val === null || val === undefined) return "—";
+  const formatCr = (val: number | null | undefined, status?: string) => {
+    if (val === null || val === undefined) {
+      return status === "CORRUPTED_OR_UNAVAILABLE" ? "Unavailable*" : "—";
+    }
     return `₹${val.toLocaleString("en-IN", { maximumFractionDigits: 1 })} Cr`;
   };
 
@@ -105,7 +141,7 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
               </span>
             </h3>
             <p className="text-[11px] text-slate-400 font-mono">
-              Reported Revenue, EBITDA, Net Profit &amp; Operating Margins (SEBI Discrete Filings)
+              Source: {latestQ?.filing_source || "Warehouse Statements"} · Period: {latestQ?.period_end_date || "—"}
             </p>
           </div>
         </div>
@@ -135,12 +171,23 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
         </div>
       </div>
 
+      {/* Data quality notice when missing or corrupted P&L fields exist */}
+      {statements.some((s) => s.statement_status && s.statement_status !== "COMPLETE") && (
+        <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-[11px] font-mono text-amber-200">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            {quarterlyStatus?.message ||
+              "Some quarterly line items are unavailable or corrupted in the underlying import and are rendered as — instead of ₹0 Cr."}
+          </span>
+        </div>
+      )}
+
       {/* KPI Highlights Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div className="bg-[#050810]/70 p-3 rounded-xl border border-white/[0.06]">
           <span className="text-[10px] font-mono uppercase text-slate-400 block">Latest Revenue</span>
           <span className="text-sm sm:text-base font-bold text-slate-100 font-mono tabular-nums block mt-0.5">
-            {formatCr(latestQ?.revenue)}
+            {formatCr(latestQ?.revenue, latestQ?.field_statuses?.revenue)}
           </span>
           {qoqRevGrowth !== null && (
             <span
@@ -161,10 +208,14 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
           <span
             className={cn(
               "text-sm sm:text-base font-bold font-mono tabular-nums block mt-0.5",
-              (latestQ?.net_profit || 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+              latestQ?.net_profit === null || latestQ?.net_profit === undefined
+                ? "text-amber-300"
+                : latestQ.net_profit >= 0
+                ? "text-emerald-400"
+                : "text-rose-400"
             )}
           >
-            {formatCr(latestQ?.net_profit)}
+            {formatCr(latestQ?.net_profit, latestQ?.field_statuses?.net_profit)}
           </span>
           {latestNetMargin !== null && (
             <span className="text-[10px] font-mono text-slate-400 block mt-0.5">
@@ -176,18 +227,20 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
         <div className="bg-[#050810]/70 p-3 rounded-xl border border-white/[0.06]">
           <span className="text-[10px] font-mono uppercase text-slate-400 block">Latest EBITDA</span>
           <span className="text-sm sm:text-base font-bold text-slate-100 font-mono tabular-nums block mt-0.5">
-            {formatCr(latestQ?.ebitda)}
+            {formatCr(latestQ?.ebitda, latestQ?.field_statuses?.ebitda)}
           </span>
-          <span className="text-[10px] font-mono text-cyan-400 block mt-0.5">Core Operating Profit</span>
+          <span className="text-[10px] font-mono text-cyan-400 block mt-0.5">
+            {latestQ?.ebitda === null || latestQ?.ebitda === undefined ? "Not reported / unavailable" : "Core Operating Profit"}
+          </span>
         </div>
 
         <div className="bg-[#050810]/70 p-3 rounded-xl border border-white/[0.06]">
           <span className="text-[10px] font-mono uppercase text-slate-400 block">Assurance Status</span>
           <span className="text-xs font-bold text-slate-200 font-mono flex items-center gap-1.5 mt-1">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            {latestQ?.is_audited ? "Audited Official" : "SEBI Reviewed"}
+            {latestQ?.is_audited ? "Audited Official" : "Unaudited / Imported"}
           </span>
-          <span className="text-[10px] font-mono text-slate-500 block mt-0.5">
+          <span className="text-[10px] font-mono text-slate-500 block mt-0.5 truncate" title={latestQ?.filing_source}>
             Period: {latestQ?.period_end_date}
           </span>
         </div>
@@ -203,8 +256,11 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
         <div className="grid grid-cols-4 sm:grid-cols-8 gap-2 pt-2 items-end h-36">
           {chronological.map((s, idx) => {
             const rawVal = s[activeMetric];
+            const isMissing = rawVal === null || rawVal === undefined;
             const val = rawVal ?? 0;
-            const heightPct = isZeroVariancePositive
+            const heightPct = isMissing
+              ? 4
+              : isZeroVariancePositive
               ? 65
               : Math.max(8, Math.round((Math.abs(val) / safeMaxVal) * 100));
             const isPos = val >= 0;
@@ -212,8 +268,8 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
             return (
               <div key={s.period_end_date || idx} className="flex flex-col items-center h-full justify-end group">
                 {/* Value label: visible above every bar */}
-                <span className="text-[9px] font-mono text-slate-300 font-medium mb-1 tabular-nums whitespace-nowrap">
-                  {rawVal !== null && rawVal !== undefined ? `₹${val.toFixed(0)}Cr` : "—"}
+                <span className={cn("text-[9px] font-mono font-medium mb-1 tabular-nums whitespace-nowrap", isMissing ? "text-amber-300/80" : "text-slate-300")}>
+                  {!isMissing ? `₹${val.toFixed(0)}Cr` : "—"}
                 </span>
 
                 {/* Animated bar inside fixed-height track */}
@@ -224,7 +280,9 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
                     transition={{ duration: 0.45, delay: idx * 0.04 }}
                     className={cn(
                       "w-full rounded-t-md transition-colors",
-                      activeMetric === "revenue"
+                      isMissing
+                        ? "bg-slate-700/50"
+                        : activeMetric === "revenue"
                         ? "bg-gradient-to-t from-cyan-600/50 to-cyan-400 group-hover:to-cyan-300"
                         : isPos
                         ? "bg-gradient-to-t from-emerald-600/50 to-emerald-400 group-hover:to-emerald-300"
@@ -276,24 +334,28 @@ export function QuarterlyFinancialsCard({ symbol, statements = [] }: QuarterlyFi
                     {s.period_end_date}
                   </td>
                   <td className="py-2 px-3 text-right text-slate-100 tabular-nums">
-                    {formatCr(s.revenue)}
+                    {formatCr(s.revenue, s.field_statuses?.revenue)}
                   </td>
                   <td className="py-2 px-3 text-right text-slate-300 tabular-nums">
-                    {formatCr(s.ebitda)}
+                    {formatCr(s.ebitda, s.field_statuses?.ebitda)}
                   </td>
                   <td
                     className={cn(
                       "py-2 px-3 text-right font-semibold tabular-nums",
-                      (s.net_profit || 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+                      s.net_profit === null || s.net_profit === undefined
+                        ? "text-amber-300"
+                        : s.net_profit >= 0
+                        ? "text-emerald-400"
+                        : "text-rose-400"
                     )}
                   >
-                    {formatCr(s.net_profit)}
+                    {formatCr(s.net_profit, s.field_statuses?.net_profit)}
                   </td>
                   <td className="py-2 px-3 text-right text-slate-300 tabular-nums">
                     {margin !== null ? `${margin.toFixed(1)}%` : "—"}
                   </td>
                   <td className="py-2 px-3 text-right text-cyan-300 tabular-nums">
-                    {s.eps !== null && s.eps !== undefined && s.eps > 0 ? `₹${s.eps.toFixed(2)}` : "—"}
+                    {s.eps !== null && s.eps !== undefined ? `₹${s.eps.toFixed(2)}` : "—"}
                   </td>
                   <td className="py-2 px-3 text-center">
                     <span

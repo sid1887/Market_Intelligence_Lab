@@ -20,7 +20,7 @@ const StockChart = dynamic(withRetry(() => import("@/components/StockChart")), {
 
 import InvestmentMemoCard, { InvestmentMemo } from "@/components/InvestmentMemoCard";
 import type { Disclosure } from "@/components/UnifiedIntelligenceHub";
-import type { QuarterlyStatement } from "@/components/QuarterlyFinancialsCard";
+import type { QuarterlyStatement, QuarterlyStatus } from "@/components/QuarterlyFinancialsCard";
 const UnifiedIntelligenceHub = dynamic(() => import("@/components/UnifiedIntelligenceHub"), { ssr: false });
 const QuarterlyFinancialsCard = dynamic(() => import("@/components/QuarterlyFinancialsCard"), { ssr: false });
 const StockQuantilesAndShapPanel = dynamic(() => import("@/components/StockQuantilesAndShapPanel"), { ssr: false });
@@ -157,6 +157,7 @@ interface TearsheetData {
   catalyst?: unknown;
   recent_disclosures: Disclosure[];
   quarterly_statements?: QuarterlyStatement[];
+  quarterly_status?: QuarterlyStatus | null;
   history: CandleData[];
 }
 
@@ -1463,6 +1464,7 @@ export default function StockTearsheetPage() {
           <QuarterlyFinancialsCard
             symbol={data.symbol}
             statements={data.quarterly_statements}
+            quarterlyStatus={data.quarterly_status}
           />
         </section>
 

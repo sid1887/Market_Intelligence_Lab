@@ -61,6 +61,18 @@ interface DataReadinessReport {
   missing_factor_count: number;
   tri_rows: number;
   latest_tri_date?: string | null;
+  active_universe_count?: number;
+  common_verified_session_date?: string | null;
+  common_verified_session_symbols?: number;
+  quarterly_covered_symbols?: number;
+  quarterly_missing_symbols?: number;
+  quarterly_anomalies?: {
+    rev_zero_eps_nonzero?: number;
+    ebitda_zero_with_revenue?: number;
+    net_profit_zero_with_revenue?: number;
+    all_pnl_zero?: number;
+    null_pnl_rows?: number;
+  };
 }
 
 export default function SystemLogsDrawer() {
@@ -669,6 +681,22 @@ export default function SystemLogsDrawer() {
                           {dataReadiness.missing_factor_count.toLocaleString()}
                         </span>
                       </div>
+                      {typeof dataReadiness.quarterly_covered_symbols === "number" && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">Quarterly Filings Covered:</span>
+                          <span className={dataReadiness.quarterly_missing_symbols ? "text-amber-300 font-semibold" : "text-emerald-300 font-semibold"}>
+                            {dataReadiness.quarterly_covered_symbols.toLocaleString()} / {(dataReadiness.active_universe_count ?? 0).toLocaleString()} syms ({(dataReadiness.quarterly_missing_symbols ?? 0).toLocaleString()} uningested)
+                          </span>
+                        </div>
+                      )}
+                      {dataReadiness.quarterly_anomalies && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">Statement Anomalies (rev=0/ebitda=0/all0):</span>
+                          <span className="text-amber-300 font-semibold">
+                            {dataReadiness.quarterly_anomalies.rev_zero_eps_nonzero ?? 0} / {dataReadiness.quarterly_anomalies.ebitda_zero_with_revenue ?? 0} / {dataReadiness.quarterly_anomalies.all_pnl_zero ?? 0}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex items-center justify-between">
                         <span className="text-slate-400">NIFTY 50 TRI Sessions:</span>
                         <span className="text-cyan-300 font-semibold">

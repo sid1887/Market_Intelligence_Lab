@@ -1224,4 +1224,110 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("QuarterlyFinancialsCard distinguishes missing/unavailable EBITDA from ₹0 and shows truthful NOT_INGESTED status", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await installStandardMocks(page);
+
+    // 1. INDUSINDBK: null EBITDA must render "—" and "Not reported / unavailable", never "₹0 Cr"
+    await page.route("**/api/v1/stocks/INDUSINDBK/tearsheet*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          symbol: "INDUSINDBK",
+          company_name: "IndusInd Bank Ltd",
+          isin: "INE095A01012",
+          sector: "Financial Services",
+          industry: "Banking",
+          is_nifty50: true,
+          is_watchlist: false,
+          as_of_date: "2026-12-24",
+          latest_ohlcv: { trading_date: "2026-12-24", open: 950, high: 965, low: 942, close: 960, volume: 1200000, delivery_pct: 44.0, turnover_cr: 115.2 },
+          technicals: { ret_1d: 0.01, ret_1d_pct: 1.0, ret_5d: 0.02, ret_20d: 0.04, sma_20: 940, sma_50: 930, sma_200: 910, dist_sma200_pct: 5.5, price_above_sma200: true, volatility_annualized: 0.25, beta_60d_nifty: 1.1, volume_ratio_20d: 1.0, volume_zscore_50d: 0.2, pct_from_52w_high: -6.0 },
+          fundamentals: { roe_pct: 12.1, debt_to_equity: null, ttm_pe: 14.5, opm_pct: null },
+          recent_disclosures: [],
+          quarterly_status: {
+            status: "AVAILABLE_PARTIAL",
+            symbol_in_universe: true,
+            rows_count: 1,
+            latest_period: "2026-09-30",
+            latest_source: "Vendor (yfinance / unattributed)",
+            message: "1 quarterly periods loaded for INDUSINDBK; missing line items are marked unavailable instead of ₹0.",
+          },
+          quarterly_statements: [
+            {
+              period_end_date: "2026-09-30",
+              filing_date: "2026-11-01",
+              is_audited: false,
+              filing_source: "Vendor (yfinance / unattributed)",
+              statement_status: "PARTIAL_FIELDS",
+              field_statuses: { revenue: "REPORTED", ebitda: "FIELD_UNAVAILABLE", net_profit: "REPORTED", eps: "REPORTED" },
+              revenue: 6817.38,
+              ebitda: null,
+              net_profit: 1241.79,
+              eps: 15.94,
+              total_debt: 53780.91,
+              total_equity: 67921.2,
+              cash_flow_from_ops: 0.0,
+            },
+          ],
+          history: [
+            { time: "2026-12-23", open: 945, high: 955, low: 940, close: 950, volume: 900000, provenance_class: "EXCHANGE_OFFICIAL" },
+            { time: "2026-12-24", open: 950, high: 965, low: 942, close: 960, volume: 1200000, provenance_class: "EXCHANGE_OFFICIAL" },
+          ],
+        }),
+      });
+    });
+
+    await page.goto("/stocks/INDUSINDBK", { waitUntil: "domcontentloaded" });
+    await expect(page.getByText(/Not reported \/ unavailable/i)).toBeVisible({ timeout: 8000 });
+    await expect(page.getByText(/₹6,817\.4 Cr/).first()).toBeVisible();
+    await expect(page.getByText(/Source: Vendor \(yfinance \/ unattributed\)/).first()).toBeVisible();
+    await expect(page.getByText(/Latest EBITDA/).locator("..")).not.toContainText("₹0");
+
+    // 2. EFCIL: NOT_INGESTED with no active job must never claim "queued for automated pipeline hydration"
+    await page.route("**/api/v1/stocks/EFCIL/tearsheet*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          symbol: "EFCIL",
+          company_name: "EFC (I) Ltd",
+          isin: "INE886D01026",
+          sector: "Realty",
+          industry: "Realty",
+          is_nifty50: false,
+          is_watchlist: false,
+          as_of_date: "2026-12-24",
+          latest_ohlcv: { trading_date: "2026-12-24", open: 210, high: 215, low: 205, close: 212, volume: 50000, delivery_pct: 55.0, turnover_cr: 1.06 },
+          technicals: { ret_1d: 0.005, ret_1d_pct: 0.5, ret_5d: 0.01, ret_20d: 0.02, sma_20: 210, sma_50: 208, sma_200: 200, dist_sma200_pct: 6.0, price_above_sma200: true, volatility_annualized: 0.3, beta_60d_nifty: 0.9, volume_ratio_20d: 1.0, volume_zscore_50d: 0.1, pct_from_52w_high: -8.0 },
+          fundamentals: { roe_pct: null, debt_to_equity: null, ttm_pe: null, opm_pct: null },
+          recent_disclosures: [],
+          quarterly_status: {
+            status: "NOT_INGESTED",
+            symbol_in_universe: true,
+            rows_count: 0,
+            active_job_id: null,
+            message: "Discrete quarterly statements for EFCIL have not yet been ingested from exchange filings; no background hydration job is currently queued.",
+          },
+          quarterly_statements: [],
+          history: [
+            { time: "2026-12-23", open: 208, high: 212, low: 206, close: 210, volume: 40000, provenance_class: "VENDOR_OBSERVED" },
+            { time: "2026-12-24", open: 210, high: 215, low: 205, close: 212, volume: 50000, provenance_class: "VENDOR_OBSERVED" },
+          ],
+        }),
+      });
+    });
+
+    await page.goto("/stocks/EFCIL", { waitUntil: "domcontentloaded" });
+    await expect(page.getByText("Quarterly Filings Not Ingested")).toBeVisible({ timeout: 8000 });
+    await expect(page.getByText(/no background hydration job is currently queued/i)).toBeVisible();
+    await expect(page.getByText("queued for automated pipeline hydration")).toHaveCount(0);
+    await expect(page.getByText("Vendor Observed (Provisional)")).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
 });

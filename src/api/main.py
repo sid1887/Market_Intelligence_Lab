@@ -770,6 +770,7 @@ def _build_screener_payload(
     cached: bool,
     cache_source: str = "LIVE_QUERY",
     cache_age_seconds: Optional[float] = None,
+    timings_ms: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Builds a uniform /screener response envelope across cached, paginated, filtered, and empty paths."""
     coverage_note = cov.get("coverage_note")
@@ -801,6 +802,7 @@ def _build_screener_payload(
         "cached": cached,
         "cache_source": cache_source,
         "cache_age_seconds": cache_age_seconds,
+        "timings_ms": timings_ms,
     }
 
 
@@ -832,6 +834,7 @@ def get_screener(
             headers={"Retry-After": "2"},
         )
     enforce_rss_memory_guard(threshold_mb=365.0)
+    t_req_start = time.perf_counter()
     try:
         normalized_mode = "latest_available" if screen_mode == "latest_available" else "common_session"
         is_default_query = (
@@ -846,6 +849,11 @@ def get_screener(
 
         accepts_gzip = "gzip" in request.headers.get("accept-encoding", "").lower()
 
+        def _make_timing_headers(source: str, cov_ms: float = 0.0, query_ms: float = 0.0, ser_ms: float = 0.0, body_len: int = 0) -> Dict[str, str]:
+            total_ms = round((time.perf_counter() - t_req_start) * 1000.0, 2)
+            st = f'cache;desc="{source}", cov;dur={cov_ms}, query;dur={query_ms}, serialize;dur={ser_ms}, total;dur={total_ms}'
+            return {"Server-Timing": st, "X-Response-Bytes": str(body_len)}
+
         def _serve_cached_screener_snapshot(stale: bool = False) -> Optional[Response]:
             if _screener_snapshot_cache is None:
                 return None
@@ -853,17 +861,24 @@ def get_screener(
             if not isinstance(cached_items, list):
                 return None
             cached_date = _screener_cache_date
+            cache_label = "MEMORY_STALE" if stale else "MEMORY_HIT"
             extra_headers = {"X-Cache": "STALE" if stale else "HIT"}
             if offset == 0 and limit == 1000:
                 if accepts_gzip and _screener_cached_1000_gzip is not None:
-                    return Response(content=_screener_cached_1000_gzip, media_type="application/json", headers={"Content-Encoding": "gzip", **extra_headers})
+                    hdrs = {"Content-Encoding": "gzip", **extra_headers, **_make_timing_headers(cache_label, body_len=len(_screener_cached_1000_gzip))}
+                    return Response(content=_screener_cached_1000_gzip, media_type="application/json", headers=hdrs)
                 if _screener_cached_1000_gzip is not None:
-                    return Response(content=gzip.decompress(_screener_cached_1000_gzip), media_type="application/json", headers=extra_headers)
+                    raw_out = gzip.decompress(_screener_cached_1000_gzip)
+                    hdrs = {**extra_headers, **_make_timing_headers(cache_label, body_len=len(raw_out))}
+                    return Response(content=raw_out, media_type="application/json", headers=hdrs)
             if offset == 0 and limit >= len(cached_items):
                 if accepts_gzip and _screener_cached_gzip is not None:
-                    return Response(content=_screener_cached_gzip, media_type="application/json", headers={"Content-Encoding": "gzip", **extra_headers})
+                    hdrs = {"Content-Encoding": "gzip", **extra_headers, **_make_timing_headers(cache_label, body_len=len(_screener_cached_gzip))}
+                    return Response(content=_screener_cached_gzip, media_type="application/json", headers=hdrs)
                 if _screener_cached_gzip is not None:
-                    return Response(content=gzip.decompress(_screener_cached_gzip), media_type="application/json", headers=extra_headers)
+                    raw_out = gzip.decompress(_screener_cached_gzip)
+                    hdrs = {**extra_headers, **_make_timing_headers(cache_label, body_len=len(raw_out))}
+                    return Response(content=raw_out, media_type="application/json", headers=hdrs)
 
             sliced_items = cached_items[offset: offset + limit]
             cache_age = (
@@ -871,6 +886,7 @@ def get_screener(
                 if _screener_cache_time is not None
                 else None
             )
+            ser_t0 = time.perf_counter()
             payload = _build_screener_payload(
                 latest_date=cached_date,
                 screen_mode="common_session",
@@ -880,13 +896,18 @@ def get_screener(
                 offset=offset,
                 limit=limit,
                 cached=True,
-                cache_source="MEMORY_STALE" if stale else "MEMORY_HIT",
+                cache_source=cache_label,
                 cache_age_seconds=cache_age,
+                timings_ms={"cov_ms": 0.0, "query_ms": 0.0, "total_ms": round((time.perf_counter() - t_req_start) * 1000.0, 2)},
             )
             chunk_bytes = json.dumps(payload).encode("utf-8")
+            ser_ms = round((time.perf_counter() - ser_t0) * 1000.0, 2)
             if accepts_gzip:
-                return Response(content=gzip.compress(chunk_bytes, compresslevel=4), media_type="application/json", headers={"Content-Encoding": "gzip", **extra_headers})
-            return Response(content=chunk_bytes, media_type="application/json", headers=extra_headers)
+                gz_out = gzip.compress(chunk_bytes, compresslevel=4)
+                hdrs = {"Content-Encoding": "gzip", **extra_headers, **_make_timing_headers(cache_label, ser_ms=ser_ms, body_len=len(gz_out))}
+                return Response(content=gz_out, media_type="application/json", headers=hdrs)
+            hdrs = {**extra_headers, **_make_timing_headers(cache_label, ser_ms=ser_ms, body_len=len(chunk_bytes))}
+            return Response(content=chunk_bytes, media_type="application/json", headers=hdrs)
 
         # Fast In-Memory Materialized View Serve (< 5ms) with Single-Flight Builder & Stale-While-Revalidate
         if is_default_query:
@@ -922,23 +943,30 @@ def get_screener(
                 # Cache miss or expired: Generate outside _screener_cache_lock so readers aren't blocked
                 db = DatabaseManager(DATABASE_PATH)
                 live_ohlcv_pred = sql_verified_live_analytics_filter("o")
+                t_cov0 = time.perf_counter()
                 cov = _compute_screener_coverage(db)
+                cov_ms = round((time.perf_counter() - t_cov0) * 1000.0, 2)
                 latest_date = cov.get("common_session_date") or cov["latest_date"]
                 verified_coverage_count = cov["verified_coverage_count"]
 
                 if not latest_date:
-                    return sanitize_for_json(_build_screener_payload(
-                        latest_date=None,
-                        screen_mode="common_session",
-                        total_candidates=0,
-                        cov=cov,
-                        items=[],
-                        offset=offset,
-                        limit=limit,
-                        cached=False,
-                    ))
+                    return JSONResponse(
+                        content=sanitize_for_json(_build_screener_payload(
+                            latest_date=None,
+                            screen_mode="common_session",
+                            total_candidates=0,
+                            cov=cov,
+                            items=[],
+                            offset=offset,
+                            limit=limit,
+                            cached=False,
+                            timings_ms={"cov_ms": cov_ms, "query_ms": 0.0, "serialize_ms": 0.0, "total_ms": round((time.perf_counter() - t_req_start) * 1000.0, 2)},
+                        )),
+                        headers=_make_timing_headers("EMPTY", cov_ms=cov_ms),
+                    )
 
                 # Fast read-only materialized view check (< 25ms) validated against same-date verified factors & OHLCV
+                t_q0 = time.perf_counter()
                 results = None
                 try:
                     with db.get_connection() as conn:
@@ -983,8 +1011,15 @@ def get_screener(
                         mode="common_session",
                     )
                     results = _serialize_screener_dataframe(df, start_rank=1)
+                query_ms = round((time.perf_counter() - t_q0) * 1000.0, 2)
 
+                t_ser0 = time.perf_counter()
                 total_candidates = len(results)
+                build_timings = {
+                    "cov_ms": cov_ms,
+                    "query_ms": query_ms,
+                    "total_ms": round((time.perf_counter() - t_req_start) * 1000.0, 2),
+                }
                 payload = _build_screener_payload(
                     latest_date=latest_date,
                     screen_mode="common_session",
@@ -996,6 +1031,7 @@ def get_screener(
                     cached=True,
                     cache_source=build_source,
                     cache_age_seconds=0.0,
+                    timings_ms=build_timings,
                 )
                 raw_bytes = json.dumps(payload).encode("utf-8")
                 raw_gzip = gzip.compress(raw_bytes, compresslevel=6)
@@ -1011,8 +1047,10 @@ def get_screener(
                     cached=True,
                     cache_source=build_source,
                     cache_age_seconds=0.0,
+                    timings_ms=build_timings,
                 )).encode("utf-8")
                 raw_1000_gzip = gzip.compress(raw_1000_bytes, compresslevel=6)
+                ser_ms = round((time.perf_counter() - t_ser0) * 1000.0, 2)
 
                 with _screener_cache_lock:
                     if build_gen == _screener_cache_generation:
@@ -1046,12 +1084,16 @@ def get_screener(
 
                 if offset == 0 and limit == 1000:
                     if accepts_gzip:
-                        return Response(content=raw_1000_gzip, media_type="application/json", headers={"Content-Encoding": "gzip"})
-                    return Response(content=gzip.decompress(raw_1000_gzip), media_type="application/json")
+                        hdrs = {"Content-Encoding": "gzip", "X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_1000_gzip))}
+                        return Response(content=raw_1000_gzip, media_type="application/json", headers=hdrs)
+                    raw_out = gzip.decompress(raw_1000_gzip)
+                    return Response(content=raw_out, media_type="application/json", headers={"X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_out))})
                 if offset == 0 and limit >= len(results):
                     if accepts_gzip:
-                        return Response(content=raw_gzip, media_type="application/json", headers={"Content-Encoding": "gzip"})
-                    return Response(content=gzip.decompress(raw_gzip), media_type="application/json")
+                        hdrs = {"Content-Encoding": "gzip", "X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_gzip))}
+                        return Response(content=raw_gzip, media_type="application/json", headers=hdrs)
+                    raw_out = gzip.decompress(raw_gzip)
+                    return Response(content=raw_out, media_type="application/json", headers={"X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_out))})
 
                 sliced_results = results[offset: offset + limit]
                 sliced_payload = _build_screener_payload(
@@ -1063,13 +1105,19 @@ def get_screener(
                     offset=offset,
                     limit=limit,
                     cached=True,
+                    cache_source=build_source,
+                    cache_age_seconds=0.0,
+                    timings_ms=build_timings,
                 )
-                return Response(content=json.dumps(sliced_payload).encode("utf-8"), media_type="application/json")
+                sliced_bytes = json.dumps(sliced_payload).encode("utf-8")
+                return Response(content=sliced_bytes, media_type="application/json", headers={"X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(sliced_bytes))})
 
         # Non-default query (explicit filters or latest_available mode): execute dynamic screen
         db = DatabaseManager(DATABASE_PATH)
         screener = FactorScreener(db)
+        t_cov0 = time.perf_counter()
         cov = _compute_screener_coverage(db)
+        cov_ms = round((time.perf_counter() - t_cov0) * 1000.0, 2)
         latest_date = (
             (cov.get("common_session_date") or cov["latest_date"])
             if normalized_mode == "common_session"
@@ -1077,16 +1125,20 @@ def get_screener(
         )
 
         if not latest_date:
-            return sanitize_for_json(_build_screener_payload(
-                latest_date=None,
-                screen_mode=normalized_mode,
-                total_candidates=0,
-                cov=cov,
-                items=[],
-                offset=offset,
-                limit=limit,
-                cached=False,
-            ))
+            return JSONResponse(
+                content=sanitize_for_json(_build_screener_payload(
+                    latest_date=None,
+                    screen_mode=normalized_mode,
+                    total_candidates=0,
+                    cov=cov,
+                    items=[],
+                    offset=offset,
+                    limit=limit,
+                    cached=False,
+                    timings_ms={"cov_ms": cov_ms, "query_ms": 0.0, "serialize_ms": 0.0, "total_ms": round((time.perf_counter() - t_req_start) * 1000.0, 2)},
+                )),
+                headers=_make_timing_headers("EMPTY", cov_ms=cov_ms),
+            )
 
         criteria: Dict[str, Any] = {}
         if min_roe is not None:
@@ -1099,6 +1151,7 @@ def get_screener(
             criteria["exclude_sectors"] = ["Financial Services"]
         criteria["sort_by"] = sort_by if sort_by else "composite_score"
 
+        t_q0 = time.perf_counter()
         df = screener.screen(
             trading_date=latest_date,
             criteria=criteria,
@@ -1108,10 +1161,12 @@ def get_screener(
             mode=normalized_mode,
         )
         all_results = _serialize_screener_dataframe(df, start_rank=1)
+        query_ms = round((time.perf_counter() - t_q0) * 1000.0, 2)
         total_candidates = len(all_results)
         results = all_results[offset: offset + limit]
 
-        return sanitize_for_json(_build_screener_payload(
+        dyn_timings = {"cov_ms": cov_ms, "query_ms": query_ms, "total_ms": round((time.perf_counter() - t_req_start) * 1000.0, 2)}
+        dyn_payload = sanitize_for_json(_build_screener_payload(
             latest_date=latest_date,
             screen_mode=normalized_mode,
             total_candidates=total_candidates,
@@ -1120,7 +1175,12 @@ def get_screener(
             offset=offset,
             limit=limit,
             cached=False,
+            timings_ms=dyn_timings,
         ))
+        return JSONResponse(
+            content=dyn_payload,
+            headers={"X-Cache": "BYPASS", **_make_timing_headers("LIVE_QUERY", cov_ms=cov_ms, query_ms=query_ms)},
+        )
     except Exception as e:
         logger.error(f"Screener execution error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Screener execution error: {str(e)}")

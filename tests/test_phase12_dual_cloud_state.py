@@ -3627,3 +3627,144 @@ def test_in_memory_injected_connection_disables_background_backfill_without_touc
     assert rm_mod._resolve_conn_db_path(sqlite3.connect(":memory:")) == ""
     assert rm_mod.sync_yfinance_history_for_symbol("HAL", db_path="") is None
     assert rm_mod.sync_yfinance_history_for_symbol("HAL", db_path=":memory:") is None
+
+
+def test_universe_audit_semantic_quarterly_contract_and_timing_headers(tmp_path, monkeypatch):
+    """
+    Verifies universe-wide data-quality audit, semantic missing/corrupted vs reported
+    quarterly field normalization, truthful filing status (QUEUED only when a real job
+    exists vs NOT_INGESTED), and Server-Timing instrumentation on /screener and /bundle.
+    """
+    import json
+    import pytest
+    import src.api.main as main_mod
+    import src.api.routes_market as rm_mod
+    from src.api.utils import get_db_connection
+
+    db_p = tmp_path / "universe_contract.db"
+    db = DatabaseManager(str(db_p))
+    db.init_schema()
+    with db.write_transaction() as conn:
+        for i, (sym, sector) in enumerate([
+            ("HAL", "Capital Goods"),
+            ("INDUSINDBK", "Financial Services"),
+            ("BSE", "Financial Services"),
+            ("EFCIL", "Realty"),
+            ("QUEUEDCO", "IT"),
+        ]):
+            conn.execute(
+                "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+                "VALUES (?, ?, ?, ?, ?, ?, '2026-12-31T00:00:00Z', 1)",
+                (sym, f"INE00000{i:04d}", sym, sector, sector, sector),
+            )
+            conn.execute(
+                "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+                "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+                "VALUES (?, '2026-12-24', 'EQ', 100, 105, 95, 102, 102, 50000, "
+                "'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)",
+                (sym,),
+            )
+        # HAL: complete row + all-zero NO_PNL_DATA row
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('HAL', '2026-09-30', '2026-11-14', NULL, 0, 7613.25, 2569.32, 1935.67, 28.94, 10.03, 43999.42, 0.0, '2026-12-31T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('HAL', '2025-03-31', '2025-05-15', NULL, 0, 0.0, 0.0, 0.0, 0.0, 1.16, 34981.61, 0.0, '2026-12-31T00:00:00Z')"
+        )
+        # INDUSINDBK: bank with missing EBITDA stored as 0.0 + corrupted snapshot row
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('INDUSINDBK', '2026-09-30', '2026-11-01', NULL, 0, 6817.38, 0.0, 1241.79, 15.94, 53780.91, 67921.2, 0.0, '2026-12-31T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('INDUSINDBK', '2026-06-30', '2026-08-01', 'yfinance_quarterly_cr_normalized', 0, 0.0, 0.0, 0.0, 13.31, 0.0, 0.0, 0.0, '2026-12-31T00:00:00Z')"
+        )
+        # BSE: Company IR URL row missing EBITDA and EPS
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('BSE', '2026-03-31', '2026-05-10', 'https://www.bseindia.com/investor_relations/financial_results.html', 1, 1580.0, 0.0, 770.0, 0.0, 0.0, 7250.0, 0.0, '2026-12-31T00:00:00Z')"
+        )
+        # Active job in job_runs only for QUEUEDCO
+        conn.execute(
+            "INSERT INTO job_runs (job_id, job_type, idempotency_key, status, priority, payload_json, created_at) "
+            "VALUES ('job-queuedco-1', 'DYNAMIC_INGEST', 'idem-q1', 'QUEUED', 1, '{\"symbol\": \"QUEUEDCO\"}', '2026-12-31T00:00:00Z')"
+        )
+
+    monkeypatch.setattr(rm_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(main_mod, "DATABASE_PATH", str(db_p))
+    monkeypatch.setattr(rm_mod, "sync_yfinance_history_for_symbol", lambda sym: None)
+
+    def _override_db():
+        with db.get_connection() as c:
+            yield c
+
+    app.dependency_overrides[get_db_connection] = _override_db
+    try:
+        client = TestClient(app)
+
+        # 1. Semantic quarterly checks on /quarterly & /tearsheet
+        ind_ts = client.get("/api/v1/stocks/INDUSINDBK/tearsheet").json()
+        q_sep = ind_ts["quarterly_statements"][0]
+        assert q_sep["revenue"] == pytest.approx(6817.38)
+        assert q_sep["ebitda"] is None
+        assert q_sep["field_statuses"]["ebitda"] == "FIELD_UNAVAILABLE"
+        assert q_sep["statement_status"] == "PARTIAL_FIELDS"
+        q_jun = ind_ts["quarterly_statements"][1]
+        assert q_jun["revenue"] is None
+        assert q_jun["ebitda"] is None
+        assert q_jun["net_profit"] is None
+        assert q_jun["eps"] == pytest.approx(13.31)
+        assert q_jun["statement_status"] == "CORRUPTED_OR_MISSING_PNL"
+        assert q_jun["field_statuses"]["revenue"] == "CORRUPTED_OR_UNAVAILABLE"
+
+        bse_q = client.get("/api/v1/stocks/BSE/quarterly").json()[0]
+        assert bse_q["filing_source"] == "Company IR / Exchange (bseindia.com)"
+        assert bse_q["ebitda"] is None
+        assert bse_q["eps"] is None
+        assert bse_q["field_statuses"]["ebitda"] == "FIELD_UNAVAILABLE"
+        assert bse_q["field_statuses"]["eps"] == "FIELD_UNAVAILABLE"
+
+        hal_ts = client.get("/api/v1/stocks/HAL/tearsheet").json()
+        assert hal_ts["quarterly_statements"][1]["statement_status"] == "NO_PNL_DATA"
+        assert hal_ts["quarterly_statements"][1]["revenue"] is None
+
+        # 2. Truthful quarterly_status (EFCIL NOT_INGESTED vs QUEUEDCO QUEUED)
+        efcil_ts = client.get("/api/v1/stocks/EFCIL/tearsheet").json()
+        assert efcil_ts["quarterly_status"]["status"] == "NOT_INGESTED"
+        assert efcil_ts["quarterly_status"]["active_job_id"] is None
+
+        queued_ts = client.get("/api/v1/stocks/QUEUEDCO/tearsheet").json()
+        assert queued_ts["quarterly_status"]["status"] == "QUEUED"
+        assert queued_ts["quarterly_status"]["active_job_id"] == "job-queuedco-1"
+
+        # 3. Data-readiness + universe-audit endpoints
+        dr = client.get("/api/v1/system/data-readiness").json()
+        assert dr["active_universe_count"] == 5
+        assert dr["quarterly_covered_symbols"] == 3
+        assert dr["quarterly_missing_symbols"] == 2
+        assert dr["quarterly_anomalies"]["ebitda_zero_with_revenue"] == 2
+
+        ua = client.get("/api/v1/system/universe-audit?symbol=EFCIL").json()
+        assert ua["symbols"][0]["quarterly"]["completeness"] == "NOT_INGESTED"
+        assert ua["symbols"][0]["filing_status"] == "NOT_INGESTED"
+
+        # 4. Server-Timing instrumentation on /screener & /bundle
+        s_resp = client.get("/api/v1/screener?limit=10")
+        assert s_resp.status_code == 200
+        assert "Server-Timing" in s_resp.headers
+        assert "total;dur=" in s_resp.headers["Server-Timing"]
+
+        b_resp = client.get("/api/v1/stocks/HAL/bundle")
+        assert b_resp.status_code == 200
+        assert "Server-Timing" in b_resp.headers
+        assert "tearsheet_ms" in b_resp.json()["timings_ms"]
+    finally:
+        app.dependency_overrides.pop(get_db_connection, None)

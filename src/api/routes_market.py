@@ -714,6 +714,8 @@ def get_stock_tearsheet(
         })
 
     # Fetch Quarterly Financial Statements if available (revenue, EBITDA, net profit, EPS)
+    from src.quant.universe_audit import get_symbol_quarterly_status, normalize_quarterly_statement_row
+
     quarterly_statements = []
     try:
         cur.execute(
@@ -727,35 +729,11 @@ def get_stock_tearsheet(
             (sym,)
         )
         q_rows = cur.fetchall()
-        for qr in q_rows:
-            # Magnitude-based unit-detection rule (matching universe_maintenance.py):
-            # ₹10,000,000 Cr (₹100 lakh Cr/quarter) exceeds India's annual GDP, so any
-            # source_url IS NULL monetary value > 1e7 is unambiguously a legacy raw-Rupee
-            # row (1e7x Crores), whereas newer source_url IS NULL rows are already in Crores.
-            monetary_vals = [
-                abs(v)
-                for k in ("revenue", "ebitda", "net_profit", "total_debt", "total_equity", "cash_flow_from_ops")
-                if (v := safe_float(qr[k], 2)) is not None
-            ]
-            is_raw_rupee_row = qr["source_url"] is None and any(v > 10_000_000.0 for v in monetary_vals)
-            scale = 1e-7 if is_raw_rupee_row else 1.0
-            def _scaled(v):
-                f = safe_float(v, 2)
-                return round(f * scale, 2) if f is not None and scale != 1.0 else f
-            quarterly_statements.append({
-                "period_end_date": qr["period_end_date"],
-                "filing_date": qr["filing_date"],
-                "is_audited": bool(qr["is_audited"]),
-                "revenue": _scaled(qr["revenue"]),
-                "ebitda": _scaled(qr["ebitda"]),
-                "net_profit": _scaled(qr["net_profit"]),
-                "eps": safe_float(qr["eps"], 2),
-                "total_debt": _scaled(qr["total_debt"]),
-                "total_equity": _scaled(qr["total_equity"]),
-                "cash_flow_from_ops": _scaled(qr["cash_flow_from_ops"])
-            })
+        quarterly_statements = [normalize_quarterly_statement_row(qr) for qr in q_rows]
     except Exception as e:
         logger.debug(f"Quarterly statements fetch non-fatal: {e}")
+
+    quarterly_status = get_symbol_quarterly_status(conn, sym, statements=quarterly_statements)
 
     # Fetch Historical Daily Candlesticks (for lightweight-charts)
     cur.execute(
@@ -1196,6 +1174,7 @@ def get_stock_tearsheet(
         "catalyst": catalyst,
         "recent_disclosures": disclosures,
         "quarterly_statements": quarterly_statements,
+        "quarterly_status": quarterly_status,
         "history_bar_count": len(history),
         "history_backfill_pending": bool(0 < len(history) < 60),
         "history_sources": {
@@ -1221,11 +1200,13 @@ def get_stock_quarterly_statements(
     conn: sqlite3.Connection = Depends(get_db_connection)
 ):
     """Returns historical quarterly financial statement records (revenue, EBITDA, net profit, EPS) for an equity."""
+    from src.quant.universe_audit import normalize_quarterly_statement_row
+
     sym = symbol.upper().strip()
     cur = conn.cursor()
     cur.execute(
         """
-        SELECT period_end_date, filing_date, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops
+        SELECT period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops
         FROM financial_statements_quarterly
         WHERE symbol = ?
         ORDER BY period_end_date DESC
@@ -1234,21 +1215,7 @@ def get_stock_quarterly_statements(
         (sym, max(1, limit))
     )
     rows = cur.fetchall()
-    return sanitize_for_json([
-        {
-            "period_end_date": r["period_end_date"],
-            "filing_date": r["filing_date"],
-            "is_audited": bool(r["is_audited"]),
-            "revenue": safe_float(r["revenue"], 2),
-            "ebitda": safe_float(r["ebitda"], 2),
-            "net_profit": safe_float(r["net_profit"], 2),
-            "eps": safe_float(r["eps"], 2),
-            "total_debt": safe_float(r["total_debt"], 2),
-            "total_equity": safe_float(r["total_equity"], 2),
-            "cash_flow_from_ops": safe_float(r["cash_flow_from_ops"], 2)
-        }
-        for r in rows
-    ])
+    return sanitize_for_json([normalize_quarterly_statement_row(r) for r in rows])
 
 
 @router.get("/stocks/{symbol}/history")
@@ -1711,10 +1678,11 @@ def get_system_accuracy():
 def build_data_readiness_report(db_path: str) -> Dict[str, Any]:
     """
     A-02 / A-03 read-only warehouse readiness & provenance diagnostic.
-    Separates EXCHANGE_OFFICIAL research-eligible bars from VENDOR_ADJUSTED / SYNTHETIC
-    and counts eligible OHLCV rows missing corresponding quant_factors_daily rows.
+    Separates EXCHANGE_OFFICIAL research-eligible bars from VENDOR_ADJUSTED / VENDOR_OBSERVED
+    and includes universe-wide filing completeness & anomaly counts.
     """
     from src.data.price_policy import sql_verified_research_filter
+    from src.quant.universe_audit import build_universe_data_audit
 
     tr_filter = sql_verified_research_filter(eligibility_col="is_eligible_for_training")
     with DatabaseManager(db_path).get_readonly_connection() as conn:
@@ -1730,6 +1698,13 @@ def build_data_readiness_report(db_path: str) -> Dict[str, Any]:
             SELECT COUNT(*), MAX(trading_date)
             FROM ohlcv_daily
             WHERE series = 'EQ' AND provenance_class = 'VENDOR_ADJUSTED'
+            """
+        ).fetchone()
+        row_vendor_obs = conn.execute(
+            """
+            SELECT COUNT(*), COUNT(DISTINCT symbol), MAX(trading_date)
+            FROM ohlcv_daily
+            WHERE series = 'EQ' AND provenance_class = 'VENDOR_OBSERVED' AND COALESCE(is_synthetic, 0) = 0
             """
         ).fetchone()
         row_factors = conn.execute(
@@ -1759,12 +1734,16 @@ def build_data_readiness_report(db_path: str) -> Dict[str, Any]:
             ).fetchone()[0]
         )
 
+    audit_summary = build_universe_data_audit(db_path, limit=0, include_symbol_scan=False).get("summary", {})
     eligible_ohlcv_rows = int(row_official[0] or 0)
     official_symbols = int(row_official[1] or 0)
     min_official_date = row_official[2]
     latest_official_date = row_official[3]
     vendor_rows = int(row_vendor[0] or 0)
     latest_vendor_date = row_vendor[1]
+    vendor_observed_rows = int(row_vendor_obs[0] or 0)
+    vendor_observed_symbols = int(row_vendor_obs[1] or 0)
+    latest_vendor_observed_date = row_vendor_obs[2]
     factor_rows = int(row_factors[0] or 0)
     factor_symbols = int(row_factors[1] or 0)
     latest_factor_date = row_factors[2]
@@ -1786,12 +1765,24 @@ def build_data_readiness_report(db_path: str) -> Dict[str, Any]:
         "latest_official_date": latest_official_date,
         "vendor_adjusted_rows": vendor_rows,
         "latest_vendor_date": latest_vendor_date,
+        "vendor_observed_rows": vendor_observed_rows,
+        "vendor_observed_symbols": vendor_observed_symbols,
+        "latest_vendor_observed_date": latest_vendor_observed_date,
         "factor_rows": factor_rows,
         "factor_symbols": factor_symbols,
         "latest_factor_date": latest_factor_date,
         "missing_factor_count": missing_factor_count,
         "tri_rows": tri_rows,
         "latest_tri_date": latest_tri_date,
+        "active_universe_count": audit_summary.get("active_universe_count", 0),
+        "common_verified_session_date": audit_summary.get("common_verified_session_date"),
+        "common_verified_session_symbols": audit_summary.get("common_verified_session_symbols", 0),
+        "ohlcv_covered_symbols": audit_summary.get("ohlcv_covered_symbols", 0),
+        "quarterly_covered_symbols": audit_summary.get("quarterly_covered_symbols", 0),
+        "quarterly_missing_symbols": audit_summary.get("quarterly_missing_symbols", 0),
+        "quarterly_rows_total": audit_summary.get("quarterly_rows_total", 0),
+        "quarterly_status_breakdown": audit_summary.get("quarterly_status_breakdown", {}),
+        "quarterly_anomalies": audit_summary.get("quarterly_anomalies", {}),
     }
 
 
@@ -1804,6 +1795,32 @@ def get_system_data_readiness():
     except Exception as e:
         logger.error(f"Data readiness diagnostic error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to compute data readiness: {str(e)}")
+
+
+@router.get("/system/universe-audit")
+@router.get("/api/v1/system/universe-audit")
+def get_system_universe_audit(
+    symbol: Optional[str] = Query(None, description="Optional symbol filter"),
+    issue_only: bool = Query(False, description="Return only symbols with OHLCV/factor/quarterly gaps"),
+    limit: int = Query(100, ge=0, le=2000),
+    offset: int = Query(0, ge=0),
+):
+    """Returns read-only company-by-company data quality inventory across the active universe."""
+    from src.quant.universe_audit import build_universe_data_audit
+
+    try:
+        return sanitize_for_json(
+            build_universe_data_audit(
+                DATABASE_PATH,
+                symbol=symbol,
+                issue_only=issue_only,
+                limit=limit,
+                offset=offset,
+            )
+        )
+    except Exception as e:
+        logger.error(f"Universe data audit error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to compute universe data audit: {str(e)}")
 
 
 def build_deployment_consistency_report(db_path: str = DATABASE_PATH) -> Dict[str, Any]:
@@ -2511,16 +2528,22 @@ def get_stock_bundle(
     if not re.match(r"^[A-Z0-9&_\-]{1,20}$", sym):
         raise HTTPException(status_code=400, detail=f"Invalid symbol format: '{sym}'.")
 
+    t_bundle_start = time.perf_counter()
+
     # 1. Tearsheet (handles OHLCV lookup + background backfill scheduling if 0 < count < 60)
+    t_ts_start = time.perf_counter()
     tearsheet = get_stock_tearsheet(sym, background_tasks, conn)
     if isinstance(tearsheet, JSONResponse):
         tearsheet_data = json.loads(tearsheet.body.decode("utf-8"))
     else:
         tearsheet_data = tearsheet
+    tearsheet_ms = round((time.perf_counter() - t_ts_start) * 1000.0, 2)
 
-    db_mgr = DatabaseManager(DATABASE_PATH)
+    resolved_db = _resolve_conn_db_path(conn)
+    db_mgr = DatabaseManager(resolved_db if resolved_db else DATABASE_PATH)
 
     # 2. Forecast
+    t_fc_start = time.perf_counter()
     forecast_data = None
     try:
         from src.quant.forecasting import EconometricForecaster
@@ -2529,8 +2552,10 @@ def get_stock_bundle(
     except Exception as e:
         logger.warning(f"Bundle forecast generation non-fatal error for {sym}: {e}")
         forecast_data = {"error": str(e), "cones": None}
+    forecast_ms = round((time.perf_counter() - t_fc_start) * 1000.0, 2)
 
     # 3. Investment Memo (reuse 20D forecast when available to avoid duplicate GARCH/OU work)
+    t_memo_start = time.perf_counter()
     memo_data = None
     try:
         from src.explanation.decision_engine import InvestmentDecisionEngine
@@ -2544,27 +2569,44 @@ def get_stock_bundle(
     except Exception as e:
         logger.warning(f"Bundle memo generation non-fatal error for {sym}: {e}")
         memo_data = {"error": str(e), "memo": "Investment memo generation pending sufficient history."}
+    memo_ms = round((time.perf_counter() - t_memo_start) * 1000.0, 2)
 
     # 4. News
+    t_news_start = time.perf_counter()
     news_data = []
     try:
         news_data = get_stock_news(sym, limit=5, force_refresh=False, conn=conn)
     except Exception as e:
         logger.warning(f"Bundle news retrieval non-fatal error for {sym}: {e}")
         news_data = []
+    news_ms = round((time.perf_counter() - t_news_start) * 1000.0, 2)
 
+    total_ms = round((time.perf_counter() - t_bundle_start) * 1000.0, 2)
+    timings_ms = {
+        "tearsheet_ms": tearsheet_ms,
+        "forecast_ms": forecast_ms,
+        "memo_ms": memo_ms,
+        "news_ms": news_ms,
+        "total_ms": total_ms,
+    }
     ml_forecast = tearsheet_data.get("ml_forecast") if isinstance(tearsheet_data, dict) else None
     catalyst = tearsheet_data.get("catalyst") if isinstance(tearsheet_data, dict) else None
 
-    return sanitize_for_json({
+    bundle_payload = sanitize_for_json({
         "symbol": sym,
         "tearsheet": tearsheet_data,
         "forecast": forecast_data,
         "memo": memo_data,
         "news": news_data,
         "ml_forecast": ml_forecast,
-        "catalyst": catalyst
+        "catalyst": catalyst,
+        "timings_ms": timings_ms,
     })
+    server_timing = (
+        f"tearsheet;dur={tearsheet_ms}, forecast;dur={forecast_ms}, "
+        f"memo;dur={memo_ms}, news;dur={news_ms}, total;dur={total_ms}"
+    )
+    return JSONResponse(content=bundle_payload, headers={"Server-Timing": server_timing})
 
 
 __all__ = [
