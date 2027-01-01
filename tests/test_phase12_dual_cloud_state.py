@@ -3776,3 +3776,123 @@ def test_universe_audit_semantic_quarterly_contract_and_timing_headers(tmp_path,
         assert "tearsheet_ms" in b_resp.json()["timings_ms"]
     finally:
         app.dependency_overrides.pop(get_db_connection, None)
+
+
+def test_azure_blob_client_entra_auth_connection_string_compat_and_fail_closed(monkeypatch):
+    """
+    Verifies AzureBlobClient supports explicit Entra ID auth (AzureCliCredential /
+    DefaultAzureCredential), preserves SharedKey connection-string compatibility, stays
+    unconfigured when auth mode is omitted (even in hosted CI/Render), and fails closed
+    on credential or HTTP errors without leaking tokens.
+    """
+    import io
+    import sys
+    import types
+    import urllib.error
+    import urllib.request
+    from src.storage.durable_state import AzureBlobClient, AZURE_STORAGE_SCOPE
+
+    # 1. Unconfigured when connection string and explicit Entra auth mode are absent
+    for var in ("AZURE_STORAGE_CONNECTION_STRING", "AZURE_STORAGE_ACCOUNT_NAME", "AZURE_STORAGE_ACCOUNT", "AZURE_STORAGE_AUTH_MODE"):
+        monkeypatch.delenv(var, raising=False)
+    unconf = AzureBlobClient()
+    assert unconf.is_configured is False
+    assert unconf.upload_blob("mil-durable-state", "x.json", b"{}") is False
+    assert unconf.download_blob("mil-durable-state", "x.json") is None
+
+    # Setting only account name without explicit AZURE_STORAGE_AUTH_MODE must stay unconfigured
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "milstatearchive74b8")
+    assert AzureBlobClient().is_configured is False
+
+    # 2. SharedKey connection-string compatibility
+    fake_key_b64 = "dGVzdGtleTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
+    sk_client = AzureBlobClient(connection_string=f"AccountName=milstatearchive74b8;AccountKey={fake_key_b64};EndpointSuffix=core.windows.net")
+    assert sk_client.is_configured is True
+    assert sk_client._auth_kind == "shared_key"
+    assert sk_client._build_authorization("GET", "/mil-durable-state/a.json", {"x-ms-date": "Thu, 01 Jan 2027 00:00:00 GMT"}).startswith("SharedKey milstatearchive74b8:")
+
+    # 3. Explicit Entra CLI auth + Bearer upload/download + token caching
+    calls = []
+    seen_reqs = []
+
+    class _FakeToken:
+        def __init__(self, tok, exp):
+            self.token = tok
+            self.expires_on = exp
+
+    class _FakeCliCred:
+        def get_token(self, scope):
+            calls.append(("cli", scope))
+            return _FakeToken("fake-entra-bearer-token", 9_999_999_999.0)
+
+    default_kwargs = []
+
+    class _FakeDefaultCred:
+        def __init__(self, **kwargs):
+            default_kwargs.append(kwargs)
+
+        def get_token(self, scope):
+            calls.append(("default", scope))
+            return _FakeToken("fake-default-token", 9_999_999_999.0)
+
+    fake_az_id = types.SimpleNamespace(AzureCliCredential=_FakeCliCred, DefaultAzureCredential=_FakeDefaultCred)
+    monkeypatch.setitem(sys.modules, "azure.identity", fake_az_id)
+    monkeypatch.setenv("AZURE_STORAGE_AUTH_MODE", "entra_cli")
+
+    class _FakeResp:
+        def __init__(self, status, body=b""):
+            self.status = status
+            self._body = body
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _fake_urlopen(req, timeout=20):
+        seen_reqs.append((req.get_method(), req.full_url, dict(req.header_items())))
+        if req.get_method() == "PUT":
+            return _FakeResp(201)
+        return _FakeResp(200, b"payload-bytes")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    entra_client = AzureBlobClient()
+    assert entra_client.is_configured is True
+    assert entra_client._auth_kind == "entra"
+    assert entra_client.upload_blob("mil-durable-state", "probe.bin", b"abc") is True
+    assert entra_client.download_blob("mil-durable-state", "probe.bin") == b"payload-bytes"
+    # Token cached across upload + download
+    assert calls == [("cli", AZURE_STORAGE_SCOPE)]
+    assert seen_reqs[0][0] == "PUT"
+    assert seen_reqs[0][2]["Authorization"] == "Bearer fake-entra-bearer-token"
+    assert seen_reqs[1][0] == "GET"
+    assert seen_reqs[1][2]["Authorization"] == "Bearer fake-entra-bearer-token"
+
+    # 4. Hosted environment (CI/Render) with entra_default disables CLI credential fallback
+    monkeypatch.setenv("AZURE_STORAGE_AUTH_MODE", "entra_default")
+    monkeypatch.setenv("CI", "true")
+    hosted_client = AzureBlobClient()
+    assert hosted_client.download_blob("mil-durable-state", "probe.bin") == b"payload-bytes"
+    assert default_kwargs[-1]["exclude_interactive_browser_credential"] is True
+    assert default_kwargs[-1]["exclude_cli_credential"] is True
+
+    # 5. Fail-closed on credential error & HTTP 403 Forbidden
+    class _BrokenCred:
+        def get_token(self, scope):
+            raise RuntimeError("az login expired")
+
+    broken_client = AzureBlobClient(account_name="milstatearchive74b8", credential=_BrokenCred())
+    assert broken_client.upload_blob("mil-durable-state", "probe.bin", b"abc") is False
+    assert broken_client.download_blob("mil-durable-state", "probe.bin") is None
+
+    def _http_403(req, timeout=20):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _http_403)
+    assert hosted_client.upload_blob("mil-durable-state", "probe.bin", b"abc") is False
+    assert hosted_client.download_blob("mil-durable-state", "probe.bin") is None

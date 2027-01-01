@@ -44,6 +44,7 @@ logger = logging.getLogger("MIL.DurableState")
 CONTAINER_NAME = "mil-durable-state"
 STATE_BLOB_NAME = "latest_user_state.json.gz"
 TRADEBOOK_ENC_BLOB_NAME = "master_tradebook.enc"
+AZURE_STORAGE_SCOPE = "https://storage.azure.com/.default"
 
 MUTABLE_USER_TABLES: List[str] = [
     "portfolio_accounts",
@@ -82,16 +83,36 @@ DEFAULT_TRADEBOOK_ENC_PATHS = [
 
 class AzureBlobClient:
     """
-    Lightweight, zero-overhead Azure Blob Storage client using Python standard library.
-    Eliminates heavy azure-storage-blob binary dependencies, preserving Render's 512 MB ceiling.
+    Lightweight Azure Blob Storage client using Python standard library HTTPS requests.
+    Supports both SharedKey connection strings (AZURE_STORAGE_CONNECTION_STRING) and
+    explicit Microsoft Entra ID Bearer authentication via azure-identity
+    (AZURE_STORAGE_ACCOUNT_NAME + AZURE_STORAGE_AUTH_MODE=entra_cli|entra_default|entra).
     """
 
-    def __init__(self, connection_string: Optional[str] = None):
-        self.connection_string = connection_string or os.environ.get("AZURE_STORAGE_CONNECTION_STRING", "")
+    def __init__(
+        self,
+        connection_string: Optional[str] = None,
+        account_name: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        credential: Optional[Any] = None,
+        endpoint_suffix: Optional[str] = None,
+    ):
+        self.connection_string = (
+            connection_string
+            if connection_string is not None
+            else os.environ.get("AZURE_STORAGE_CONNECTION_STRING", "")
+        )
         self.account_name: Optional[str] = None
         self.account_key: Optional[str] = None
-        self.endpoint_suffix: str = "core.windows.net"
+        self.endpoint_suffix: str = (endpoint_suffix or "core.windows.net").strip()
+        self.auth_mode: Optional[str] = None
+        self._auth_kind: Optional[str] = None
+        self._credential: Optional[Any] = credential
+        self._cached_token: Optional[str] = None
+        self._cached_token_expires_on: float = 0.0
         self._parse_connection_string()
+        if not (self.account_name and self.account_key):
+            self._configure_entra(account_name=account_name, auth_mode=auth_mode, credential=credential)
 
     def _parse_connection_string(self) -> None:
         if not self.connection_string:
@@ -102,12 +123,88 @@ class AzureBlobClient:
         if m_name and m_key:
             self.account_name = m_name.group(1).strip()
             self.account_key = m_key.group(1).strip()
+            self._auth_kind = "shared_key"
+            self.auth_mode = "shared_key"
             if m_suffix:
                 self.endpoint_suffix = m_suffix.group(1).strip()
 
+    def _configure_entra(
+        self,
+        account_name: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        credential: Optional[Any] = None,
+    ) -> None:
+        env_acct = (
+            account_name
+            if account_name is not None
+            else (
+                os.environ.get("AZURE_STORAGE_ACCOUNT_NAME", "")
+                or os.environ.get("AZURE_STORAGE_ACCOUNT", "")
+            )
+        ).strip()
+        raw_mode = (
+            auth_mode
+            if auth_mode is not None
+            else os.environ.get("AZURE_STORAGE_AUTH_MODE", "")
+        ).strip().lower()
+        if credential is not None and env_acct:
+            self.account_name = env_acct
+            self._credential = credential
+            self.auth_mode = raw_mode or "entra_custom"
+            self._auth_kind = "entra"
+            return
+        if env_acct and raw_mode in ("entra", "entra_default", "entra_cli"):
+            self.account_name = env_acct
+            self.auth_mode = raw_mode
+            self._auth_kind = "entra"
+
     @property
     def is_configured(self) -> bool:
-        return bool(self.account_name and self.account_key)
+        if self._auth_kind == "shared_key":
+            return bool(self.account_name and self.account_key)
+        if self._auth_kind == "entra":
+            return bool(self.account_name and (self._credential is not None or self.auth_mode))
+        return False
+
+    def _resolve_entra_credential(self) -> Any:
+        if self._credential is not None:
+            return self._credential
+        try:
+            from azure.identity import AzureCliCredential, DefaultAzureCredential
+        except ImportError as exc:
+            raise RuntimeError(
+                "azure-identity is required for Entra authentication (install azure-identity)."
+            ) from exc
+
+        if self.auth_mode == "entra_cli":
+            self._credential = AzureCliCredential()
+        else:
+            is_hosted = bool(os.environ.get("RENDER") or os.environ.get("CI"))
+            self._credential = DefaultAzureCredential(
+                exclude_interactive_browser_credential=True,
+                exclude_cli_credential=is_hosted,
+            )
+        return self._credential
+
+    def _get_entra_bearer_token(self) -> str:
+        now = time.time()
+        if self._cached_token and (self._cached_token_expires_on - 60.0) > now:
+            return f"Bearer {self._cached_token}"
+        cred = self._resolve_entra_credential()
+        token_obj = cred.get_token(AZURE_STORAGE_SCOPE)
+        token_val = getattr(token_obj, "token", None)
+        if not token_val:
+            raise RuntimeError("Entra credential returned an empty access token.")
+        self._cached_token = str(token_val)
+        self._cached_token_expires_on = float(getattr(token_obj, "expires_on", now + 300.0) or (now + 300.0))
+        return f"Bearer {self._cached_token}"
+
+    def _build_authorization(self, verb: str, path: str, headers: Dict[str, str]) -> str:
+        if self._auth_kind == "shared_key":
+            return self._sign_request(verb, path, headers)
+        if self._auth_kind == "entra":
+            return self._get_entra_bearer_token()
+        raise RuntimeError("AzureBlobClient is not configured.")
 
     def _sign_request(self, verb: str, path: str, headers: Dict[str, str]) -> str:
         """Computes Azure Storage SharedKey HMAC-SHA256 authorization signature."""
@@ -137,14 +234,13 @@ class AzureBlobClient:
             "Content-Type": content_type,
             "Content-Length": str(len(data))
         }
-        headers["Authorization"] = self._sign_request("PUT", path, headers)
-
-        req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
         try:
+            headers["Authorization"] = self._build_authorization("PUT", path, headers)
+            req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
             with urllib.request.urlopen(req, timeout=20) as resp:
                 return resp.status in (200, 201)
         except Exception as e:
-            logger.warning(f"[DURABLE-STATE-UPLOAD-FAIL] Failed to upload {blob_name} to {container}: {e}")
+            logger.warning(f"[DURABLE-STATE-UPLOAD-FAIL] Failed to upload {blob_name} to {container}: {type(e).__name__}")
             return False
 
     def download_blob(self, container: str, blob_name: str) -> Optional[bytes]:
@@ -158,10 +254,9 @@ class AzureBlobClient:
             "x-ms-date": now_str,
             "x-ms-version": "2020-10-02"
         }
-        headers["Authorization"] = self._sign_request("GET", path, headers)
-
-        req = urllib.request.Request(url, headers=headers, method="GET")
         try:
+            headers["Authorization"] = self._build_authorization("GET", path, headers)
+            req = urllib.request.Request(url, headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=20) as resp:
                 if resp.status == 200:
                     return resp.read()
@@ -171,7 +266,7 @@ class AzureBlobClient:
             else:
                 logger.warning(f"[DURABLE-STATE-DOWNLOAD-FAIL] HTTP {he.code} downloading {blob_name}: {he.reason}")
         except Exception as e:
-            logger.warning(f"[DURABLE-STATE-DOWNLOAD-FAIL] Exception downloading {blob_name}: {e}")
+            logger.warning(f"[DURABLE-STATE-DOWNLOAD-FAIL] Exception downloading {blob_name}: {type(e).__name__}")
         return None
 
 
