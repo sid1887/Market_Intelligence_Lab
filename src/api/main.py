@@ -1084,16 +1084,16 @@ def get_screener(
 
                 if offset == 0 and limit == 1000:
                     if accepts_gzip:
-                        hdrs = {"Content-Encoding": "gzip", "X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_1000_gzip))}
+                        hdrs = {"Content-Encoding": "gzip", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_1000_gzip))}
                         return Response(content=raw_1000_gzip, media_type="application/json", headers=hdrs)
                     raw_out = gzip.decompress(raw_1000_gzip)
-                    return Response(content=raw_out, media_type="application/json", headers={"X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_out))})
+                    return Response(content=raw_out, media_type="application/json", headers=_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_out)))
                 if offset == 0 and limit >= len(results):
                     if accepts_gzip:
-                        hdrs = {"Content-Encoding": "gzip", "X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_gzip))}
+                        hdrs = {"Content-Encoding": "gzip", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_gzip))}
                         return Response(content=raw_gzip, media_type="application/json", headers=hdrs)
                     raw_out = gzip.decompress(raw_gzip)
-                    return Response(content=raw_out, media_type="application/json", headers={"X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_out))})
+                    return Response(content=raw_out, media_type="application/json", headers=_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(raw_out)))
 
                 sliced_results = results[offset: offset + limit]
                 sliced_payload = _build_screener_payload(
@@ -1110,7 +1110,7 @@ def get_screener(
                     timings_ms=build_timings,
                 )
                 sliced_bytes = json.dumps(sliced_payload).encode("utf-8")
-                return Response(content=sliced_bytes, media_type="application/json", headers={"X-Cache": "MISS", **_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(sliced_bytes))})
+                return Response(content=sliced_bytes, media_type="application/json", headers=_make_timing_headers(build_source, cov_ms=cov_ms, query_ms=query_ms, ser_ms=ser_ms, body_len=len(sliced_bytes)))
 
         # Non-default query (explicit filters or latest_available mode): execute dynamic screen
         db = DatabaseManager(DATABASE_PATH)
