@@ -64,19 +64,24 @@ def classify_filing_source(source_url: Optional[str]) -> Dict[str, str]:
     }
 
 
-def normalize_quarterly_statement_row(qr: Mapping[str, Any]) -> Dict[str, Any]:
+def normalize_quarterly_statement_row(
+    qr: Mapping[str, Any],
+    sector: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Normalizes unit scale and assigns explicit field-level missing/corrupted vs. reported
     semantics for a single financial_statements_quarterly row.
 
     Distinguishes:
-      - REPORTED: non-null numeric value supported by statement context
-      - FIELD_UNAVAILABLE: NULL in storage or zero-coerced omitted line (e.g., EBITDA on banks
-        or unparsed IR rows, revenue=0 with nonzero net_profit, or all P&L zero) -> serialized as None
-      - CORRUPTED_OR_UNAVAILABLE: revenue=0 & ebitda=0 & net_profit=0 while eps!=0 -> serialized as None
+      - REPORTED: non-null numeric value (including genuine 0.0 when not in an unattributed/corrupted pattern)
+      - FIELD_UNAVAILABLE: NULL in storage, all-zero NO_PNL_DATA, or Financial Services EBITDA=0 -> None
+      - UNVERIFIED_ZERO_LEGACY: non-financial legacy 0.0 alongside nonzero revenue/profit where
+        NOT NULL storage cannot distinguish breakeven 0.0 from an omitted line -> preserves 0.0
+      - CORRUPTED_OR_UNAVAILABLE: revenue=0 & ebitda=0 & net_profit=0 while eps!=0 -> None
     """
     source_url = qr["source_url"] if "source_url" in qr.keys() else qr.get("source_url")
     src_info = classify_filing_source(source_url)
+    is_financial_sector = bool(sector and "financial" in sector.lower())
 
     monetary_keys = (
         "revenue",
@@ -129,20 +134,33 @@ def normalize_quarterly_statement_row(qr: Mapping[str, Any]) -> Dict[str, Any]:
         revenue = ebitda = net_profit = None
     else:
         unavailable_count = 0
+        unverified_zero_count = 0
         if rev_z and ((net_profit is not None and net_profit != 0.0) or (eps is not None and eps != 0.0)):
             revenue = None
             field_statuses["revenue"] = "FIELD_UNAVAILABLE"
             unavailable_count += 1
         if eb_z and ((revenue is not None and revenue > 0.0) or (net_profit is not None and net_profit != 0.0)):
-            ebitda = None
-            field_statuses["ebitda"] = "FIELD_UNAVAILABLE"
-            unavailable_count += 1
+            if is_financial_sector:
+                ebitda = None
+                field_statuses["ebitda"] = "FIELD_UNAVAILABLE"
+                unavailable_count += 1
+            else:
+                # Non-financials can legitimately report breakeven ₹0 Cr EBITDA; preserve numeric 0.0
+                # while flagging that legacy NOT NULL storage cannot prove reported-zero vs omitted.
+                field_statuses["ebitda"] = "UNVERIFIED_ZERO_LEGACY"
+                unverified_zero_count += 1
         if eps_z and ((net_profit is not None and net_profit != 0.0) or (revenue is not None and revenue > 0.0 and ebitda is not None and ebitda != 0.0)):
-            eps = None
-            field_statuses["eps"] = "FIELD_UNAVAILABLE"
-            unavailable_count += 1
+            if is_financial_sector or src_info["filing_source_kind"] == "EXCHANGE_OR_IR":
+                eps = None
+                field_statuses["eps"] = "FIELD_UNAVAILABLE"
+                unavailable_count += 1
+            else:
+                field_statuses["eps"] = "UNVERIFIED_ZERO_LEGACY"
+                unverified_zero_count += 1
         if any(v is None for v in (revenue, ebitda, net_profit, eps)) or unavailable_count > 0:
             statement_status = "PARTIAL_FIELDS"
+        elif unverified_zero_count > 0:
+            statement_status = "UNVERIFIED_ZERO_FIELDS"
         else:
             statement_status = "COMPLETE"
 
@@ -296,10 +314,13 @@ def get_symbol_quarterly_status(
     }
 
 
-def _summarize_symbol_quarterly(q_rows: List[sqlite3.Row]) -> Tuple[str, Optional[str], List[str], List[str]]:
+def _summarize_symbol_quarterly(
+    q_rows: List[sqlite3.Row],
+    sector: Optional[str] = None,
+) -> Tuple[str, Optional[str], List[str], List[str]]:
     if not q_rows:
         return "NOT_INGESTED", None, [], []
-    normalized = [normalize_quarterly_statement_row(r) for r in q_rows]
+    normalized = [normalize_quarterly_statement_row(r, sector=sector) for r in q_rows]
     latest = normalized[0]
     sources = sorted({str(n.get("filing_source") or "Unknown") for n in normalized})
     missing_fields = sorted({
@@ -469,7 +490,7 @@ def build_universe_data_audit(
                 f_cnt, _ = factor_agg.get(sym, (0, None))
                 if f_cnt > 0:
                     factor_covered += 1
-            q_cls, _, _, _ = _summarize_symbol_quarterly(q_by_sym.get(sym, []))
+            q_cls, _, _, _ = _summarize_symbol_quarterly(q_by_sym.get(sym, []), sector=active_map[sym].get("sector"))
             q_status_counts[q_cls] = q_status_counts.get(q_cls, 0) + 1
 
         if limit == 0 and single_sym is None:
@@ -486,7 +507,7 @@ def build_universe_data_audit(
             o_tot, o_off, o_vo, o_va, o_min, o_max = ohlcv_agg.get(sym, (0, 0, 0, 0, None, None))
             f_cnt, f_max = factor_agg.get(sym, (0, None))
             q_rows = q_by_sym.get(sym, [])
-            q_cls, q_latest_period, q_sources, missing_fields = _summarize_symbol_quarterly(q_rows)
+            q_cls, q_latest_period, q_sources, missing_fields = _summarize_symbol_quarterly(q_rows, sector=meta.get("sector"))
             if not meta["in_universe"] and not q_rows:
                 q_cls = "NOT_IN_UNIVERSE"
 

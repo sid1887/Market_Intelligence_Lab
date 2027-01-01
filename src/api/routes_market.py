@@ -729,7 +729,7 @@ def get_stock_tearsheet(
             (sym,)
         )
         q_rows = cur.fetchall()
-        quarterly_statements = [normalize_quarterly_statement_row(qr) for qr in q_rows]
+        quarterly_statements = [normalize_quarterly_statement_row(qr, sector=sector) for qr in q_rows]
     except Exception as e:
         logger.debug(f"Quarterly statements fetch non-fatal: {e}")
 
@@ -1204,6 +1204,8 @@ def get_stock_quarterly_statements(
 
     sym = symbol.upper().strip()
     cur = conn.cursor()
+    sec_row = cur.execute("SELECT sector FROM securities_master WHERE symbol = ?", (sym,)).fetchone()
+    sym_sector = sec_row["sector"] if sec_row else None
     cur.execute(
         """
         SELECT period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops
@@ -1215,7 +1217,7 @@ def get_stock_quarterly_statements(
         (sym, max(1, limit))
     )
     rows = cur.fetchall()
-    return sanitize_for_json([normalize_quarterly_statement_row(r) for r in rows])
+    return sanitize_for_json([normalize_quarterly_statement_row(r, sector=sym_sector) for r in rows])
 
 
 @router.get("/stocks/{symbol}/history")

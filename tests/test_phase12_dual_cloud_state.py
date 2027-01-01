@@ -3664,11 +3664,16 @@ def test_universe_audit_semantic_quarterly_contract_and_timing_headers(tmp_path,
                 "'nse_bhavcopy', 'EXCHANGE_OFFICIAL', 'RAW_EXCHANGE', 'final_settled', 0, 1, 1)",
                 (sym,),
             )
-        # HAL: complete row + all-zero NO_PNL_DATA row
+        # HAL: complete row + non-financial breakeven 0.0 EBITDA row + all-zero NO_PNL_DATA row
         conn.execute(
             "INSERT INTO financial_statements_quarterly "
             "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
             "VALUES ('HAL', '2026-09-30', '2026-11-14', NULL, 0, 7613.25, 2569.32, 1935.67, 28.94, 10.03, 43999.42, 0.0, '2026-12-31T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO financial_statements_quarterly "
+            "(symbol, period_end_date, filing_date, source_url, is_audited, revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops, created_at) "
+            "VALUES ('HAL', '2025-12-31', '2026-02-14', NULL, 0, 500.0, 0.0, 5.0, 1.2, 1.0, 35000.0, 0.0, '2026-12-31T00:00:00Z')"
         )
         conn.execute(
             "INSERT INTO financial_statements_quarterly "
@@ -3733,8 +3738,11 @@ def test_universe_audit_semantic_quarterly_contract_and_timing_headers(tmp_path,
         assert bse_q["field_statuses"]["eps"] == "FIELD_UNAVAILABLE"
 
         hal_ts = client.get("/api/v1/stocks/HAL/tearsheet").json()
-        assert hal_ts["quarterly_statements"][1]["statement_status"] == "NO_PNL_DATA"
-        assert hal_ts["quarterly_statements"][1]["revenue"] is None
+        assert hal_ts["quarterly_statements"][1]["ebitda"] == pytest.approx(0.0)
+        assert hal_ts["quarterly_statements"][1]["statement_status"] == "UNVERIFIED_ZERO_FIELDS"
+        assert hal_ts["quarterly_statements"][1]["field_statuses"]["ebitda"] == "UNVERIFIED_ZERO_LEGACY"
+        assert hal_ts["quarterly_statements"][2]["statement_status"] == "NO_PNL_DATA"
+        assert hal_ts["quarterly_statements"][2]["revenue"] is None
 
         # 2. Truthful quarterly_status (EFCIL NOT_INGESTED vs QUEUEDCO QUEUED)
         efcil_ts = client.get("/api/v1/stocks/EFCIL/tearsheet").json()
@@ -3750,7 +3758,7 @@ def test_universe_audit_semantic_quarterly_contract_and_timing_headers(tmp_path,
         assert dr["active_universe_count"] == 5
         assert dr["quarterly_covered_symbols"] == 3
         assert dr["quarterly_missing_symbols"] == 2
-        assert dr["quarterly_anomalies"]["ebitda_zero_with_revenue"] == 2
+        assert dr["quarterly_anomalies"]["ebitda_zero_with_revenue"] == 3
 
         ua = client.get("/api/v1/system/universe-audit?symbol=EFCIL").json()
         assert ua["symbols"][0]["quarterly"]["completeness"] == "NOT_INGESTED"
