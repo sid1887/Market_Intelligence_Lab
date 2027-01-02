@@ -74,12 +74,12 @@ CREATE TABLE IF NOT EXISTS financial_statements_quarterly (
     filing_date TEXT NOT NULL,               -- YYYY-MM-DD
     source_url TEXT,                         -- Direct link to filing / PDF
     is_audited INTEGER NOT NULL,             -- 1 for Audited, 0 for Unaudited/Limited Review
-    revenue REAL NOT NULL,                   -- Exact value in Crores (INR)
-    ebitda REAL NOT NULL,                    -- Exact value in Crores (INR)
-    net_profit REAL NOT NULL,                -- Exact value in Crores (INR)
-    eps REAL NOT NULL,                       -- Exact value in INR per share
-    total_debt REAL NOT NULL,                -- Exact value in Crores (INR)
-    total_equity REAL NOT NULL,              -- Exact value in Crores (INR)
+    revenue REAL,                            -- Exact value in Crores (INR); NULL when unreported/unavailable
+    ebitda REAL,                             -- Exact value in Crores (INR); NULL when unreported/unavailable (e.g. banks/NBFCs)
+    net_profit REAL,                         -- Exact value in Crores (INR); NULL when unreported/unavailable
+    eps REAL,                                -- Exact value in INR per share; NULL when unreported/unavailable
+    total_debt REAL,                         -- Exact value in Crores (INR); NULL when unreported/unavailable
+    total_equity REAL,                       -- Exact value in Crores (INR); NULL when unreported/unavailable
     cash_flow_from_ops REAL,                 -- Exact value in Crores (INR)
     created_at TEXT NOT NULL,                -- ISO 8601 UTC
     PRIMARY KEY (symbol, period_end_date),

@@ -1,0 +1,103 @@
+name: Recurring Durable Domain Backfill
+
+on:
+  schedule:
+    # Every 4 hours UTC (staggered off :00); disabled by default until vars.MIL_ENABLE_DOMAIN_BACKFILL_SCHEDULE == 'true'
+    - cron: "11 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      domains:
+        description: "Comma-separated domains (ohlcv,quarterly,factors,reference)"
+        required: false
+        default: "quarterly,ohlcv,factors,reference"
+      max_items:
+        description: "Bounded queue units per run (provider request budget guard)"
+        required: false
+        default: "35"
+      enqueue_missing:
+        description: "Enqueue missing/sparse active symbols before draining due queue items"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  # Single-writer anti-overlap guard: queue next run instead of cancelling an active Azure writer
+  group: mil-domain-backfill-writer
+  cancel-in-progress: false
+
+jobs:
+  domain-backfill:
+    name: Bounded Durable Domain Backfill
+    # Keep scheduled runs disabled until a manual workflow_dispatch verifies Azure auth & Blob access
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.MIL_ENABLE_DOMAIN_BACKFILL_SCHEDULE == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: "requirements-worker.txt"
+
+      - name: Install Fast Worker Dependencies
+        run: |
+          pip install -r requirements-worker.txt
+
+      # When using OIDC in GitHub Actions, azure/login@v2 populates Azure CLI credentials (~/.azure),
+      # which Python reads via AZURE_STORAGE_AUTH_MODE=entra_cli (AzureCliCredential).
+      # Note: entra_default intentionally excludes AzureCliCredential when CI=true.
+      - name: Azure OIDC Login (for AZURE_STORAGE_AUTH_MODE=entra_cli)
+        if: ${{ vars.AZURE_STORAGE_AUTH_MODE == 'entra_cli' }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Run Bounded Domain Backfill & Persist Azure Deltas (Fail-Closed)
+        env:
+          AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+          AZURE_STORAGE_ACCOUNT_NAME: ${{ vars.AZURE_STORAGE_ACCOUNT_NAME }}
+          AZURE_STORAGE_AUTH_MODE: ${{ vars.AZURE_STORAGE_AUTH_MODE }}
+          RENDER_API_URL: ${{ secrets.RENDER_API_URL || secrets.RENDER_BACKEND_URL }}
+          RENDER_BACKEND_URL: ${{ secrets.RENDER_API_URL || secrets.RENDER_BACKEND_URL }}
+          MIL_INTERNAL_SYNC_SECRET: ${{ secrets.MIL_INTERNAL_SYNC_SECRET || secrets.INTERNAL_SYNC_TOKEN }}
+          INTERNAL_SYNC_TOKEN: ${{ secrets.MIL_INTERNAL_SYNC_SECRET || secrets.INTERNAL_SYNC_TOKEN }}
+          MIL_DB_PATH: "/tmp/domain_backfill.db"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          DOMAINS="${{ github.event.inputs.domains || 'quarterly,ohlcv,factors,reference' }}"
+          MAX_ITEMS="${{ github.event.inputs.max_items || '35' }}"
+          ENQ_FLAG="--enqueue-missing"
+          if [ "${{ github.event.inputs.enqueue_missing }}" = "false" ]; then
+            ENQ_FLAG=""
+          fi
+          PYTHONPATH=. python scripts/cloud_worker.py \
+            --mode domain_backfill \
+            --db-path /tmp/domain_backfill.db \
+            --domains "$DOMAINS" \
+            --max-items "$MAX_ITEMS" \
+            --rate-limit-delay 0.75 \
+            --require-durable-sync \
+            $ENQ_FLAG
+          PYTHONPATH=. python -c "
+          import json
+          from src.quant.universe_audit import build_domain_coverage_report
+          rep = build_domain_coverage_report('/tmp/domain_backfill.db', limit=0)
+          s = rep['summary']
+          print('### Durable Domain Backfill Summary')
+          print(json.dumps({
+              'active_universe_count': s['active_universe_count'],
+              'durability': s['durability'],
+              'queue': s['queue']['counts'],
+              'domains': {k: {'status': v['status'], 'covered': v['covered_symbols'], 'total_rows': v['total_rows']} for k, v in s['domains'].items()},
+          }, indent=2))
+          " >> "$GITHUB_STEP_SUMMARY" || true

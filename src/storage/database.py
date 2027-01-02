@@ -469,6 +469,14 @@ class DatabaseManager:
                 logger.error(f"FATAL: Database migration execution failed: {e}")
                 raise
 
+            # 12b. Ensure durable domain pipeline watermark/queue tables exist idempotently
+            try:
+                from src.storage.hydration import ensure_domain_pipeline_tables
+                ensure_domain_pipeline_tables(conn)
+                conn.commit()
+            except Exception as dp_err:
+                logger.debug(f"Domain pipeline table init note: {dp_err}")
+
             # 13. Schema maintenance & idempotent deduplication pass
             try:
                 self._migrate_schema(conn)

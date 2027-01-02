@@ -1134,9 +1134,36 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["news", "news_radar", "eod", "ml", "backfill", "full_harvest", "verify_snapshot", "publish_runtime_snapshot", "dry_run_runtime_publish", "all"],
+        choices=["news", "news_radar", "eod", "ml", "backfill", "full_harvest", "domain_backfill", "verify_snapshot", "publish_runtime_snapshot", "dry_run_runtime_publish", "all"],
         default="all",
-        help="Pipeline mode to execute: 'news'/'news_radar', 'eod', 'ml', 'backfill', 'full_harvest', 'verify_snapshot', 'publish_runtime_snapshot', or 'all' (default: all)"
+        help="Pipeline mode to execute: 'news'/'news_radar', 'eod', 'ml', 'backfill', 'full_harvest', 'domain_backfill', 'verify_snapshot', 'publish_runtime_snapshot', or 'all' (default: all)"
+    )
+    parser.add_argument(
+        "--domains",
+        default="quarterly,ohlcv,factors,reference",
+        help="Comma-separated domains for --mode domain_backfill"
+    )
+    parser.add_argument(
+        "--max-items",
+        type=int,
+        default=50,
+        help="Max backfill queue items per domain_backfill run"
+    )
+    parser.add_argument(
+        "--enqueue-missing",
+        action="store_true",
+        help="Enqueue active symbols missing quarterly/ohlcv coverage before processing queue"
+    )
+    parser.add_argument(
+        "--rate-limit-delay",
+        type=float,
+        default=0.5,
+        help="Polite delay (seconds) between provider calls in domain_backfill mode"
+    )
+    parser.add_argument(
+        "--require-durable-sync",
+        action="store_true",
+        help="Fail closed before provider calls if Azure Blob durable storage is unconfigured or unreadable, and fail if delta flush does not sync"
     )
     parser.add_argument(
         "--snapshot-path",
@@ -1217,6 +1244,149 @@ def main():
         from src.data.full_spectrum_harvester import FullSpectrumHarvester
         harvester = FullSpectrumHarvester(DatabaseManager(args.db_path))
         results["full_harvest"] = harvester.run_full_harvest()
+
+    if args.mode == "domain_backfill":
+        import fcntl
+        from src.data.domain_pipeline import DomainDataPipeline, SUPPORTED_DOMAINS, enqueue_backfill_tasks
+        lock_path = f"{args.db_path}.domain_backfill.lock"
+        os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+        with open(lock_path, "w", encoding="utf-8") as lock_fh:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                logger.warning(f"[DOMAIN-BACKFILL] Another domain_backfill writer holds {lock_path}; exiting cleanly.")
+                return
+
+            db_bf = DatabaseManager(args.db_path)
+            if args.require_durable_sync and not args.dry_run:
+                from src.storage.durable_state import (
+                    CONTAINER_NAME,
+                    DOMAIN_DELTA_META_BLOB,
+                    DurableStateManager,
+                )
+                dsm_check = DurableStateManager.get_instance(db=db_bf)
+                if not dsm_check.client.is_configured:
+                    raise SystemExit(
+                        "FAIL-CLOSED: --require-durable-sync requires Azure Blob credentials "
+                        "(AZURE_STORAGE_CONNECTION_STRING or AZURE_STORAGE_ACCOUNT_NAME + AZURE_STORAGE_AUTH_MODE)."
+                    )
+                _, _, probe_status = dsm_check.client.download_blob_with_etag(
+                    CONTAINER_NAME, DOMAIN_DELTA_META_BLOB
+                )
+                if probe_status not in (200, 404):
+                    raise SystemExit(
+                        f"FAIL-CLOSED: Azure Blob preflight probe returned HTTP {probe_status}; "
+                        "verify credentials and Storage Blob Data Contributor role on mil-durable-state."
+                    )
+
+            doms = [d.strip().lower() for d in args.domains.split(",") if d.strip().lower() in SUPPORTED_DOMAINS]
+            batch_cap = max(1, int(args.max_items) * 4)
+            enq_summary: Dict[str, Any] = {}
+            if args.enqueue_missing:
+                with db_bf.get_readonly_connection() as conn:
+                    if "ohlcv" in doms:
+                        o_syms = [
+                            str(r[0])
+                            for r in conn.execute(
+                                """
+                                SELECT s.symbol FROM securities_master s
+                                LEFT JOIN (
+                                    SELECT symbol, COUNT(*) AS cnt FROM ohlcv_daily
+                                    WHERE COALESCE(is_synthetic, 0) = 0 AND series = 'EQ'
+                                    GROUP BY symbol
+                                ) o ON o.symbol = s.symbol
+                                WHERE s.is_active = 1 AND COALESCE(o.cnt, 0) < 240
+                                ORDER BY s.is_nifty50 DESC, COALESCE(o.cnt, 0) ASC, s.symbol ASC
+                                LIMIT ?
+                                """,
+                                (batch_cap,),
+                            ).fetchall()
+                        ]
+                        enq_summary["ohlcv"] = enqueue_backfill_tasks(db_bf, o_syms, ["ohlcv"])
+                    if "quarterly" in doms:
+                        q_syms = [
+                            str(r[0])
+                            for r in conn.execute(
+                                """
+                                SELECT s.symbol FROM securities_master s
+                                LEFT JOIN (SELECT symbol, COUNT(*) AS cnt FROM financial_statements_quarterly GROUP BY symbol) q
+                                  ON q.symbol = s.symbol
+                                WHERE s.is_active = 1 AND COALESCE(q.cnt, 0) = 0
+                                ORDER BY s.is_nifty50 DESC, s.symbol ASC
+                                LIMIT ?
+                                """,
+                                (batch_cap,),
+                            ).fetchall()
+                        ]
+                        enq_summary["quarterly"] = enqueue_backfill_tasks(db_bf, q_syms, ["quarterly"])
+                    if "factors" in doms:
+                        f_syms = [
+                            str(r[0])
+                            for r in conn.execute(
+                                """
+                                SELECT s.symbol FROM securities_master s
+                                LEFT JOIN (
+                                    SELECT symbol, COUNT(*) AS cnt FROM quant_factors_daily
+                                    WHERE COALESCE(is_orphaned, 0) = 0
+                                    GROUP BY symbol
+                                ) f ON f.symbol = s.symbol
+                                WHERE s.is_active = 1 AND COALESCE(f.cnt, 0) < 20
+                                ORDER BY s.is_nifty50 DESC, COALESCE(f.cnt, 0) ASC, s.symbol ASC
+                                LIMIT ?
+                                """,
+                                (batch_cap,),
+                            ).fetchall()
+                        ]
+                        enq_summary["factors"] = enqueue_backfill_tasks(db_bf, f_syms, ["factors"])
+                    if "reference" in doms:
+                        r_syms = [
+                            str(r[0])
+                            for r in conn.execute(
+                                """
+                                SELECT s.symbol FROM securities_master s
+                                LEFT JOIN (SELECT symbol, COUNT(*) AS cnt FROM shareholding_patterns GROUP BY symbol) sh
+                                  ON sh.symbol = s.symbol
+                                WHERE s.is_active = 1 AND COALESCE(sh.cnt, 0) = 0
+                                ORDER BY s.is_nifty50 DESC, s.symbol ASC
+                                LIMIT ?
+                                """,
+                                (batch_cap,),
+                            ).fetchall()
+                        ]
+                        enq_summary["reference"] = enqueue_backfill_tasks(db_bf, r_syms, ["reference"])
+
+            pipeline = DomainDataPipeline(db_bf)
+            run_res = pipeline.process_queue(
+                max_items=args.max_items,
+                domains=doms,
+                rate_limit_delay=max(0.0, float(args.rate_limit_delay)),
+                persist_durable=not args.dry_run,
+            )
+            with db_bf.get_readonly_connection() as conn:
+                q_counts = {
+                    str(r[0]): int(r[1])
+                    for r in conn.execute("SELECT status, COUNT(*) FROM data_backfill_queue GROUP BY status").fetchall()
+                }
+                next_retry = conn.execute(
+                    "SELECT MIN(next_retry_at) FROM data_backfill_queue WHERE status = 'RETRY_WAIT' AND next_retry_at IS NOT NULL"
+                ).fetchone()[0]
+            run_res["enqueued"] = enq_summary
+            run_res["queue_counts_after"] = q_counts
+            run_res["next_retry_at"] = next_retry
+            results["domain_backfill"] = run_res
+            logger.info(
+                f"[DOMAIN-BACKFILL] processed={run_res['processed']} succeeded={run_res['succeeded']} "
+                f"partial={run_res['partial']} retry_wait={run_res['retry_wait']} "
+                f"unavailable={run_res['unavailable_upstream']} failed={run_res['failed_permanent']} "
+                f"queue_after={q_counts} next_retry={next_retry}"
+            )
+            if args.require_durable_sync and not args.dry_run and run_res.get("touched_domains"):
+                df_res = run_res.get("durable_flush") or {}
+                if not df_res.get("synced"):
+                    raise SystemExit(
+                        f"FAIL-CLOSED: Domain backfill touched {run_res['touched_domains']} "
+                        f"but Azure durable delta sync failed: {df_res}"
+                    )
 
     if args.mode in ("news", "news_radar", "all"):
         results["news"] = run_parallel_news_pipeline(

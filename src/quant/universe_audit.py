@@ -251,6 +251,41 @@ def get_symbol_quarterly_status(
     in_universe = bool(sec and int(sec["is_active"] or 0) == 1)
     active_job = _find_active_job_for_symbol(conn, sym)
 
+    wm_row = None
+    bq_row = None
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_domain_watermarks'").fetchone():
+            wm_row = conn.execute(
+                """
+                SELECT status, source, provenance_class, last_attempt_at, last_success_at, next_retry_at, last_error, error_code
+                FROM data_domain_watermarks WHERE symbol = ? AND domain = 'quarterly'
+                """,
+                (sym,),
+            ).fetchone()
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_backfill_queue'").fetchone():
+            bq_row = conn.execute(
+                """
+                SELECT queue_id, status, attempt_count, next_retry_at, last_attempt_at, last_error
+                FROM data_backfill_queue WHERE symbol = ? AND domain = 'quarterly'
+                """,
+                (sym,),
+            ).fetchone()
+    except Exception:
+        pass
+
+    try:
+        from src.storage.durable_state import DurableStateManager
+        survives_redeploy = bool(DurableStateManager.get_instance().client.is_configured)
+    except Exception:
+        survives_redeploy = False
+
+    q_id = active_job["job_id"] if active_job else (str(bq_row["queue_id"]) if bq_row and str(bq_row["status"]).upper() in ("PENDING", "IN_PROGRESS", "RETRY_WAIT") else None)
+    q_st = active_job["job_status"] if active_job else (str(bq_row["status"]) if bq_row else None)
+    next_retry = (wm_row["next_retry_at"] if wm_row and wm_row["next_retry_at"] else (bq_row["next_retry_at"] if bq_row else None))
+    last_err = (wm_row["last_error"] if wm_row and wm_row["last_error"] else (bq_row["last_error"] if bq_row else None))
+    last_success = wm_row["last_success_at"] if wm_row else None
+    last_attempt = wm_row["last_attempt_at"] if wm_row and wm_row["last_attempt_at"] else (bq_row["last_attempt_at"] if bq_row else None)
+
     if statements:
         latest = statements[0]
         partial_statuses = [
@@ -273,21 +308,39 @@ def get_symbol_quarterly_status(
             "rows_count": len(statements),
             "latest_period": latest.get("period_end_date"),
             "latest_source": latest.get("filing_source"),
-            "active_job_id": active_job["job_id"] if active_job else None,
-            "active_job_status": active_job["job_status"] if active_job else None,
+            "active_job_id": q_id,
+            "active_job_status": q_st,
+            "queue_status": q_st,
+            "last_success_at": last_success,
+            "last_attempt_at": last_attempt,
+            "next_retry_at": next_retry,
+            "last_error": last_err,
+            "survives_redeploy": survives_redeploy,
             "message": msg,
         }
 
-    if active_job:
+    if active_job or (bq_row and str(bq_row["status"]).upper() in ("PENDING", "IN_PROGRESS", "RETRY_WAIT")):
+        is_retry_wait = bool(bq_row and str(bq_row["status"]).upper() == "RETRY_WAIT")
+        msg = (
+            f"Quarterly statement backfill waiting to retry for {sym} (next retry: {next_retry or 'scheduled'}; error: {last_err or 'transient failure'})."
+            if is_retry_wait
+            else f"Quarterly statement ingestion is active (Job {q_id}, status={q_st})."
+        )
         return {
             "status": "QUEUED",
             "symbol_in_universe": in_universe,
             "rows_count": 0,
             "latest_period": None,
             "latest_source": None,
-            "active_job_id": active_job["job_id"],
-            "active_job_status": active_job["job_status"],
-            "message": f"Quarterly statement ingestion is active (Job {active_job['job_id']}, status={active_job['job_status']}).",
+            "active_job_id": q_id,
+            "active_job_status": q_st,
+            "queue_status": q_st,
+            "last_success_at": last_success,
+            "last_attempt_at": last_attempt,
+            "next_retry_at": next_retry,
+            "last_error": last_err,
+            "survives_redeploy": survives_redeploy,
+            "message": msg,
         }
 
     if not in_universe:
@@ -299,7 +352,49 @@ def get_symbol_quarterly_status(
             "latest_source": None,
             "active_job_id": None,
             "active_job_status": None,
+            "queue_status": q_st,
+            "last_success_at": last_success,
+            "last_attempt_at": last_attempt,
+            "next_retry_at": next_retry,
+            "last_error": last_err,
+            "survives_redeploy": survives_redeploy,
             "message": f"{sym} is not registered in the active equity universe (securities_master); no quarterly filings are stored or queued.",
+        }
+
+    if (bq_row and str(bq_row["status"]).upper() == "FAILED_PERMANENT") or (wm_row and str(wm_row["status"]).upper() == "FAILED"):
+        return {
+            "status": "FAILED",
+            "symbol_in_universe": True,
+            "rows_count": 0,
+            "latest_period": None,
+            "latest_source": wm_row["source"] if wm_row else None,
+            "active_job_id": None,
+            "active_job_status": None,
+            "queue_status": q_st,
+            "last_success_at": last_success,
+            "last_attempt_at": last_attempt,
+            "next_retry_at": next_retry,
+            "last_error": last_err or "Quarterly ingestion failed after retries.",
+            "survives_redeploy": survives_redeploy,
+            "message": f"Quarterly ingestion failed for {sym}: {last_err or 'provider error'}.",
+        }
+
+    if (bq_row and str(bq_row["status"]).upper() == "UNAVAILABLE_UPSTREAM") or (wm_row and str(wm_row["status"]).upper() in ("UNAVAILABLE", "NOT_SOURCED")):
+        return {
+            "status": "UNAVAILABLE",
+            "symbol_in_universe": True,
+            "rows_count": 0,
+            "latest_period": None,
+            "latest_source": wm_row["source"] if wm_row else None,
+            "active_job_id": None,
+            "active_job_status": None,
+            "queue_status": q_st,
+            "last_success_at": last_success,
+            "last_attempt_at": last_attempt,
+            "next_retry_at": next_retry,
+            "last_error": last_err,
+            "survives_redeploy": survives_redeploy,
+            "message": f"No structured quarterly statements returned upstream for {sym} ({last_err or 'unavailable from exchange/vendor'}).",
         }
 
     return {
@@ -310,6 +405,12 @@ def get_symbol_quarterly_status(
         "latest_source": None,
         "active_job_id": None,
         "active_job_status": None,
+        "queue_status": q_st,
+        "last_success_at": last_success,
+        "last_attempt_at": last_attempt,
+        "next_retry_at": next_retry,
+        "last_error": last_err,
+        "survives_redeploy": survives_redeploy,
         "message": f"Discrete quarterly statements for {sym} have not yet been ingested from exchange filings; no background hydration job is currently queued.",
     }
 
@@ -573,8 +674,50 @@ def build_universe_data_audit(
 
     active_total = len(active_map)
     q_covered = int(q_anom_row["covered_syms"] or 0) if q_anom_row else 0
-    ohlcv_covered_out = ohlcv_covered if (ohlcv_agg and single_sym is None) else None
-    factor_covered_out = factor_covered if (factor_agg and single_sym is None) else None
+    if not ohlcv_agg or single_sym is not None:
+        # Compute accurate universe-wide aggregate coverage via fast SQL without per-symbol scan
+        tr_filter_o = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+        with DatabaseManager(db_path).get_readonly_connection() as conn:
+            agg_row = conn.execute(
+                f"""
+                WITH active AS (SELECT symbol FROM securities_master WHERE is_active = 1),
+                sym_o AS (
+                    SELECT o.symbol,
+                           COUNT(*) AS tot,
+                           SUM(CASE WHEN {tr_filter_o} THEN 1 ELSE 0 END) AS off_cnt,
+                           SUM(CASE WHEN o.provenance_class IN ('VENDOR_OBSERVED', 'VENDOR_ADJUSTED') THEN 1 ELSE 0 END) AS vend_cnt
+                    FROM ohlcv_daily o
+                    JOIN active a ON a.symbol = o.symbol
+                    GROUP BY o.symbol
+                )
+                SELECT
+                    COUNT(*) AS covered,
+                    SUM(CASE WHEN tot < 60 THEN 1 ELSE 0 END) AS lt60,
+                    SUM(CASE WHEN off_cnt > 0 THEN 1 ELSE 0 END) AS off_cov,
+                    SUM(CASE WHEN off_cnt = 0 AND vend_cnt > 0 THEN 1 ELSE 0 END) AS vend_only
+                FROM sym_o
+                """
+            ).fetchone()
+            fac_row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT q.symbol)
+                FROM quant_factors_daily q
+                JOIN securities_master s ON s.symbol = q.symbol AND s.is_active = 1
+                WHERE COALESCE(q.is_orphaned, 0) = 0
+                """
+            ).fetchone()
+        ohlcv_covered_out = int(agg_row[0] or 0) if agg_row else 0
+        ohlcv_lt60_out = (active_total - ohlcv_covered_out) + int(agg_row[1] or 0) if agg_row else active_total
+        official_covered_out = int(agg_row[2] or 0) if agg_row else 0
+        vendor_only_out = int(agg_row[3] or 0) if agg_row else 0
+        factor_covered_out = int(fac_row[0] or 0) if fac_row else 0
+    else:
+        ohlcv_covered_out = ohlcv_covered
+        ohlcv_lt60_out = ohlcv_lt60
+        official_covered_out = official_covered
+        vendor_only_out = vendor_only_syms
+        factor_covered_out = factor_covered
+
     return {
         "summary": {
             "active_universe_count": active_total,
@@ -582,12 +725,12 @@ def build_universe_data_audit(
             "common_verified_session_symbols": int(cov.get("same_session_verified_count") or 0),
             "latest_ohlcv_date": cov.get("latest_date"),
             "ohlcv_covered_symbols": ohlcv_covered_out,
-            "ohlcv_missing_symbols": (active_total - ohlcv_covered_out) if ohlcv_covered_out is not None else None,
-            "ohlcv_lt60_symbols": ohlcv_lt60 if ohlcv_covered_out is not None else None,
-            "official_covered_symbols": official_covered if ohlcv_covered_out is not None else None,
-            "vendor_only_symbols": vendor_only_syms if ohlcv_covered_out is not None else None,
+            "ohlcv_missing_symbols": active_total - ohlcv_covered_out,
+            "ohlcv_lt60_symbols": ohlcv_lt60_out,
+            "official_covered_symbols": official_covered_out,
+            "vendor_only_symbols": vendor_only_out,
             "factor_covered_symbols": factor_covered_out,
-            "factor_missing_symbols": (active_total - factor_covered_out) if factor_covered_out is not None else None,
+            "factor_missing_symbols": active_total - factor_covered_out,
             "quarterly_covered_symbols": q_covered,
             "quarterly_missing_symbols": active_total - q_covered,
             "quarterly_rows_total": int(q_anom_row["total_rows"] or 0) if q_anom_row else 0,
@@ -604,4 +747,432 @@ def build_universe_data_audit(
         "offset": max(0, offset),
         "limit": limit,
         "symbols": sliced_records,
+    }
+
+
+def build_domain_coverage_report(
+    db_path: str,
+    *,
+    symbol: Optional[str] = None,
+    domain: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    """
+    Produces the unified, API-backed domain coverage & persistence inspector payload across
+    all 4 operational domains ('ohlcv', 'quarterly', 'factors', 'reference').
+    Reveals source, provenance, row counts, date span, last sync, retry/error telemetry,
+    active-universe distributions, and whether runtime data survives redeploys.
+    """
+    from datetime import date
+    from src.data.domain_pipeline import DOMAIN_SOURCE_CATALOG, SUPPORTED_DOMAINS
+    from src.storage.durable_state import DurableStateManager
+
+    db = DatabaseManager(db_path)
+    try:
+        durability = DurableStateManager.get_instance(db=db).get_durability_summary()
+    except Exception:
+        durability = {
+            "durable_state_status": "LOCAL_ONLY",
+            "durable_backends_active": [],
+            "azure_blob_configured": False,
+            "survives_redeploy": False,
+            "dirty_domains": [],
+            "last_domain_flush_at": None,
+        }
+
+    survives_redeploy = bool(durability.get("survives_redeploy"))
+    tr_filter = sql_verified_research_filter(alias="o", eligibility_col="is_eligible_for_training")
+    live_filter = sql_verified_live_analytics_filter(alias="o")
+
+    with db.get_readonly_connection() as conn:
+        cov = resolve_screener_date_coverage(conn)
+        sec_rows = conn.execute(
+            "SELECT symbol, isin, company_name, sector FROM securities_master WHERE is_active = 1 ORDER BY symbol"
+        ).fetchall()
+        active_map = {r["symbol"]: dict(r) for r in sec_rows}
+        active_total = len(active_map)
+
+        # OHLCV aggregate per active symbol
+        ohlcv_by_sym: Dict[str, Dict[str, Any]] = {}
+        ohlcv_totals = {"rows": 0, "official_rows": 0, "vendor_rows": 0, "min_date": None, "max_date": None}
+        for r in conn.execute(
+            f"""
+            SELECT o.symbol,
+                   COUNT(*) AS tot,
+                   SUM(CASE WHEN {tr_filter} THEN 1 ELSE 0 END) AS off_cnt,
+                   SUM(CASE WHEN o.provenance_class IN ('VENDOR_OBSERVED','VENDOR_ADJUSTED') AND {live_filter} THEN 1 ELSE 0 END) AS vend_cnt,
+                   MIN(o.trading_date) AS min_dt,
+                   MAX(o.trading_date) AS max_dt
+            FROM ohlcv_daily o
+            JOIN securities_master s ON s.symbol = o.symbol AND s.is_active = 1
+            GROUP BY o.symbol
+            """
+        ).fetchall():
+            tot = int(r["tot"] or 0)
+            off = int(r["off_cnt"] or 0)
+            vend = int(r["vend_cnt"] or 0)
+            ohlcv_totals["rows"] += tot
+            ohlcv_totals["official_rows"] += off
+            ohlcv_totals["vendor_rows"] += vend
+            if r["min_dt"] and (ohlcv_totals["min_date"] is None or r["min_dt"] < ohlcv_totals["min_date"]):
+                ohlcv_totals["min_date"] = r["min_dt"]
+            if r["max_dt"] and (ohlcv_totals["max_date"] is None or r["max_dt"] > ohlcv_totals["max_date"]):
+                ohlcv_totals["max_date"] = r["max_dt"]
+            ohlcv_by_sym[r["symbol"]] = {
+                "rows": tot,
+                "official_rows": off,
+                "vendor_rows": vend,
+                "min_date": r["min_dt"],
+                "max_date": r["max_dt"],
+            }
+
+        # Factors aggregate
+        fac_by_sym: Dict[str, Dict[str, Any]] = {}
+        fac_totals = {"rows": 0, "min_date": None, "max_date": None}
+        for r in conn.execute(
+            """
+            SELECT q.symbol, COUNT(*) AS tot, MIN(trading_date) AS min_dt, MAX(trading_date) AS max_dt
+            FROM quant_factors_daily q
+            JOIN securities_master s ON s.symbol = q.symbol AND s.is_active = 1
+            WHERE COALESCE(q.is_orphaned, 0) = 0
+            GROUP BY q.symbol
+            """
+        ).fetchall():
+            tot = int(r["tot"] or 0)
+            fac_totals["rows"] += tot
+            if r["min_dt"] and (fac_totals["min_date"] is None or r["min_dt"] < fac_totals["min_date"]):
+                fac_totals["min_date"] = r["min_dt"]
+            if r["max_dt"] and (fac_totals["max_date"] is None or r["max_dt"] > fac_totals["max_date"]):
+                fac_totals["max_date"] = r["max_dt"]
+            fac_by_sym[r["symbol"]] = {"rows": tot, "min_date": r["min_dt"], "max_date": r["max_dt"]}
+
+        # Quarterly aggregate
+        q_by_sym: Dict[str, List[sqlite3.Row]] = {}
+        for r in conn.execute(
+            """
+            SELECT symbol, period_end_date, filing_date, source_url, is_audited,
+                   revenue, ebitda, net_profit, eps, total_debt, total_equity, cash_flow_from_ops
+            FROM financial_statements_quarterly
+            ORDER BY symbol, period_end_date DESC
+            """
+        ).fetchall():
+            q_by_sym.setdefault(r["symbol"], []).append(r)
+
+        # Reference aggregate (corporate_actions + shareholding_patterns)
+        ca_by_sym = {
+            r[0]: (int(r[1] or 0), r[2], r[3])
+            for r in conn.execute(
+                "SELECT symbol, COUNT(*), MIN(ex_date), MAX(ex_date) FROM corporate_actions GROUP BY symbol"
+            ).fetchall()
+        }
+        sh_by_sym = {
+            r[0]: (int(r[1] or 0), r[2], r[3])
+            for r in conn.execute(
+                "SELECT symbol, COUNT(*), MIN(period_end_date), MAX(period_end_date) FROM shareholding_patterns GROUP BY symbol"
+            ).fetchall()
+        }
+
+        # Watermarks + Queue
+        wm_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_domain_watermarks'").fetchone():
+            for r in conn.execute("SELECT * FROM data_domain_watermarks").fetchall():
+                wm_map[(r["symbol"], r["domain"])] = dict(r)
+
+        bq_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        queue_counts: Dict[str, int] = {}
+        recent_failures: List[Dict[str, Any]] = []
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_backfill_queue'").fetchone():
+            for r in conn.execute("SELECT * FROM data_backfill_queue ORDER BY updated_at DESC").fetchall():
+                d = dict(r)
+                bq_map[(d["symbol"], d["domain"])] = d
+                st = str(d.get("status") or "PENDING")
+                queue_counts[st] = queue_counts.get(st, 0) + 1
+                if st in ("RETRY_WAIT", "FAILED_PERMANENT", "UNAVAILABLE_UPSTREAM") and len(recent_failures) < 25:
+                    recent_failures.append({
+                        "symbol": d["symbol"],
+                        "domain": d["domain"],
+                        "queue_status": st,
+                        "attempt_count": d["attempt_count"],
+                        "next_retry_at": d["next_retry_at"],
+                        "last_error": d["last_error"],
+                        "updated_at": d["updated_at"],
+                    })
+
+        # Distributions across active universe
+        depth_dist = {"0_bars": 0, "sparse_1_59": 0, "medium_60_239": 0, "partial_240_999": 0, "deep_1000_plus": 0}
+        fresh_dist = {"current_within_7d": 0, "stale_8_30d": 0, "very_stale_gt30d": 0, "no_ohlcv": 0}
+        max_mkt_str = ohlcv_totals["max_date"]
+        max_mkt_dt = date.fromisoformat(max_mkt_str) if max_mkt_str else None
+
+        domain_status_counts: Dict[str, Dict[str, int]] = {
+            dom: {"CURRENT": 0, "STALE": 0, "PARTIAL": 0, "UNAVAILABLE": 0, "PENDING": 0, "FAILED": 0}
+            for dom in SUPPORTED_DOMAINS
+        }
+
+        target_syms = sorted(active_map.keys())
+        if symbol:
+            norm_sym = symbol.upper().strip()
+            target_syms = [norm_sym] if norm_sym in active_map else [norm_sym]
+
+        # Build global distribution over active universe first
+        sym_domain_rows: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for sym in active_map:
+            o = ohlcv_by_sym.get(sym)
+            tot_o = o["rows"] if o else 0
+            if tot_o == 0:
+                depth_dist["0_bars"] += 1
+                fresh_dist["no_ohlcv"] += 1
+            else:
+                if tot_o < 60:
+                    depth_dist["sparse_1_59"] += 1
+                elif tot_o < 240:
+                    depth_dist["medium_60_239"] += 1
+                elif tot_o < 1000:
+                    depth_dist["partial_240_999"] += 1
+                else:
+                    depth_dist["deep_1000_plus"] += 1
+                if max_mkt_dt and o["max_date"]:
+                    gap = (max_mkt_dt - date.fromisoformat(o["max_date"])).days
+                    if gap <= 7:
+                        fresh_dist["current_within_7d"] += 1
+                    elif gap <= 30:
+                        fresh_dist["stale_8_30d"] += 1
+                    else:
+                        fresh_dist["very_stale_gt30d"] += 1
+
+            # Classify each domain state for sym
+            per_dom: Dict[str, Dict[str, Any]] = {}
+            for dom in SUPPORTED_DOMAINS:
+                wm = wm_map.get((sym, dom))
+                bq = bq_map.get((sym, dom))
+                q_st = str(bq["status"]).upper() if bq else None
+                last_err = (wm["last_error"] if wm and wm.get("last_error") else (bq["last_error"] if bq else None))
+                next_retry = (wm["next_retry_at"] if wm and wm.get("next_retry_at") else (bq["next_retry_at"] if bq else None))
+
+                if dom == "ohlcv":
+                    rows_c = tot_o
+                    off_c = o["official_rows"] if o else 0
+                    vend_c = o["vendor_rows"] if o else 0
+                    min_d = o["min_date"] if o else None
+                    max_d = o["max_date"] if o else None
+                    prov = (
+                        "EXCHANGE_OFFICIAL" if off_c > 0 and vend_c == 0
+                        else "MIXED_OFFICIAL_VENDOR" if off_c > 0 and vend_c > 0
+                        else "VENDOR_OBSERVED" if vend_c > 0 else "NONE"
+                    )
+                    src = (wm.get("source") if wm else None) or ("NSE_BHAVCOPY_ARCHIVE" if off_c > 0 else ("yfinance" if vend_c > 0 else "UNINGESTED"))
+                    if rows_c > 0:
+                        gap = (max_mkt_dt - date.fromisoformat(max_d)).days if (max_mkt_dt and max_d) else 0
+                        if gap > 7:
+                            st = "STALE"
+                        elif rows_c < 240:
+                            st = "PARTIAL"
+                        else:
+                            st = "CURRENT"
+                    elif q_st in ("PENDING", "IN_PROGRESS", "RETRY_WAIT"):
+                        st = "PENDING"
+                    elif q_st == "FAILED_PERMANENT" or (wm and wm.get("status") == "FAILED"):
+                        st = "FAILED"
+                    else:
+                        st = "UNAVAILABLE"
+                elif dom == "quarterly":
+                    qr = q_by_sym.get(sym, [])
+                    rows_c = len(qr)
+                    q_cls, q_latest, q_srcs, missing_f = _summarize_symbol_quarterly(qr, sector=active_map[sym].get("sector"))
+                    min_d = qr[-1]["period_end_date"] if qr else None
+                    max_d = q_latest
+                    off_c = sum(1 for r in qr if r["source_url"] and str(r["source_url"]).lower().startswith("http"))
+                    vend_c = rows_c - off_c
+                    prov = (
+                        "EXCHANGE_OFFICIAL_FILING" if off_c > 0 and vend_c == 0
+                        else "MIXED_OFFICIAL_VENDOR" if off_c > 0 and vend_c > 0
+                        else "VENDOR_YFINANCE" if vend_c > 0 else "NONE"
+                    )
+                    src = (wm.get("source") if wm else None) or (", ".join(q_srcs) if q_srcs else "UNINGESTED")
+                    if rows_c > 0:
+                        st = "CURRENT" if q_cls == "COMPLETE" else "PARTIAL"
+                    elif q_st in ("PENDING", "IN_PROGRESS", "RETRY_WAIT"):
+                        st = "PENDING"
+                    elif q_st == "FAILED_PERMANENT" or (wm and wm.get("status") == "FAILED"):
+                        st = "FAILED"
+                    else:
+                        st = "UNAVAILABLE"
+                elif dom == "factors":
+                    f_info = fac_by_sym.get(sym)
+                    rows_c = f_info["rows"] if f_info else 0
+                    off_c = rows_c
+                    vend_c = 0
+                    min_d = f_info["min_date"] if f_info else None
+                    max_d = f_info["max_date"] if f_info else None
+                    prov = "DERIVED_FROM_OHLCV" if rows_c > 0 else "NONE"
+                    src = (wm.get("source") if wm else None) or ("vectorized_factor_calculator" if rows_c > 0 else "UNCOMPUTED")
+                    if rows_c > 0:
+                        gap = (max_mkt_dt - date.fromisoformat(max_d)).days if (max_mkt_dt and max_d) else 0
+                        if gap > 7:
+                            st = "STALE"
+                        elif rows_c < min(20, tot_o):
+                            st = "PARTIAL"
+                        else:
+                            st = "CURRENT"
+                    elif q_st in ("PENDING", "IN_PROGRESS", "RETRY_WAIT"):
+                        st = "PENDING"
+                    elif q_st == "FAILED_PERMANENT" or (wm and wm.get("status") == "FAILED"):
+                        st = "FAILED"
+                    else:
+                        st = "UNAVAILABLE"
+                else:  # reference
+                    ca_cnt, ca_min, ca_max = ca_by_sym.get(sym, (0, None, None))
+                    sh_cnt, sh_min, sh_max = sh_by_sym.get(sym, (0, None, None))
+                    rows_c = ca_cnt + sh_cnt
+                    off_c = sh_cnt
+                    vend_c = ca_cnt
+                    min_d = min([d for d in (ca_min, sh_min) if d], default=None)
+                    max_d = max([d for d in (ca_max, sh_max) if d], default=None)
+                    prov = "EXCHANGE_OFFICIAL" if sh_cnt > 0 else ("VENDOR_PIT" if ca_cnt > 0 else "NONE")
+                    src = (wm.get("source") if wm else None) or ("NSE+yfinance_pit" if rows_c > 0 else "UNINGESTED")
+                    if sh_cnt > 0 and ca_cnt > 0:
+                        st = "CURRENT"
+                    elif rows_c > 0:
+                        st = "PARTIAL"
+                    elif q_st in ("PENDING", "IN_PROGRESS", "RETRY_WAIT"):
+                        st = "PENDING"
+                    elif q_st == "FAILED_PERMANENT" or (wm and wm.get("status") == "FAILED"):
+                        st = "FAILED"
+                    else:
+                        st = "UNAVAILABLE"
+
+                domain_status_counts[dom][st] = domain_status_counts[dom].get(st, 0) + 1
+                per_dom[dom] = {
+                    "domain": dom,
+                    "status": st,
+                    "source": src,
+                    "provenance_class": prov,
+                    "rows_count": rows_c,
+                    "official_rows": off_c,
+                    "vendor_rows": vend_c,
+                    "min_date": min_d,
+                    "max_date": max_d,
+                    "last_attempt_at": wm.get("last_attempt_at") if wm else (bq.get("last_attempt_at") if bq else None),
+                    "last_success_at": wm.get("last_success_at") if wm else None,
+                    "next_retry_at": next_retry,
+                    "last_error": last_err,
+                    "queue_status": q_st,
+                    "survives_redeploy": survives_redeploy,
+                }
+            sym_domain_rows[sym] = per_dom
+
+        # Domain summary cards
+        domain_cards: Dict[str, Dict[str, Any]] = {}
+        ref_ca_tot = sum(v[0] for v in ca_by_sym.values())
+        ref_sh_tot = sum(v[0] for v in sh_by_sym.values())
+        q_tot_rows = sum(len(v) for v in q_by_sym.values())
+        for dom in SUPPORTED_DOMAINS:
+            counts = domain_status_counts[dom]
+            covered = active_total - counts["UNAVAILABLE"] - counts["PENDING"] - counts["FAILED"]
+            overall = (
+                "FAILED" if counts["FAILED"] > 0 and covered == 0
+                else "CURRENT" if covered == active_total and counts["STALE"] == 0 and counts["PARTIAL"] == 0
+                else "PARTIAL" if covered > 0
+                else "PENDING" if counts["PENDING"] > 0
+                else "UNAVAILABLE"
+            )
+            if dom == "ohlcv":
+                tot_r, off_r, vend_r, mn_d, mx_d = ohlcv_totals["rows"], ohlcv_totals["official_rows"], ohlcv_totals["vendor_rows"], ohlcv_totals["min_date"], ohlcv_totals["max_date"]
+            elif dom == "quarterly":
+                off_q_all = sum(1 for rows in q_by_sym.values() for r in rows if r["source_url"] and str(r["source_url"]).lower().startswith("http"))
+                tot_r, off_r, vend_r = q_tot_rows, off_q_all, max(0, q_tot_rows - off_q_all)
+                all_ped = [r["period_end_date"] for rows in q_by_sym.values() for r in rows if r["period_end_date"]]
+                mn_d, mx_d = (min(all_ped) if all_ped else None), (max(all_ped) if all_ped else None)
+            elif dom == "factors":
+                tot_r, off_r, vend_r, mn_d, mx_d = fac_totals["rows"], fac_totals["rows"], 0, fac_totals["min_date"], fac_totals["max_date"]
+            else:
+                tot_r, off_r, vend_r, mn_d, mx_d = ref_ca_tot + ref_sh_tot, ref_sh_tot, ref_ca_tot, None, None
+
+            dom_meta = (durability.get("domain_meta") or {}).get(dom) or {}
+            domain_cards[dom] = {
+                "domain": dom,
+                "status": overall,
+                "active_universe_count": active_total,
+                "covered_symbols": max(0, covered),
+                "status_breakdown": counts,
+                "total_rows": tot_r,
+                "official_rows": off_r,
+                "vendor_rows": vend_r,
+                "min_date": mn_d,
+                "max_date": mx_d,
+                "survives_redeploy": survives_redeploy,
+                "persistence_mode": "AZURE_DURABLE_DELTA" if survives_redeploy else "EPHEMERAL_SQLITE_ONLY",
+                "last_durable_sync_at": dom_meta.get("updated_at") or durability.get("last_domain_flush_at"),
+                "source_catalog": DOMAIN_SOURCE_CATALOG.get(dom, {}),
+            }
+
+        # Filter symbol records
+        matched_records: List[Dict[str, Any]] = []
+        norm_dom = domain.lower().strip() if domain else None
+        norm_status = status_filter.upper().strip() if status_filter else None
+        for sym in target_syms:
+            in_u = sym in active_map
+            if not in_u and symbol is None:
+                continue
+            dom_map = sym_domain_rows.get(sym)
+            if dom_map is None:
+                dom_map = {
+                    dom: {
+                        "domain": dom,
+                        "status": "NOT_IN_UNIVERSE",
+                        "source": "NONE",
+                        "provenance_class": "NONE",
+                        "rows_count": 0,
+                        "official_rows": 0,
+                        "vendor_rows": 0,
+                        "min_date": None,
+                        "max_date": None,
+                        "last_attempt_at": None,
+                        "last_success_at": None,
+                        "next_retry_at": None,
+                        "last_error": None,
+                        "queue_status": None,
+                        "survives_redeploy": survives_redeploy,
+                    }
+                    for dom in SUPPORTED_DOMAINS
+                }
+            if norm_status:
+                if norm_dom and norm_dom in dom_map:
+                    if dom_map[norm_dom]["status"] != norm_status:
+                        continue
+                elif not any(v["status"] == norm_status for v in dom_map.values()):
+                    continue
+            meta = active_map.get(sym, {"symbol": sym, "isin": None, "company_name": None, "sector": None})
+            matched_records.append({
+                "symbol": sym,
+                "in_universe": in_u,
+                "isin": meta.get("isin"),
+                "company_name": meta.get("company_name"),
+                "sector": meta.get("sector"),
+                "domains": ({norm_dom: dom_map[norm_dom]} if (norm_dom and norm_dom in dom_map) else dom_map),
+            })
+
+    sliced = matched_records[max(0, offset): max(0, offset) + max(0, limit)] if limit is not None else matched_records[max(0, offset):]
+    return {
+        "summary": {
+            "active_universe_count": active_total,
+            "common_verified_session_date": cov.get("common_session_date"),
+            "common_verified_session_symbols": int(cov.get("same_session_verified_count") or 0),
+            "latest_ohlcv_date": ohlcv_totals["max_date"],
+            "ohlcv_depth_distribution": depth_dist,
+            "ohlcv_freshness_distribution": fresh_dist,
+            "domains": domain_cards,
+            "durability": durability,
+            "queue": {
+                "counts": queue_counts,
+                "recent_failures": recent_failures,
+            },
+            "sources": DOMAIN_SOURCE_CATALOG,
+        },
+        "total_matched": len(matched_records),
+        "offset": max(0, offset),
+        "limit": limit,
+        "symbols": sliced,
     }

@@ -186,7 +186,8 @@ def sync_yfinance_history_for_symbol(sym: str, db_path: Optional[str] = None) ->
         latest_date = df.index[-1].strftime("%Y-%m-%d")
 
         try:
-            with DatabaseManager(target_db_path).write_transaction() as write_conn:
+            db_mgr = DatabaseManager(target_db_path)
+            with db_mgr.write_transaction() as write_conn:
                 upsert_ohlcv_records(write_conn, insert_rows, default_source="YFINANCE_DYNAMIC_BACKFILL", auto_adjust=False)
 
                 write_conn.execute("""
@@ -203,6 +204,47 @@ def sync_yfinance_history_for_symbol(sym: str, db_path: Optional[str] = None) ->
                         updated_at=excluded.updated_at
                 """, (sym, latest_date, ret_1d, ret_5d, ret_20d, sma_20, sma_50, sma_200, now_iso))
                 logger.info(f"Persisted on-demand 1y backfill for {sym} ({len(insert_rows)} candles).")
+            try:
+                from src.data.domain_pipeline import recompute_symbol_factors_from_db, record_domain_watermark
+                from src.storage.durable_state import mark_domain_dirty
+                fac_res = recompute_symbol_factors_from_db(db_mgr, sym, now_iso=now_iso)
+                with db_mgr.get_readonly_connection() as rconn:
+                    o_row = rconn.execute(
+                        f"""
+                        SELECT COUNT(*),
+                               SUM(CASE WHEN COALESCE(provenance_class,'')='EXCHANGE_OFFICIAL' THEN 1 ELSE 0 END),
+                               SUM(CASE WHEN COALESCE(provenance_class,'') IN ('VENDOR_OBSERVED','VENDOR_ADJUSTED') THEN 1 ELSE 0 END),
+                               MIN(trading_date), MAX(trading_date)
+                        FROM ohlcv_daily WHERE symbol = ? AND {sql_verified_live_analytics_filter()}
+                        """,
+                        (sym,),
+                    ).fetchone()
+                tot_o = int(o_row[0] or 0) if o_row else len(insert_rows)
+                off_o = int(o_row[1] or 0) if o_row else 0
+                vend_o = int(o_row[2] or 0) if o_row else len(insert_rows)
+                record_domain_watermark(
+                    db_mgr, sym, "ohlcv",
+                    source="YFINANCE_DYNAMIC_BACKFILL",
+                    provenance_class="MIXED_OFFICIAL_VENDOR" if off_o > 0 and vend_o > 0 else ("EXCHANGE_OFFICIAL" if off_o > 0 else "VENDOR_OBSERVED"),
+                    status="CURRENT" if tot_o >= 240 else "PARTIAL",
+                    rows_count=tot_o, official_rows=off_o, vendor_rows=vend_o,
+                    min_date=o_row[3] if o_row else candles[0]["time"],
+                    max_date=o_row[4] if o_row else latest_date,
+                    attempt_at=now_iso, success_at=now_iso, now_iso=now_iso,
+                )
+                if fac_res.get("total_rows", 0) > 0:
+                    record_domain_watermark(
+                        db_mgr, sym, "factors",
+                        source="vectorized_factor_calculator",
+                        provenance_class="DERIVED_FROM_OHLCV",
+                        status=fac_res["status"],
+                        rows_count=fac_res["total_rows"], official_rows=fac_res["total_rows"], vendor_rows=0,
+                        min_date=fac_res["min_date"], max_date=fac_res["max_date"],
+                        attempt_at=now_iso, success_at=now_iso, now_iso=now_iso,
+                    )
+                mark_domain_dirty(["ohlcv", "factors"])
+            except Exception as wm_err:
+                logger.debug(f"Domain watermark update skipped after sparse backfill for {sym}: {wm_err}")
             try:
                 from src.api.main import invalidate_screener_cache
                 invalidate_screener_cache()
@@ -1825,6 +1867,132 @@ def get_system_universe_audit(
         raise HTTPException(status_code=500, detail=f"Failed to compute universe data audit: {str(e)}")
 
 
+@router.get("/system/data-coverage")
+@router.get("/api/v1/system/data-coverage")
+def get_system_data_coverage(
+    symbol: Optional[str] = Query(None, description="Optional ticker symbol filter (e.g. DSSL, HAL)"),
+    domain: Optional[str] = Query(None, description="Optional domain filter: ohlcv | quarterly | factors | reference"),
+    status: Optional[str] = Query(None, description="Optional status filter: CURRENT | STALE | PARTIAL | UNAVAILABLE | PENDING | FAILED"),
+    limit: int = Query(100, ge=0, le=2000),
+    offset: int = Query(0, ge=0),
+):
+    """
+    Unified API-backed domain data coverage, provenance, retry queue, and redeploy-durability inspector.
+    """
+    from src.quant.universe_audit import build_domain_coverage_report
+
+    try:
+        return sanitize_for_json(
+            build_domain_coverage_report(
+                DATABASE_PATH,
+                symbol=symbol,
+                domain=domain,
+                status_filter=status,
+                limit=limit,
+                offset=offset,
+            )
+        )
+    except Exception as e:
+        logger.error(f"Domain data coverage error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to compute domain data coverage: {str(e)}")
+
+
+class BackfillEnqueueBody(BaseModel):
+    symbols: Optional[List[str]] = None
+    domains: Optional[List[str]] = None
+    priority: int = 50
+    limit: int = 200
+    force: bool = False
+
+
+class BackfillRunBody(BaseModel):
+    max_items: int = 10
+    domains: Optional[List[str]] = None
+    rate_limit_delay: float = 0.25
+    persist_durable: bool = True
+
+
+@router.post("/system/backfill/enqueue")
+@router.post("/api/v1/system/backfill/enqueue")
+def enqueue_domain_backfill(
+    payload: Optional[BackfillEnqueueBody] = None,
+    _auth: str = Depends(verify_admin_or_sync_auth),
+):
+    """Enqueues missing/stale (symbol, domain) units into durable data_backfill_queue."""
+    from src.data.domain_pipeline import SUPPORTED_DOMAINS, enqueue_backfill_tasks
+
+    body = payload or BackfillEnqueueBody()
+    doms = [d.strip().lower() for d in (body.domains or ["quarterly", "ohlcv", "factors"]) if d.strip().lower() in SUPPORTED_DOMAINS]
+    if not doms:
+        raise HTTPException(status_code=400, detail="No valid domains specified.")
+
+    db = DatabaseManager(DATABASE_PATH)
+    target_syms = [s.strip().upper() for s in (body.symbols or []) if s and s.strip()]
+    if not target_syms:
+        with db.get_readonly_connection() as conn:
+            if "quarterly" in doms:
+                rows = conn.execute(
+                    """
+                    SELECT s.symbol FROM securities_master s
+                    LEFT JOIN (
+                        SELECT symbol, COUNT(*) AS cnt FROM financial_statements_quarterly GROUP BY symbol
+                    ) q ON q.symbol = s.symbol
+                    WHERE s.is_active = 1 AND COALESCE(q.cnt, 0) = 0
+                    ORDER BY s.is_nifty50 DESC, s.symbol ASC
+                    LIMIT ?
+                    """,
+                    (max(1, min(int(body.limit), 2000)),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT symbol FROM securities_master
+                    WHERE is_active = 1
+                    ORDER BY is_nifty50 DESC, symbol ASC
+                    LIMIT ?
+                    """,
+                    (max(1, min(int(body.limit), 2000)),),
+                ).fetchall()
+            target_syms = [str(r[0]) for r in rows]
+
+    res = enqueue_backfill_tasks(
+        db,
+        target_syms,
+        doms,
+        priority=body.priority,
+        force=body.force,
+    )
+    return sanitize_for_json(res)
+
+
+@router.post("/system/backfill/run")
+@router.post("/api/v1/system/backfill/run")
+def run_domain_backfill_batch(
+    payload: Optional[BackfillRunBody] = None,
+    _auth: str = Depends(verify_admin_or_sync_auth),
+):
+    """Executes a bounded, rate-limited batch from data_backfill_queue with durable Azure sync."""
+    from src.data.domain_pipeline import DomainDataPipeline, SUPPORTED_DOMAINS
+
+    body = payload or BackfillRunBody()
+    bounded_items = max(1, min(int(body.max_items), 50))
+    doms = [d.strip().lower() for d in (body.domains or list(SUPPORTED_DOMAINS)) if d.strip().lower() in SUPPORTED_DOMAINS]
+    db = DatabaseManager(DATABASE_PATH)
+    pipeline = DomainDataPipeline(db)
+    res = pipeline.process_queue(
+        max_items=bounded_items,
+        domains=doms,
+        rate_limit_delay=max(0.0, min(float(body.rate_limit_delay), 5.0)),
+        persist_durable=bool(body.persist_durable),
+    )
+    try:
+        from src.api.main import invalidate_screener_cache
+        invalidate_screener_cache()
+    except Exception:
+        pass
+    return sanitize_for_json(res)
+
+
 def build_deployment_consistency_report(db_path: str = DATABASE_PATH) -> Dict[str, Any]:
     """
     Post-deploy / cold-start consistency inspector verifying screener universe coverage,
@@ -2290,6 +2458,35 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
         except Exception:
             pass
 
+        durable_persisted = False
+        durable_flush_info: Optional[Dict[str, Any]] = None
+        if bars_inserted_total > 0 or not factor_refresh_error:
+            try:
+                from src.data.domain_pipeline import record_domain_watermark
+                from src.storage.durable_state import flush_domain_deltas_sync, mark_domain_dirty
+
+                wm_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                for sym_u in sorted(set(all_unavailable))[:50]:
+                    record_domain_watermark(
+                        manager.db,
+                        sym_u,
+                        "ohlcv",
+                        source="yfinance_expander",
+                        provenance_class="NONE",
+                        status="UNAVAILABLE",
+                        rows_count=0,
+                        attempt_at=wm_ts,
+                        last_error="UNAVAILABLE_FROM_PROVIDER",
+                        error_code="UPSTREAM_EMPTY",
+                        now_iso=wm_ts,
+                    )
+                if bars_inserted_total > 0:
+                    mark_domain_dirty(["ohlcv", "factors"])
+                    durable_flush_info = flush_domain_deltas_sync(["ohlcv", "factors"])
+                    durable_persisted = bool(isinstance(durable_flush_info, dict) and durable_flush_info.get("synced"))
+            except Exception as dur_err:
+                logger.debug(f"[CLOUD-INGEST] Durable domain delta flush note: {dur_err}")
+
         if not job_timed_out and not rss_halted and _deadline_exceeded():
             job_timed_out = True
 
@@ -2369,6 +2566,8 @@ def run_cloud_safe_ingestion(target_symbols: Optional[List[str]] = None) -> None
             "vendor_sync_ready": data_ready,
             "exchange_official_ready": False,
             "readiness_scope": "PROVISIONAL_VENDOR_SYNC" if data_ready else "NOT_READY",
+            "durable_persisted": durable_persisted,
+            "durable_flush": durable_flush_info,
             "ml_promoted": False,
             "dispatch_attempted": dispatch_attempted,
             "dispatch_accepted": False if dispatch_attempted else None,

@@ -198,6 +198,105 @@ def ensure_core_tables_exist(conn: sqlite3.Connection):
         );
     """)
 
+    ensure_domain_pipeline_tables(conn)
+
+
+def ensure_domain_pipeline_tables(conn: sqlite3.Connection) -> None:
+    """
+    Guarantees durable per-symbol/domain watermarks and resumable backfill queue tables exist.
+    Safe and idempotent; does not alter PRAGMA user_version or snapshot schema_version=25.
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS data_domain_watermarks (
+            symbol TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            source TEXT,
+            provenance_class TEXT,
+            status TEXT NOT NULL DEFAULT 'UNAVAILABLE',
+            rows_count INTEGER NOT NULL DEFAULT 0,
+            official_rows INTEGER NOT NULL DEFAULT 0,
+            vendor_rows INTEGER NOT NULL DEFAULT 0,
+            min_date TEXT,
+            max_date TEXT,
+            last_attempt_at TEXT,
+            last_success_at TEXT,
+            next_retry_at TEXT,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            error_code TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (symbol, domain)
+        );
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ddw_domain_status ON data_domain_watermarks(domain, status);"
+    )
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS data_backfill_queue (
+            queue_id TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            priority INTEGER NOT NULL DEFAULT 50,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            next_retry_at TEXT,
+            last_attempt_at TEXT,
+            last_error TEXT,
+            rows_written INTEGER NOT NULL DEFAULT 0,
+            source_attempted TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(symbol, domain)
+        );
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dbq_status_prio ON data_backfill_queue(status, next_retry_at, priority, created_at);"
+    )
+
+    # Relax legacy NOT NULL constraints on financial_statements_quarterly numerical fields
+    # so genuinely unavailable items (e.g., bank EBITDA, partial filings) store SQL NULL instead of 0.0.
+    try:
+        fsq_info = conn.execute("PRAGMA table_info('financial_statements_quarterly')").fetchall()
+        nullable_targets = {"revenue", "ebitda", "net_profit", "eps", "total_debt", "total_equity"}
+        if fsq_info and any(str(r[1]) in nullable_targets and int(r[3] or 0) == 1 for r in fsq_info):
+            col_defs = []
+            col_names = []
+            for r in fsq_info:
+                c_name = str(r[1])
+                c_type = str(r[2] or "REAL")
+                not_null = int(r[3] or 0) == 1 and c_name not in nullable_targets
+                dflt = r[4]
+                parts = [f'"{c_name}"', c_type]
+                if not_null:
+                    parts.append("NOT NULL")
+                if dflt is not None:
+                    parts.append(f"DEFAULT {dflt}")
+                col_defs.append(" ".join(parts))
+                col_names.append(f'"{c_name}"')
+            col_list = ", ".join(col_names)
+            conn.execute("DROP TABLE IF EXISTS financial_statements_quarterly__nullable_tmp;")
+            conn.execute(
+                f"""
+                CREATE TABLE financial_statements_quarterly__nullable_tmp (
+                    {", ".join(col_defs)},
+                    PRIMARY KEY (symbol, period_end_date),
+                    FOREIGN KEY (symbol) REFERENCES securities_master(symbol)
+                );
+                """
+            )
+            conn.execute(
+                f"INSERT INTO financial_statements_quarterly__nullable_tmp ({col_list}) "
+                f"SELECT {col_list} FROM financial_statements_quarterly;"
+            )
+            conn.execute("DROP TABLE financial_statements_quarterly;")
+            conn.execute("ALTER TABLE financial_statements_quarterly__nullable_tmp RENAME TO financial_statements_quarterly;")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fsq_sym_ped_desc ON financial_statements_quarterly(symbol, period_end_date DESC);"
+            )
+    except Exception as exc:
+        logger.debug("financial_statements_quarterly nullable normalization notice: %s", exc)
+
 
 def repair_null_ret_20d(target: Any) -> int:
     """
@@ -848,8 +947,10 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
                 # Restore durable user state BEFORE verifying model deployments & default watchlists
                 try:
                     from src.storage.durable_state import DurableStateManager
-                    durable_res = DurableStateManager.get_instance(db=db).restore_on_startup()
+                    dsm = DurableStateManager.get_instance(db=db)
+                    durable_res = dsm.restore_on_startup()
                     stats["durable_state"] = durable_res
+                    stats["domain_deltas"] = dsm.restore_domain_deltas()
                 except Exception as e:
                     logger.warning(f"Durable state restore non-fatal notice: {e}")
 
@@ -926,11 +1027,13 @@ def hydrate_initial_cloud_database(db_path: str = "data/market_lab.db") -> Dict[
         # Ensure no null ret_20d values remain in quant_factors_daily
         repair_null_ret_20d(db)
 
-        # Phase 1: Restore durable user state from Azure Blob Storage if configured
+        # Phase 1: Restore durable user state and domain deltas from Azure Blob Storage if configured
         try:
             from src.storage.durable_state import DurableStateManager
-            durable_res = DurableStateManager.get_instance(db=db).restore_on_startup()
+            dsm = DurableStateManager.get_instance(db=db)
+            durable_res = dsm.restore_on_startup()
             stats["durable_state"] = durable_res
+            stats["domain_deltas"] = dsm.restore_domain_deltas()
         except Exception as e:
             logger.warning(f"Durable state restore non-fatal notice: {e}")
 

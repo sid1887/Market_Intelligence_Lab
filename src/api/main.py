@@ -295,9 +295,13 @@ async def lifespan(app: FastAPI):
                 pass
         try:
             from src.storage.durable_state import DurableStateManager
-            flushed = DurableStateManager.get_instance().flush_sync()
+            dsm = DurableStateManager.get_instance()
+            flushed = dsm.flush_sync()
+            dom_flushed = dsm.flush_domain_deltas()
             if not flushed:
                 logger.info("Shutdown durable state flush_sync() returned False (clean or no cloud backend).")
+            if isinstance(dom_flushed, dict) and dom_flushed.get("uploaded"):
+                logger.info(f"Shutdown durable domain deltas flushed: {list(dom_flushed['uploaded'].keys())}")
         except Exception as flush_err:
             logger.warning(f"Shutdown durable state flush_sync() failed non-fatally: {flush_err}")
 

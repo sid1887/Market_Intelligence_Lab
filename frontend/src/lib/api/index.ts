@@ -2014,6 +2014,134 @@ export async function fetchTournamentSummary(): Promise<TournamentSummary> {
   return (await res.json()) as TournamentSummary;
 }
 
+export type DomainStatusState =
+  | "CURRENT"
+  | "STALE"
+  | "PARTIAL"
+  | "UNAVAILABLE"
+  | "PENDING"
+  | "FAILED"
+  | "NOT_IN_UNIVERSE"
+  | string;
 
+export interface DomainSourceCatalogEntry {
+  primary_source: string;
+  secondary_source?: string;
+  fallback_source?: string | null;
+  provenance_class: string;
+  historical_depth: string;
+  rate_limit: string;
+  licensing_terms: string;
+  free_source_viable: boolean;
+  notes?: string;
+}
+
+export interface DomainCardSummary {
+  domain: string;
+  status: DomainStatusState;
+  active_universe_count: number;
+  covered_symbols: number;
+  status_breakdown: Record<string, number>;
+  total_rows: number;
+  official_rows: number;
+  vendor_rows: number;
+  min_date: string | null;
+  max_date: string | null;
+  survives_redeploy: boolean;
+  persistence_mode: string;
+  last_durable_sync_at: string | null;
+  source_catalog: DomainSourceCatalogEntry;
+}
+
+export interface SymbolDomainEntry {
+  domain: string;
+  status: DomainStatusState;
+  source: string;
+  provenance_class: string;
+  rows_count: number;
+  official_rows: number;
+  vendor_rows: number;
+  min_date: string | null;
+  max_date: string | null;
+  last_attempt_at: string | null;
+  last_success_at: string | null;
+  next_retry_at: string | null;
+  last_error: string | null;
+  queue_status: string | null;
+  survives_redeploy: boolean;
+}
+
+export interface SymbolDomainCoverage {
+  symbol: string;
+  in_universe: boolean;
+  isin: string | null;
+  company_name: string | null;
+  sector: string | null;
+  domains: Record<string, SymbolDomainEntry>;
+}
+
+export interface DomainQueueFailure {
+  symbol: string;
+  domain: string;
+  queue_status: string;
+  attempt_count: number;
+  next_retry_at: string | null;
+  last_error: string | null;
+  updated_at: string | null;
+}
+
+export interface DomainCoverageSummary {
+  active_universe_count: number;
+  common_verified_session_date: string | null;
+  common_verified_session_symbols: number;
+  latest_ohlcv_date: string | null;
+  ohlcv_depth_distribution: Record<string, number>;
+  ohlcv_freshness_distribution: Record<string, number>;
+  domains: Record<string, DomainCardSummary>;
+  durability: {
+    durable_state_status: string;
+    durable_backends_active: string[];
+    azure_blob_configured: boolean;
+    survives_redeploy: boolean;
+    dirty_domains: string[];
+    last_domain_flush_at: string | null;
+  };
+  queue: {
+    counts: Record<string, number>;
+    recent_failures: DomainQueueFailure[];
+  };
+  sources: Record<string, DomainSourceCatalogEntry>;
+}
+
+export interface DomainCoverageResponse {
+  summary: DomainCoverageSummary;
+  total_matched: number;
+  offset: number;
+  limit: number;
+  symbols: SymbolDomainCoverage[];
+}
+
+export async function fetchSystemDataCoverage(params?: {
+  symbol?: string;
+  domain?: string;
+  statusFilter?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<DomainCoverageResponse> {
+  const qs = new URLSearchParams();
+  if (params?.symbol) qs.set("symbol", params.symbol.trim().toUpperCase());
+  if (params?.domain) qs.set("domain", params.domain);
+  if (params?.statusFilter) qs.set("status_filter", params.statusFilter);
+  if (typeof params?.limit === "number") qs.set("limit", String(params.limit));
+  if (typeof params?.offset === "number") qs.set("offset", String(params.offset));
+  const query = qs.toString();
+  const url = `${API_BASE}/system/data-coverage${query ? `?${query}` : ""}`;
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) {
+    const errorText = await res.text();
+    throw new Error(`Failed to fetch Domain Coverage (${res.status}): ${errorText}`);
+  }
+  return (await res.json()) as DomainCoverageResponse;
+}
 
 

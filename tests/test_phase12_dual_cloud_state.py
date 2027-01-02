@@ -3896,3 +3896,632 @@ def test_azure_blob_client_entra_auth_connection_string_compat_and_fail_closed(m
     monkeypatch.setattr(urllib.request, "urlopen", _http_403)
     assert hosted_client.upload_blob("mil-durable-state", "probe.bin", b"abc") is False
     assert hosted_client.download_blob("mil-durable-state", "probe.bin") is None
+
+
+def test_domain_pipeline_persistence_across_restart_retry_and_provenance(tmp_path, monkeypatch):
+    """
+    End-to-end verification for the durable 4-domain pipeline:
+      1. Enqueue idempotency & non-silent queue transitions (RETRY_WAIT backoff, UNAVAILABLE_UPSTREAM).
+      2. Official NSE Ind-AS XBRL XML parsing & NULL EBITDA preservation (never coerced to 0).
+      3. Provenance quarantine (EXCHANGE_OFFICIAL never overwritten by VENDOR_OBSERVED).
+      4. Idempotent reruns (no duplicate OHLCV, quarterly, or factor rows).
+      5. Cold-start restart survival via Azure durable domain deltas.
+      6. API inspector (/system/data-coverage), non-null ohlcv_covered_symbols on /system/data-readiness,
+         and truthful DSSL/HAL quarterly_status states.
+    """
+    import pytest
+    from datetime import date, datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    import src.api.main as main_mod
+    import src.api.routes_market as rm_mod
+    from src.api.main import app
+    from src.api.utils import get_db_connection
+    from src.data.domain_pipeline import (
+        DomainDataPipeline,
+        enqueue_backfill_tasks,
+        parse_nse_xbrl_quarterly_xml,
+    )
+    from src.storage.database import DatabaseManager
+    from src.storage.durable_state import DurableStateManager
+
+    # Fake in-memory Azure container so durable domain deltas round-trip cleanly
+    fake_blobs: dict[str, bytes] = {}
+
+    class _FakeAzureClient:
+        is_configured = True
+
+        def upload_blob(self, container: str, blob_name: str, data: bytes, content_type: str = "application/octet-stream") -> bool:
+            fake_blobs[f"{container}/{blob_name}"] = bytes(data)
+            return True
+
+        def download_blob(self, container: str, blob_name: str):
+            return fake_blobs.get(f"{container}/{blob_name}")
+
+        def get_blob_metadata(self, container: str, blob_name: str):
+            return {"etag": "mock"} if f"{container}/{blob_name}" in fake_blobs else None
+
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", "AccountName=mockacct;AccountKey=bW9ja2tleQ==;EndpointSuffix=core.windows.net")
+    DurableStateManager._instance = None
+
+    db1_path = str(tmp_path / "pipeline_pre_restart.db")
+    db1 = DatabaseManager(db1_path)
+    db1.init_schema()
+
+    with db1.write_transaction() as conn:
+        conn.executemany(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) VALUES (?, ?, ?, ?, ?, ?, '2026-12-31T00:00:00Z', 1)",
+            [
+                ("HAL", "INE066F01020", "Hindustan Aeronautics Ltd", "Capital Goods", "Capital Goods", "Capital Goods"),
+                ("DSSL", "INE000000001", "Dynacons Systems & Solutions Ltd", "IT", "IT Services", "IT"),
+                ("HDFCBANK", "INE040A01034", "HDFC Bank Ltd", "Financial Services", "Banks", "Financial Services"),
+            ],
+        )
+        # Seed HAL with 202 official bars
+        d0 = date(2026, 3, 1)
+        hal_bars = []
+        for i in range(202):
+            dt_s = (d0 + timedelta(days=i)).isoformat()
+            hal_bars.append(
+                (
+                    "HAL", dt_s, "EQ",
+                    4000.0 + i, 4050.0 + i, 3980.0 + i, 4020.0 + i,
+                    100000 + i * 10, 4020.0 + i, "nse_bhavcopy",
+                    "EXCHANGE_OFFICIAL", "RAW_EXCHANGE", "final_settled", 0, 1, 1,
+                )
+            )
+        conn.executemany(
+            """
+            INSERT INTO ohlcv_daily (
+                symbol, trading_date, series, open, high, low, close, volume, adj_close,
+                source, provenance_class, price_basis, data_status, is_synthetic,
+                is_eligible_for_training, is_eligible_for_live_analytics
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            hal_bars,
+        )
+
+    dsm1 = DurableStateManager(db=db1)
+    dsm1.client = _FakeAzureClient()
+    DurableStateManager._instance = dsm1
+
+    # Verify NSE Ind-AS XBRL XML parser extracts Crore values & omits EBITDA for financial companies
+    sample_xbrl = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+                xmlns:in-bse-fin="http://www.bseindia.com/xbrl/fin/2020-03-31/in-bse-fin">
+      <xbrli:context id="ctx_dur">
+        <xbrli:period><xbrli:startDate>2026-07-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="ctx_inst">
+        <xbrli:period><xbrli:instant>2026-09-30</xbrli:instant></xbrli:period>
+      </xbrli:context>
+      <in-bse-fin:DateOfEndOfReportingPeriod contextRef="ctx_dur">2026-09-30</in-bse-fin:DateOfEndOfReportingPeriod>
+      <in-bse-fin:RevenueFromOperations contextRef="ctx_dur">3255000000</in-bse-fin:RevenueFromOperations>
+      <in-bse-fin:ProfitBeforeTax contextRef="ctx_dur">310000000</in-bse-fin:ProfitBeforeTax>
+      <in-bse-fin:FinanceCosts contextRef="ctx_dur">20000000</in-bse-fin:FinanceCosts>
+      <in-bse-fin:DepreciationDepletionAndAmortisationExpense contextRef="ctx_dur">15000000</in-bse-fin:DepreciationDepletionAndAmortisationExpense>
+      <in-bse-fin:ProfitLossForPeriod contextRef="ctx_dur">240000000</in-bse-fin:ProfitLossForPeriod>
+      <in-bse-fin:DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations contextRef="ctx_dur">18.45</in-bse-fin:DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations>
+      <in-bse-fin:TotalEquity contextRef="ctx_inst">2400000000</in-bse-fin:TotalEquity>
+    </xbrli:xbrl>
+    """
+    parsed_nonfin = parse_nse_xbrl_quarterly_xml(
+        "DSSL",
+        sample_xbrl,
+        source_url="https://nsearchives.nseindia.com/corporate/xbrl/INTEGRATED_FILING_INDAS_1.xml",
+        is_financial_sector=False,
+    )
+    assert parsed_nonfin is not None
+    assert parsed_nonfin["revenue"] == pytest.approx(325.5)
+    assert parsed_nonfin["ebitda"] == pytest.approx(34.5)  # (31 + 2 + 1.5) Cr
+    assert parsed_nonfin["net_profit"] == pytest.approx(24.0)
+    assert parsed_nonfin["eps"] == pytest.approx(18.45)
+
+    parsed_fin = parse_nse_xbrl_quarterly_xml(
+        "HDFCBANK",
+        sample_xbrl,
+        source_url="https://nsearchives.nseindia.com/corporate/xbrl/INTEGRATED_FILING_INDAS_2.xml",
+        is_financial_sector=True,
+    )
+    assert parsed_fin is not None
+    assert parsed_fin["ebitda"] is None  # Financial company EBITDA must remain NULL, not 0.0!
+
+    # Enqueue backfill tasks for DSSL & HAL, verifying idempotent deduplication
+    enq1 = enqueue_backfill_tasks(db1, ["DSSL", "HAL"], domains=["ohlcv", "quarterly", "factors"])
+    assert enq1["enqueued"] == 6
+    enq2 = enqueue_backfill_tasks(db1, ["DSSL", "HAL"], domains=["ohlcv", "quarterly", "factors"])
+    assert enq2["enqueued"] == 0
+    assert enq2["skipped"] == 6
+
+    # Attempt 1: simulate HTTP 503 on DSSL OHLCV and 0-row upstream unavailable on HAL quarterly
+    attempts = {"dssl_ohlcv": 0}
+
+    def _ohlcv_fetcher(sym: str):
+        if sym == "DSSL":
+            attempts["dssl_ohlcv"] += 1
+            if attempts["dssl_ohlcv"] == 1:
+                return [], "HTTP 503 Service Unavailable"
+            bars = []
+            d_start = date(2026, 2, 1)
+            for i in range(260):
+                dt_s = (d_start + timedelta(days=i)).isoformat()
+                bars.append({
+                    "symbol": "DSSL",
+                    "trading_date": dt_s,
+                    "series": "EQ",
+                    "open": 900.0 + i,
+                    "high": 920.0 + i,
+                    "low": 890.0 + i,
+                    "close": 910.0 + i,
+                    "ltp": 910.0 + i,
+                    "volume": 50000 + i * 5,
+                    "adj_close": 910.0 + i,
+                    "source": "YFINANCE_DYNAMIC_BACKFILL",
+                    "auto_adjust": False,
+                })
+            return bars, None
+        # For HAL, try overlapping vendor bar on existing EXCHANGE_OFFICIAL date 2026-03-01
+        return [{
+            "symbol": "HAL",
+            "trading_date": "2026-03-01",
+            "series": "EQ",
+            "open": 999.0,
+            "high": 999.0,
+            "low": 999.0,
+            "close": 999.0,
+            "ltp": 999.0,
+            "volume": 1,
+            "adj_close": 999.0,
+            "source": "YFINANCE_DYNAMIC_BACKFILL",
+            "auto_adjust": False,
+        }], None
+
+    def _quarterly_fetcher(sym: str, is_fin: bool):
+        if sym == "DSSL":
+            return [parsed_nonfin], "NSE_INTEGRATED_XBRL", None
+        return [], "UNAVAILABLE_UPSTREAM", None
+
+    pipe = DomainDataPipeline(db1, ohlcv_fetcher=_ohlcv_fetcher, quarterly_fetcher=_quarterly_fetcher)
+    t0 = datetime(2027, 1, 1, 10, 0, tzinfo=timezone.utc)
+    res1 = pipe.process_queue(max_items=10, domains=["ohlcv", "quarterly", "factors"], rate_limit_delay=0.0, now_dt=t0)
+    assert res1["retry_wait"] >= 1
+    assert res1["unavailable_upstream"] >= 1
+
+    # Verify DSSL OHLCV entered RETRY_WAIT (not silently marked SUCCEEDED), HAL quarterly is UNAVAILABLE_UPSTREAM
+    with db1.get_readonly_connection() as conn:
+        dssl_q = conn.execute(
+            "SELECT status, next_retry_at, last_error FROM data_backfill_queue WHERE symbol='DSSL' AND domain='ohlcv'"
+        ).fetchone()
+        assert dssl_q["status"] == "RETRY_WAIT"
+        assert dssl_q["next_retry_at"] is not None
+        assert "503" in str(dssl_q["last_error"])
+
+        hal_q = conn.execute(
+            "SELECT status, last_error FROM data_backfill_queue WHERE symbol='HAL' AND domain='quarterly'"
+        ).fetchone()
+        assert hal_q["status"] == "UNAVAILABLE_UPSTREAM"
+
+        # Verify HAL EXCHANGE_OFFICIAL row was NOT overwritten by vendor bar
+        hal_bar = conn.execute(
+            "SELECT close, provenance_class FROM ohlcv_daily WHERE symbol='HAL' AND trading_date='2026-03-01'"
+        ).fetchone()
+        assert hal_bar["close"] == pytest.approx(4020.0)
+        assert hal_bar["provenance_class"] == "EXCHANGE_OFFICIAL"
+
+    # Attempt 2 at t0 + 60s (past 30s backoff): DSSL OHLCV succeeds & recompute factors + flush Azure deltas
+    t1 = t0 + timedelta(seconds=60)
+    res2 = pipe.process_queue(max_items=10, domains=["ohlcv", "factors"], rate_limit_delay=0.0, now_dt=t1)
+    assert res2["succeeded"] >= 1
+
+    # Re-enqueue with force=True and re-run DSSL OHLCV & quarterly -> verify 0 duplicate rows created!
+    enqueue_backfill_tasks(db1, ["DSSL"], domains=["ohlcv", "quarterly"], force=True)
+    pipe.process_queue(max_items=10, domains=["ohlcv", "quarterly", "factors"], rate_limit_delay=0.0, now_dt=t1 + timedelta(seconds=10))
+    with db1.get_readonly_connection() as conn:
+        dssl_o_cnt = conn.execute("SELECT COUNT(*) FROM ohlcv_daily WHERE symbol='DSSL'").fetchone()[0]
+        dssl_q_cnt = conn.execute("SELECT COUNT(*) FROM financial_statements_quarterly WHERE symbol='DSSL'").fetchone()[0]
+        dssl_f_cnt = conn.execute("SELECT COUNT(*) FROM quant_factors_daily WHERE symbol='DSSL'").fetchone()[0]
+        assert dssl_o_cnt == 260
+        assert dssl_q_cnt == 1
+        assert dssl_f_cnt == 260
+
+    flush_res = dsm1.flush_domain_deltas(domains=["ohlcv", "quarterly", "factors", "reference"])
+    assert flush_res["synced"] is True
+    assert set(flush_res["uploaded"].keys()) == {"ohlcv", "quarterly", "factors", "reference"}
+
+    # Simulate fresh Render container cold start on an empty DB2 and restore durable domain deltas
+    db2_path = str(tmp_path / "pipeline_post_restart.db")
+    db2 = DatabaseManager(db2_path)
+    db2.init_schema()
+    with db2.write_transaction() as conn:
+        conn.executemany(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) VALUES (?, ?, ?, ?, ?, ?, '2026-12-31T00:00:00Z', 1)",
+            [
+                ("DSSL", "INE000000001", "Dynacons Systems & Solutions Ltd", "IT", "IT Services", "IT"),
+                ("HAL", "INE066F01020", "Hindustan Aeronautics Ltd", "Capital Goods", "Capital Goods", "Capital Goods"),
+            ],
+        )
+
+    dsm2 = DurableStateManager(db=db2)
+    dsm2.client = _FakeAzureClient()
+    DurableStateManager._instance = dsm2
+
+    restored = dsm2.restore_domain_deltas()
+    assert restored["status"] == "RESTORED"
+    assert restored["rejected"] == {}
+    assert restored["restored"]["ohlcv"]["ohlcv_daily"] >= 260
+    assert restored["restored"]["quarterly"]["financial_statements_quarterly"] == 1
+    assert restored["restored"]["factors"]["quant_factors_daily"] >= 260
+
+    monkeypatch.setattr(rm_mod, "DATABASE_PATH", db2_path)
+    monkeypatch.setattr(main_mod, "DATABASE_PATH", db2_path)
+    monkeypatch.setattr(rm_mod, "sync_yfinance_history_for_symbol", lambda sym: None)
+
+    # Verify HTTP endpoints against restored DB2
+    def _override_db():
+        with db2.get_readonly_connection() as conn:
+            yield conn
+
+    app.dependency_overrides[get_db_connection] = _override_db
+    try:
+        client = TestClient(app)
+        cov_resp = client.get("/api/v1/system/data-coverage?symbol=DSSL")
+        assert cov_resp.status_code == 200
+        cov = cov_resp.json()
+        assert cov["summary"]["durability"]["survives_redeploy"] is True
+        assert cov["symbols"][0]["symbol"] == "DSSL"
+        assert cov["symbols"][0]["domains"]["ohlcv"]["rows_count"] == 260
+        assert cov["symbols"][0]["domains"]["ohlcv"]["status"] == "CURRENT"
+        assert cov["symbols"][0]["domains"]["quarterly"]["rows_count"] == 1
+        assert cov["symbols"][0]["domains"]["quarterly"]["status"] == "CURRENT"
+
+        dr_resp = client.get("/api/v1/system/data-readiness")
+        assert dr_resp.status_code == 200
+        dr_json = dr_resp.json()
+        assert isinstance(dr_json["ohlcv_covered_symbols"], int)
+        assert dr_json["ohlcv_covered_symbols"] >= 2
+
+        dssl_ts = client.get("/api/v1/stocks/DSSL/tearsheet").json()
+        assert dssl_ts["quarterly_status"]["status"] == "AVAILABLE"
+        assert dssl_ts["quarterly_status"]["survives_redeploy"] is True
+        assert dssl_ts["quarterly_statements"][0]["revenue"] == pytest.approx(325.5)
+
+        hal_ts = client.get("/api/v1/stocks/HAL/tearsheet").json()
+        assert hal_ts["quarterly_status"]["status"] == "UNAVAILABLE"
+        assert "NO_QUARTERLY_FILINGS_RETURNED" in str(hal_ts["quarterly_status"]["last_error"])
+
+        # Enqueue & run endpoints respond without writing protected workspace DB
+        enq_api = client.post("/api/v1/system/backfill/enqueue", json={"symbols": ["HAL"], "domains": ["reference"]})
+        assert enq_api.status_code == 200
+        assert enq_api.json()["enqueued"] == 1
+    finally:
+        app.dependency_overrides.pop(get_db_connection, None)
+        DurableStateManager._instance = None
+
+
+def test_domain_delta_durability_dirty_retention_fail_closed_checksum_and_cas_lock(tmp_path, monkeypatch):
+    """
+    Verifies all three concrete durability fixes in DurableStateManager / AzureBlobClient:
+      1. Dirty flags are retained when metadata pointer upload fails, and cleared only after both succeed.
+      2. restore_domain_deltas fails closed when metadata is missing, corrupt, or lacks domain sha256.
+      3. Concurrent writers serialize via distributed writer lock and preserve sibling pointers via 412 CAS.
+      4. SharedKey signing incorporates If-Match and If-None-Match in canonical slots 9 & 10.
+    """
+    import datetime as dt_mod
+    import json
+    from src.storage.database import DatabaseManager
+    from src.storage.durable_state import (
+        AzureBlobClient,
+        CONTAINER_NAME,
+        DOMAIN_DELTA_META_BLOB,
+        DOMAIN_WRITER_LOCK_BLOB,
+        DurableStateManager,
+    )
+
+    # 1. SharedKey conditional header signing check
+    fake_key_b64 = "dGVzdGtleTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
+    sk = AzureBlobClient(
+        connection_string=f"AccountName=milstatearchive74b8;AccountKey={fake_key_b64};EndpointSuffix=core.windows.net"
+    )
+    sig_plain = sk._sign_request("PUT", "/mil-durable-state/x.json", {"x-ms-date": "Thu, 01 Jan 2027 00:00:00 GMT", "Content-Length": "2", "Content-Type": "application/json"})
+    sig_if_match = sk._sign_request("PUT", "/mil-durable-state/x.json", {"x-ms-date": "Thu, 01 Jan 2027 00:00:00 GMT", "Content-Length": "2", "Content-Type": "application/json", "If-Match": '"etag-1"'})
+    sig_if_none = sk._sign_request("PUT", "/mil-durable-state/x.json", {"x-ms-date": "Thu, 01 Jan 2027 00:00:00 GMT", "Content-Length": "2", "Content-Type": "application/json", "If-None-Match": "*"})
+    assert sig_plain != sig_if_match
+    assert sig_plain != sig_if_none
+    assert sig_if_match != sig_if_none
+
+    class _ETagFakeAzureClient:
+        is_configured = True
+
+        def __init__(self):
+            self.blobs: dict[str, tuple[bytes, str]] = {}
+            self.seq = 0
+            self.fail_meta_put = False
+            self.on_before_meta_put = None
+
+        def _next_etag(self) -> str:
+            self.seq += 1
+            return f'"etag-{self.seq}"'
+
+        def upload_blob_conditional(self, container: str, blob_name: str, data: bytes, content_type: str = "application/octet-stream", *, if_match=None, if_none_match=None):
+            key = f"{container}/{blob_name}"
+            if blob_name == DOMAIN_DELTA_META_BLOB and self.on_before_meta_put is not None:
+                cb = self.on_before_meta_put
+                self.on_before_meta_put = None
+                cb(self)
+            if blob_name == DOMAIN_DELTA_META_BLOB and self.fail_meta_put:
+                return False, None, 500
+            cur = self.blobs.get(key)
+            if if_none_match == "*" and cur is not None:
+                return False, None, 409
+            if if_match is not None:
+                if cur is None or cur[1] != if_match:
+                    return False, None, 412
+            et = self._next_etag()
+            self.blobs[key] = (bytes(data), et)
+            return True, et, 201
+
+        def upload_blob(self, container: str, blob_name: str, data: bytes, content_type: str = "application/octet-stream") -> bool:
+            ok, _, _ = self.upload_blob_conditional(container, blob_name, data, content_type)
+            return ok
+
+        def download_blob_with_etag(self, container: str, blob_name: str):
+            key = f"{container}/{blob_name}"
+            cur = self.blobs.get(key)
+            if cur is None:
+                return None, None, 404
+            return cur[0], cur[1], 200
+
+        def download_blob(self, container: str, blob_name: str):
+            body, _, _ = self.download_blob_with_etag(container, blob_name)
+            return body
+
+        def delete_blob_conditional(self, container: str, blob_name: str, *, if_match=None) -> bool:
+            key = f"{container}/{blob_name}"
+            cur = self.blobs.get(key)
+            if cur is None:
+                return False
+            if if_match is not None and cur[1] != if_match:
+                return False
+            del self.blobs[key]
+            return True
+
+    monkeypatch.setenv("AZURE_STORAGE_CONNECTION_STRING", f"AccountName=mock;AccountKey={fake_key_b64};EndpointSuffix=core.windows.net")
+    DurableStateManager._instance = None
+
+    db_path = str(tmp_path / "durability_src.db")
+    db = DatabaseManager(db_path)
+    db.init_schema()
+    with db.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+            "VALUES ('DSSL', 'INE000000001', 'Dynacons', 'IT', 'IT', 'IT', '2027-01-01T00:00:00Z', 1)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv_daily (symbol, trading_date, series, open, high, low, close, adj_close, volume, "
+            "source, provenance_class, price_basis, data_status, is_synthetic, is_eligible_for_training, is_eligible_for_live_analytics) "
+            "VALUES ('DSSL', '2027-01-01', 'EQ', 900, 910, 895, 905, 905, 50000, "
+            "'YFINANCE_DYNAMIC_BACKFILL', 'VENDOR_OBSERVED', 'RAW_EXCHANGE', 'vendor_observed', 0, 0, 1)"
+        )
+
+    client = _ETagFakeAzureClient()
+    dsm = DurableStateManager(db=db)
+    dsm.client = client
+
+    # 2. Metadata upload failure retains dirty flags
+    dsm.mark_domain_dirty(["ohlcv", "quarterly"])
+    client.fail_meta_put = True
+    fail_res = dsm.flush_domain_deltas()
+    assert fail_res["synced"] is False
+    assert fail_res["metadata_synced"] is False
+    assert fail_res["status"] == "PARTIAL"
+    assert "ohlcv" in dsm._dirty_domains
+    assert "quarterly" in dsm._dirty_domains
+
+    # Retry succeeds and clears dirty flags
+    client.fail_meta_put = False
+    ok_res = dsm.flush_domain_deltas()
+    assert ok_res["synced"] is True
+    assert ok_res["metadata_synced"] is True
+    assert len(dsm._dirty_domains) == 0
+
+    # 3. Fail-closed restore when metadata is missing, corrupt, or missing a domain checksum
+    db_cold = DatabaseManager(str(tmp_path / "durability_cold.db"))
+    db_cold.init_schema()
+    with db_cold.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active) "
+            "VALUES ('DSSL', 'INE000000001', 'Dynacons', 'IT', 'IT', 'IT', '2027-01-01T00:00:00Z', 1)"
+        )
+    dsm_cold = DurableStateManager(db=db_cold)
+    dsm_cold.client = client
+
+    saved_meta = client.blobs.pop(f"{CONTAINER_NAME}/{DOMAIN_DELTA_META_BLOB}")
+    missing_res = dsm_cold.restore_domain_deltas()
+    assert missing_res["status"] == "REJECTED"
+    assert missing_res["restored"] == {}
+    assert missing_res["rejected"]["ohlcv"] == "missing_metadata_checksum"
+
+    client.blobs[f"{CONTAINER_NAME}/{DOMAIN_DELTA_META_BLOB}"] = (b"{not-valid-json", '"bad-etag"')
+    corrupt_res = dsm_cold.restore_domain_deltas()
+    assert corrupt_res["status"] == "REJECTED"
+    assert corrupt_res["rejected"]["ohlcv"] == "invalid_metadata"
+
+    # Remove ohlcv sha256 while keeping quarterly valid -> ohlcv rejected, quarterly restores
+    meta_obj = json.loads(saved_meta[0].decode("utf-8"))
+    meta_obj["domains"]["ohlcv"].pop("sha256", None)
+    client.blobs[f"{CONTAINER_NAME}/{DOMAIN_DELTA_META_BLOB}"] = (json.dumps(meta_obj).encode("utf-8"), '"partial-meta"')
+    partial_res = dsm_cold.restore_domain_deltas()
+    assert "quarterly" in partial_res["restored"]
+    assert partial_res["rejected"]["ohlcv"] == "missing_metadata_checksum"
+    with db_cold.get_readonly_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv_daily").fetchone()[0] == 0
+
+    # Restore valid metadata cleanly
+    client.blobs[f"{CONTAINER_NAME}/{DOMAIN_DELTA_META_BLOB}"] = saved_meta
+
+    # 4. Concurrent writer lock contention + expired lock takeover + CAS 412 merge
+    future_exp = (dt_mod.datetime.now(dt_mod.timezone.utc) + dt_mod.timedelta(minutes=5)).isoformat()
+    client.blobs[f"{CONTAINER_NAME}/{DOMAIN_WRITER_LOCK_BLOB}"] = (
+        json.dumps({"holder": "other-worker", "expires_at": future_exp}).encode("utf-8"),
+        '"active-lock"',
+    )
+    dsm.mark_domain_dirty(["ohlcv"])
+    lock_res = dsm.flush_domain_deltas(lock_attempts=1, lock_retry_sleep_s=0.0)
+    assert lock_res["status"] == "LOCK_CONTENTION"
+    assert lock_res["synced"] is False
+    assert "ohlcv" in dsm._dirty_domains
+
+    # Expired lock is taken over cleanly & CAS 412 preserves concurrent sibling domain pointer
+    past_exp = (dt_mod.datetime.now(dt_mod.timezone.utc) - dt_mod.timedelta(minutes=5)).isoformat()
+    client.blobs[f"{CONTAINER_NAME}/{DOMAIN_WRITER_LOCK_BLOB}"] = (
+        json.dumps({"holder": "crashed-worker", "expires_at": past_exp}).encode("utf-8"),
+        '"stale-lock"',
+    )
+
+    def _concurrent_sibling_write(c: _ETagFakeAzureClient):
+        cur_m = json.loads(c.blobs[f"{CONTAINER_NAME}/{DOMAIN_DELTA_META_BLOB}"][0].decode("utf-8"))
+        cur_m["domains"]["factors"] = {"blob_name": "durable_domains/factors_delta.json.gz", "sha256": "deadbeef" * 8}
+        c.blobs[f"{CONTAINER_NAME}/{DOMAIN_DELTA_META_BLOB}"] = (json.dumps(cur_m).encode("utf-8"), '"cas-raced-etag"')
+
+    client.on_before_meta_put = _concurrent_sibling_write
+    cas_res = dsm.flush_domain_deltas(["ohlcv"])
+    assert cas_res["synced"] is True
+    final_meta = json.loads(client.blobs[f"{CONTAINER_NAME}/{DOMAIN_DELTA_META_BLOB}"][0].decode("utf-8"))
+    assert "ohlcv" in final_meta["domains"]
+    assert final_meta["domains"]["factors"]["sha256"] == "deadbeef" * 8
+    assert f"{CONTAINER_NAME}/{DOMAIN_WRITER_LOCK_BLOB}" not in client.blobs
+    DurableStateManager._instance = None
+
+
+def test_recurring_domain_backfill_workflow_and_worker_resume(tmp_path, monkeypatch):
+    """
+    Verifies .github/workflows/cloud_domain_backfill.yml defines a bounded recurring schedule
+    with anti-overlap concurrency, and scripts/cloud_worker.py --mode domain_backfill enqueues
+    missing symbols, respects RETRY_WAIT timers, and resumes cleanly across runs.
+    """
+    import io
+    import sys
+    import types
+    import urllib.error
+    import urllib.request
+    import pytest
+    import yaml
+    from pathlib import Path
+    import scripts.cloud_worker as cw
+    from src.storage.database import DatabaseManager
+    from src.storage.durable_state import DurableStateManager
+
+    wf_path = Path(".github/workflows/cloud_domain_backfill.yml")
+    assert wf_path.exists()
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    on_cfg = wf.get("on") or wf.get(True)
+    assert "schedule" in on_cfg and len(on_cfg["schedule"]) >= 1
+    assert wf["concurrency"]["cancel-in-progress"] is False
+    job_cfg = wf["jobs"]["domain-backfill"]
+    assert "MIL_ENABLE_DOMAIN_BACKFILL_SCHEDULE" in str(job_cfg.get("if", ""))
+    assert "secrets." not in str(job_cfg.get("if", ""))
+    assert job_cfg["permissions"].get("id-token") == "write"
+    for step in job_cfg["steps"]:
+        if "if" in step:
+            assert "secrets." not in str(step["if"]), f"GitHub Actions forbids secrets.* in if: {step['if']}"
+    oidc_steps = [s for s in job_cfg["steps"] if str(s.get("uses", "")).startswith("azure/login@")]
+    assert len(oidc_steps) == 1
+    assert "vars.AZURE_STORAGE_AUTH_MODE == 'entra_cli'" in str(oidc_steps[0].get("if", ""))
+    run_cmd = job_cfg["steps"][-1]["run"]
+    assert "--mode domain_backfill" in run_cmd
+    assert "--max-items" in run_cmd
+    assert "--require-durable-sync" in run_cmd
+
+    db_path = str(tmp_path / "worker_resume.db")
+    db = DatabaseManager(db_path)
+    db.init_schema()
+    with db.write_transaction() as conn:
+        conn.executemany(
+            "INSERT INTO securities_master (symbol, isin, company_name, sector, industry, macro_sector, updated_at, is_active, is_nifty50) "
+            "VALUES (?, ?, ?, 'IT', 'IT', 'IT', '2027-01-01T00:00:00Z', 1, ?)",
+            [
+                ("DSSL", "INE000000001", "Dynacons", 0),
+                ("TCS", "INE467B01029", "TCS", 1),
+            ],
+        )
+
+    # Simulate partial run: TCS succeeds, DSSL fails once -> RETRY_WAIT; second run skips TCS & DSSL before retry_after
+    import src.data.domain_pipeline as dp_mod
+    monkeypatch.setattr(cw, "bootstrap_worker_db", lambda **kw: {})
+    calls = []
+
+    class _FakePipe(dp_mod.DomainDataPipeline):
+        def __init__(self, db_mgr):
+            def _qf(sym, is_fin):
+                calls.append(sym)
+                if sym == "TCS":
+                    return [{
+                        "symbol": "TCS", "period_end_date": "2026-09-30", "filing_date": "2026-10-15",
+                        "source_url": "https://nsearchives.nseindia.com/x.xml", "is_audited": 1,
+                        "revenue": 65000.0, "ebitda": 18000.0, "net_profit": 12000.0, "eps": 33.0,
+                        "total_debt": 0.0, "total_equity": 90000.0, "cash_flow_from_ops": None,
+                    }], "NSE_INTEGRATED_XBRL", None
+                return [], "NSE_INTEGRATED_XBRL", "HTTP 503 transient"
+            super().__init__(db_mgr, quarterly_fetcher=_qf)
+
+    monkeypatch.setattr(dp_mod, "DomainDataPipeline", _FakePipe)
+    monkeypatch.setattr("sys.argv", [
+        "cloud_worker.py", "--mode", "domain_backfill", "--db-path", db_path,
+        "--domains", "quarterly", "--max-items", "5", "--rate-limit-delay", "0.0", "--enqueue-missing", "--dry-run"
+    ])
+    cw.main()
+    assert set(calls) == {"TCS", "DSSL"}
+
+    # Immediate second run respects RETRY_WAIT backoff on DSSL and skips already-processed TCS
+    calls.clear()
+    cw.main()
+    assert calls == []
+
+    # Verify --require-durable-sync fails closed BEFORE calling providers if Azure credentials are absent
+    for var in ("AZURE_STORAGE_CONNECTION_STRING", "AZURE_STORAGE_ACCOUNT_NAME", "AZURE_STORAGE_ACCOUNT", "AZURE_STORAGE_AUTH_MODE"):
+        monkeypatch.delenv(var, raising=False)
+    DurableStateManager._instance = None
+    monkeypatch.setattr("sys.argv", [
+        "cloud_worker.py", "--mode", "domain_backfill", "--db-path", db_path,
+        "--domains", "quarterly", "--max-items", "5", "--require-durable-sync"
+    ])
+    with pytest.raises(SystemExit, match="FAIL-CLOSED"):
+        cw.main()
+    assert calls == []
+
+    # Verify CI=true + AZURE_STORAGE_AUTH_MODE=entra_cli uses AzureCliCredential (matching azure/login@v2)
+    # and fails closed on HTTP 403 BEFORE touching providers
+    class _FakeToken:
+        def __init__(self, tok):
+            self.token = tok
+            self.expires_on = 9_999_999_999.0
+
+    cli_calls = []
+
+    class _FakeCliCred:
+        def get_token(self, scope):
+            cli_calls.append(scope)
+            return _FakeToken("oidc-cli-token")
+
+    monkeypatch.setitem(sys.modules, "azure.identity", types.SimpleNamespace(AzureCliCredential=_FakeCliCred, DefaultAzureCredential=object))
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "milstatearchive74b8")
+    monkeypatch.setenv("AZURE_STORAGE_AUTH_MODE", "entra_cli")
+
+    def _blob_403(req, timeout=20):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _blob_403)
+    DurableStateManager._instance = None
+    with pytest.raises(SystemExit, match="HTTP 403"):
+        cw.main()
+    assert len(cli_calls) == 1
+    assert calls == []
+
+    # When Blob preflight returns 404 (empty container, valid RBAC), preflight passes and pipeline proceeds
+    def _blob_404(req, timeout=20):
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _blob_404)
+    DurableStateManager._instance = None
+    cw.main()
+    DurableStateManager._instance = None

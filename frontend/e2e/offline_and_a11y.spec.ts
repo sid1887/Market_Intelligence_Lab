@@ -1330,4 +1330,289 @@ test.describe("Phase 5/6 Offline Cache, Concurrency, PWA & WCAG Accessibility", 
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("SystemLogsDrawer renders 4-domain coverage inspector and stock page distinguishes RETRY_WAIT and FAILED states", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+
+    await installStandardMocks(page);
+
+    await page.route("**/api/v1/health", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          status: "healthy",
+          database: "ok",
+          rss_mb: 245.1,
+          memory_headroom_mb: 266.9,
+          cgroup_memory_limit_mb: 512.0,
+          durable_state_status: "IN_SYNC_AZURE",
+          active_champion_model: "DETERMINISTIC_COMPOSITE",
+          timestamp: "2027-01-01T12:00:00Z",
+        }),
+      })
+    );
+    await page.route("**/api/v1/models/tournament", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          status: "NOT_PROMOTED",
+          active_champion_model: "DETERMINISTIC_COMPOSITE",
+          is_stale: false,
+          timestamp: "2027-01-01T12:00:00Z",
+        }),
+      })
+    );
+    await page.route("**/api/v1/system/logs*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ rss_mb: 245.1, total_buffered: 0, count: 0, logs: [] }),
+      })
+    );
+    await page.route("**/api/v1/system/data-readiness", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          readiness_status: "PARTIAL",
+          official_eligible_ohlcv_rows: 44868,
+          official_symbols: 1145,
+          vendor_adjusted_rows: 4377,
+          latest_vendor_date: "2027-01-01",
+          factor_rows: 6083,
+          factor_symbols: 1116,
+          missing_factor_count: 39305,
+          tri_rows: 40,
+          latest_tri_date: "2026-12-24",
+          active_universe_count: 1153,
+          ohlcv_covered_symbols: 1145,
+          quarterly_covered_symbols: 585,
+          quarterly_missing_symbols: 568,
+        }),
+      })
+    );
+    await page.route("**/api/v1/system/data-coverage*", (route) => {
+      const url = new URL(route.request().url());
+      const sym = (url.searchParams.get("symbol") || "").toUpperCase();
+      const baseSymbols = [
+        {
+          symbol: "DSSL",
+          in_universe: true,
+          isin: "INE000000001",
+          company_name: "Dynacons Systems & Solutions Ltd",
+          sector: "IT",
+          domains: {
+            ohlcv: {
+              domain: "ohlcv",
+              status: "CURRENT",
+              source: "yfinance_5y",
+              provenance_class: "VENDOR_OBSERVED",
+              rows_count: 1234,
+              official_rows: 40,
+              vendor_rows: 1194,
+              min_date: "2022-01-03",
+              max_date: "2027-01-01",
+              last_attempt_at: "2027-01-01T11:55:00Z",
+              last_success_at: "2027-01-01T11:55:00Z",
+              next_retry_at: null,
+              last_error: null,
+              queue_status: "SUCCEEDED",
+              survives_redeploy: true,
+            },
+            quarterly: {
+              domain: "quarterly",
+              status: "FAILED",
+              source: "NSE_INTEGRATED_XBRL",
+              provenance_class: "NONE",
+              rows_count: 0,
+              official_rows: 0,
+              vendor_rows: 0,
+              min_date: null,
+              max_date: null,
+              last_attempt_at: "2027-01-01T11:56:00Z",
+              last_success_at: null,
+              next_retry_at: null,
+              last_error: "NSE WAF HTTP 403 after 5 retries",
+              queue_status: "FAILED_PERMANENT",
+              survives_redeploy: true,
+            },
+          },
+        },
+        {
+          symbol: "HAL",
+          in_universe: true,
+          isin: "INE066F01020",
+          company_name: "Hindustan Aeronautics Ltd",
+          sector: "Capital Goods",
+          domains: {
+            ohlcv: {
+              domain: "ohlcv",
+              status: "STALE",
+              source: "NSE_BHAVCOPY_ARCHIVE",
+              provenance_class: "EXCHANGE_OFFICIAL",
+              rows_count: 40,
+              official_rows: 40,
+              vendor_rows: 0,
+              min_date: "2026-10-29",
+              max_date: "2026-12-24",
+              last_attempt_at: null,
+              last_success_at: null,
+              next_retry_at: null,
+              last_error: null,
+              queue_status: null,
+              survives_redeploy: true,
+            },
+          },
+        },
+      ];
+      const filtered = sym ? baseSymbols.filter((s) => s.symbol === sym) : baseSymbols;
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          summary: {
+            active_universe_count: 1153,
+            common_verified_session_date: "2026-12-24",
+            common_verified_session_symbols: 1111,
+            latest_ohlcv_date: "2027-01-01",
+            ohlcv_depth_distribution: { "0_bars": 8, sparse_1_59: 1141, medium_60_239: 0, partial_240_999: 0, deep_1000_plus: 4 },
+            ohlcv_freshness_distribution: { current_within_7d: 154, stale_8_30d: 988, very_stale_gt30d: 3, no_ohlcv: 8 },
+            durability: {
+              durable_state_status: "IN_SYNC_AZURE",
+              durable_backends_active: ["azure_blob"],
+              azure_blob_configured: true,
+              survives_redeploy: true,
+              dirty_domains: [],
+              last_domain_flush_at: "2027-01-01T11:58:00Z",
+            },
+            queue: { counts: { RETRY_WAIT: 2, FAILED_PERMANENT: 1 }, recent_failures: [] },
+            domains: {
+              ohlcv: {
+                domain: "ohlcv", status: "PARTIAL", active_universe_count: 1153, covered_symbols: 1145,
+                status_breakdown: { CURRENT: 4, STALE: 1141 }, total_rows: 49245, official_rows: 44868, vendor_rows: 4377,
+                min_date: "2022-01-03", max_date: "2027-01-01", survives_redeploy: true, persistence_mode: "AZURE_DURABLE_DELTA",
+                last_durable_sync_at: "2027-01-01T11:58:00Z", source_catalog: { primary_source: "NSE_BHAVCOPY_ARCHIVE" },
+              },
+              quarterly: {
+                domain: "quarterly", status: "PARTIAL", active_universe_count: 1153, covered_symbols: 585,
+                status_breakdown: { CURRENT: 402, PARTIAL: 183 }, total_rows: 2612, official_rows: 446, vendor_rows: 2166,
+                min_date: "2024-03-31", max_date: "2026-09-30", survives_redeploy: true, persistence_mode: "AZURE_DURABLE_DELTA",
+                last_durable_sync_at: "2027-01-01T11:58:00Z", source_catalog: { primary_source: "NSE_INTEGRATED_XBRL" },
+              },
+              factors: {
+                domain: "factors", status: "PARTIAL", active_universe_count: 1153, covered_symbols: 1116,
+                status_breakdown: {}, total_rows: 6083, official_rows: 6083, vendor_rows: 0,
+                min_date: "2026-12-18", max_date: "2027-01-01", survives_redeploy: true, persistence_mode: "AZURE_DURABLE_DELTA",
+                last_durable_sync_at: "2027-01-01T11:58:00Z", source_catalog: { primary_source: "INTERNAL_VECTORIZED_FACTOR_CALCULATOR" },
+              },
+              reference: {
+                domain: "reference", status: "PARTIAL", active_universe_count: 1153, covered_symbols: 620,
+                status_breakdown: {}, total_rows: 7460, official_rows: 475, vendor_rows: 6985,
+                min_date: "2024-01-01", max_date: "2026-12-24", survives_redeploy: true, persistence_mode: "AZURE_DURABLE_DELTA",
+                last_durable_sync_at: "2027-01-01T11:58:00Z", source_catalog: { primary_source: "NSE_CORPORATE_API + NSE_SHAREHOLDING_MASTER" },
+              },
+            },
+            sources: {},
+          },
+          total_matched: filtered.length,
+          offset: 0,
+          limit: 10,
+          symbols: filtered,
+        }),
+      });
+    });
+
+    await page.route("**/api/v1/stocks/DSSL/tearsheet*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          symbol: "DSSL",
+          company_name: "Dynacons Systems & Solutions Ltd",
+          isin: "INE000000001",
+          sector: "IT",
+          industry: "IT Services",
+          is_nifty50: false,
+          is_watchlist: false,
+          as_of_date: "2027-01-01",
+          latest_ohlcv: { trading_date: "2027-01-01", open: 900, high: 915, low: 895, close: 910, volume: 45000, delivery_pct: 52.0, turnover_cr: 4.1 },
+          technicals: { ret_1d: 0.01, ret_1d_pct: 1.0, ret_5d: 0.02, ret_20d: 0.05, sma_20: 890, sma_50: 870, sma_200: 830, dist_sma200_pct: 9.6, price_above_sma200: true, volatility_annualized: 0.35, beta_60d_nifty: 1.0, volume_ratio_20d: 1.1, volume_zscore_50d: 0.2, pct_from_52w_high: -5.0 },
+          fundamentals: { roe_pct: null, debt_to_equity: null, ttm_pe: null, opm_pct: null },
+          recent_disclosures: [],
+          quarterly_status: {
+            status: "FAILED",
+            symbol_in_universe: true,
+            rows_count: 0,
+            active_job_id: null,
+            last_error: "NSE WAF HTTP 403 after 5 retries",
+            survives_redeploy: true,
+            message: "Quarterly ingestion failed for DSSL: NSE WAF HTTP 403 after 5 retries.",
+          },
+          quarterly_statements: [],
+          history: [{ time: "2027-01-01", open: 900, high: 915, low: 895, close: 910, volume: 45000, provenance_class: "VENDOR_OBSERVED" }],
+        }),
+      })
+    );
+
+    await page.goto("/stocks/DSSL", { waitUntil: "domcontentloaded" });
+    await expect(page.getByText("Quarterly Filings Ingestion Failed")).toBeVisible({ timeout: 8000 });
+    await expect(page.getByText(/NSE WAF HTTP 403/i).first()).toBeVisible();
+    await expect(page.getByText("AZURE_DURABLE").first()).toBeVisible();
+
+    // Open SystemLogsDrawer via Alt+l -> switch to Container Health & RAM tab
+    await page.keyboard.press("Alt+l");
+    await page.getByRole("button", { name: /Container Health & RAM/i }).click();
+    const inspector = page.getByTestId("domain-coverage-inspector");
+    await expect(inspector).toBeVisible({ timeout: 8000 });
+    await expect(inspector.getByText("AZURE_DURABLE_DELTA").first()).toBeVisible();
+    await expect(page.getByTestId("domain-card-ohlcv")).toBeVisible();
+    await expect(page.getByTestId("domain-card-quarterly")).toBeVisible();
+    await expect(page.getByTestId("domain-card-factors")).toBeVisible();
+    await page.getByTestId("domain-card-reference").waitFor({ state: "visible" });
+    await expect(page.getByTestId("coverage-symbol-DSSL")).toBeVisible();
+
+    // Check RETRY_WAIT state on HAL stock page
+    await page.route("**/api/v1/stocks/HAL/tearsheet*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          symbol: "HAL",
+          company_name: "Hindustan Aeronautics Ltd",
+          isin: "INE066F01020",
+          sector: "Capital Goods",
+          industry: "Defense",
+          is_nifty50: false,
+          is_watchlist: false,
+          as_of_date: "2026-12-24",
+          latest_ohlcv: { trading_date: "2026-12-24", open: 4000, high: 4050, low: 3980, close: 4020, volume: 100000, delivery_pct: 50.0, turnover_cr: 40.2 },
+          technicals: { ret_1d: 0.01, ret_1d_pct: 1.0, ret_5d: 0.02, ret_20d: 0.05, sma_20: 4000, sma_50: 3950, sma_200: 3800, dist_sma200_pct: 5.8, price_above_sma200: true, volatility_annualized: 0.25, beta_60d_nifty: 1.0, volume_ratio_20d: 1.0, volume_zscore_50d: 0.1, pct_from_52w_high: -4.0 },
+          fundamentals: { roe_pct: null, debt_to_equity: null, ttm_pe: null, opm_pct: null },
+          recent_disclosures: [],
+          quarterly_status: {
+            status: "QUEUED",
+            queue_status: "RETRY_WAIT",
+            symbol_in_universe: true,
+            rows_count: 0,
+            active_job_id: "bf_quarterly_retry1",
+            active_job_status: "RETRY_WAIT",
+            next_retry_at: "2027-01-01T12:15:00Z",
+            last_error: "NSE transient 503",
+            survives_redeploy: true,
+            message: "Quarterly statement backfill waiting to retry for HAL.",
+          },
+          quarterly_statements: [],
+          history: [{ time: "2026-12-24", open: 4000, high: 4050, low: 3980, close: 4020, volume: 100000, provenance_class: "EXCHANGE_OFFICIAL" }],
+        }),
+      })
+    );
+    await page.goto("/stocks/HAL", { waitUntil: "domcontentloaded" });
+    await expect(page.getByText("Quarterly Filings Retry Scheduled")).toBeVisible({ timeout: 8000 });
+    await expect(page.getByText(/Next Retry: 2027-01-01T12:15:00Z/)).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
 });

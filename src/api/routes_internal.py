@@ -810,6 +810,17 @@ def sync_internal_state_endpoint(
             logger.warning(f"[INTERNAL-SYNC] Failed to invalidate screener cache: {e}")
         finally:
             cache_invalidation_ms = round((time.monotonic() - inv_t0) * 1000.0, 2)
+        try:
+            from src.storage.durable_state import mark_domain_dirty
+            dirty_doms = []
+            if payload.ohlcv_bars:
+                dirty_doms.append("ohlcv")
+            if payload.factor_updates:
+                dirty_doms.append("factors")
+            if dirty_doms:
+                mark_domain_dirty(dirty_doms)
+        except Exception:
+            pass
 
     total_ms = round((time.monotonic() - sync_t0) * 1000.0, 2)
     timings_ms = {

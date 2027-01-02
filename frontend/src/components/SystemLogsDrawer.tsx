@@ -16,7 +16,15 @@ import {
   ShieldCheck,
   RefreshCw,
 } from "lucide-react";
-import { API_BASE, DEFAULT_HEADERS, fetchTournamentSummary, TournamentSummary } from "@/lib/api";
+import {
+  API_BASE,
+  DEFAULT_HEADERS,
+  DomainCoverageResponse,
+  DomainStatusState,
+  fetchSystemDataCoverage,
+  fetchTournamentSummary,
+  TournamentSummary,
+} from "@/lib/api";
 import { telemetry, LogEntry } from "@/lib/telemetry";
 import { milEvents } from "@/lib/store";
 
@@ -92,6 +100,11 @@ export default function SystemLogsDrawer() {
   const [health, setHealth] = useState<HealthTelemetry | null>(null);
   const [dataReadiness, setDataReadiness] = useState<DataReadinessReport | null>(null);
   const [readinessError, setReadinessError] = useState<string | null>(null);
+  const [domainCoverage, setDomainCoverage] = useState<DomainCoverageResponse | null>(null);
+  const [coverageError, setCoverageError] = useState<string | null>(null);
+  const [coverageSymbolFilter, setCoverageSymbolFilter] = useState<string>("");
+  const [coverageStatusFilter, setCoverageStatusFilter] = useState<string>("ALL");
+  const [coverageLoading, setCoverageLoading] = useState<boolean>(false);
   const [loadingData, setLoadingData] = useState<boolean>(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -175,11 +188,40 @@ export default function SystemLogsDrawer() {
     }
   }, []);
 
+  const fetchDomainCoverage = useCallback(
+    async (symOverride?: string, statusOverride?: string) => {
+      try {
+        setCoverageLoading(true);
+        setCoverageError(null);
+        const sym = (symOverride !== undefined ? symOverride : coverageSymbolFilter).trim().toUpperCase();
+        const st = statusOverride !== undefined ? statusOverride : coverageStatusFilter;
+        const data = await fetchSystemDataCoverage({
+          symbol: sym || undefined,
+          statusFilter: st && st !== "ALL" ? st : undefined,
+          limit: sym ? 25 : 10,
+          offset: 0,
+        });
+        setDomainCoverage(data);
+      } catch (err) {
+        setCoverageError(err instanceof Error ? err.message : "Domain coverage endpoint unreachable");
+      } finally {
+        setCoverageLoading(false);
+      }
+    },
+    [coverageSymbolFilter, coverageStatusFilter]
+  );
+
   const refreshAll = useCallback(async () => {
     setLoadingData(true);
-    await Promise.allSettled([fetchLogs(), fetchHealth(), fetchDataReadiness(), fetchTournament()]);
+    await Promise.allSettled([
+      fetchLogs(),
+      fetchHealth(),
+      fetchDataReadiness(),
+      fetchDomainCoverage(),
+      fetchTournament(),
+    ]);
     setLoadingData(false);
-  }, [fetchLogs, fetchHealth, fetchDataReadiness, fetchTournament]);
+  }, [fetchLogs, fetchHealth, fetchDataReadiness, fetchDomainCoverage, fetchTournament]);
 
   useEffect(() => {
     if (isOpen) {
@@ -702,6 +744,223 @@ export default function SystemLogsDrawer() {
                         <span className="text-cyan-300 font-semibold">
                           {dataReadiness.tri_rows} (latest {dataReadiness.latest_tri_date || "—"})
                         </span>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* Durable Domain Coverage & Pipeline Inspector */}
+                <div
+                  data-testid="domain-coverage-inspector"
+                  className="p-4 rounded-xl bg-[#020409] border border-white/[0.08] space-y-3 text-xs font-mono"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[10px] text-slate-300 font-bold uppercase">
+                      Domain Coverage &amp; Redeploy Persistence Inspector
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {domainCoverage?.summary?.durability && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                            domainCoverage.summary.durability.survives_redeploy
+                              ? "bg-emerald-950 text-emerald-300 border-emerald-500/40"
+                              : "bg-amber-950 text-amber-300 border-amber-500/40"
+                          }`}
+                        >
+                          {domainCoverage.summary.durability.survives_redeploy
+                            ? "AZURE_DURABLE_DELTA"
+                            : "EPHEMERAL_SQLITE_ONLY"}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void fetchDomainCoverage()}
+                        className="text-[10px] text-cyan-400 hover:text-cyan-300 underline"
+                      >
+                        Refresh
+                      </button>
+                    </div>
+                  </div>
+
+                  {coverageLoading && !domainCoverage ? (
+                    <p className="text-slate-400">Loading domain coverage inspector…</p>
+                  ) : coverageError ? (
+                    <p className="text-rose-400">Domain coverage error: {coverageError}</p>
+                  ) : !domainCoverage ? (
+                    <p className="text-slate-500">Domain coverage unavailable.</p>
+                  ) : (
+                    <>
+                      {/* 4 Domain Summary Cards */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {(["ohlcv", "quarterly", "factors", "reference"] as const).map((domKey) => {
+                          const card = domainCoverage.summary.domains?.[domKey];
+                          if (!card) return null;
+                          const st = card.status as DomainStatusState;
+                          const badgeCls =
+                            st === "CURRENT"
+                              ? "bg-emerald-950 text-emerald-300 border-emerald-500/40"
+                              : st === "PARTIAL" || st === "STALE"
+                                ? "bg-amber-950 text-amber-300 border-amber-500/40"
+                                : st === "PENDING"
+                                  ? "bg-sky-950 text-sky-300 border-sky-500/40"
+                                  : "bg-rose-950 text-rose-300 border-rose-500/40";
+                          return (
+                            <div
+                              key={domKey}
+                              data-testid={`domain-card-${domKey}`}
+                              className="p-2.5 rounded-lg bg-[#050a14] border border-white/[0.06] space-y-1"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-bold uppercase text-slate-200">{domKey}</span>
+                                <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${badgeCls}`}>
+                                  {st}
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-[10px]">
+                                <span className="text-slate-400">Covered:</span>
+                                <span className="text-slate-200">
+                                  {card.covered_symbols.toLocaleString()} / {card.active_universe_count.toLocaleString()} syms
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-[10px]">
+                                <span className="text-slate-400">Rows (Off / Vend):</span>
+                                <span className="text-slate-200">
+                                  {card.total_rows.toLocaleString()} ({card.official_rows.toLocaleString()} / {card.vendor_rows.toLocaleString()})
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-[10px]">
+                                <span className="text-slate-400">Span:</span>
+                                <span className="text-cyan-300">
+                                  {card.min_date || "—"} .. {card.max_date || "—"}
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-[10px]">
+                                <span className="text-slate-400">Source:</span>
+                                <span className="text-slate-300 truncate max-w-[170px]" title={card.source_catalog?.primary_source}>
+                                  {card.source_catalog?.primary_source || "—"}
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-[10px]">
+                                <span className="text-slate-400">Persistence:</span>
+                                <span className={card.survives_redeploy ? "text-emerald-300" : "text-amber-300"}>
+                                  {card.persistence_mode}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* OHLCV Depth Distribution + Queue Telemetry */}
+                      <div className="p-2.5 rounded-lg bg-[#050a14] border border-white/[0.06] space-y-1.5 text-[10px]">
+                        <div className="text-slate-400 font-semibold uppercase">
+                          Universe Depth &amp; Queue Telemetry
+                        </div>
+                        <div className="flex flex-wrap gap-2 text-slate-300">
+                          <span>0 bars: <b>{domainCoverage.summary.ohlcv_depth_distribution?.["0_bars"] ?? 0}</b></span>
+                          <span>1–59: <b>{domainCoverage.summary.ohlcv_depth_distribution?.["sparse_1_59"] ?? 0}</b></span>
+                          <span>60–239: <b>{domainCoverage.summary.ohlcv_depth_distribution?.["medium_60_239"] ?? 0}</b></span>
+                          <span>240–999: <b>{domainCoverage.summary.ohlcv_depth_distribution?.["partial_240_999"] ?? 0}</b></span>
+                          <span>1000+: <b className="text-emerald-300">{domainCoverage.summary.ohlcv_depth_distribution?.["deep_1000_plus"] ?? 0}</b></span>
+                        </div>
+                        <div className="flex flex-wrap gap-2 text-slate-400">
+                          <span>
+                            Queue: PENDING {domainCoverage.summary.queue?.counts?.PENDING ?? 0} ·
+                            RETRY_WAIT {domainCoverage.summary.queue?.counts?.RETRY_WAIT ?? 0} ·
+                            FAILED {domainCoverage.summary.queue?.counts?.FAILED_PERMANENT ?? 0} ·
+                            UNAVAILABLE {domainCoverage.summary.queue?.counts?.UNAVAILABLE_UPSTREAM ?? 0}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Symbol Coverage Lookup */}
+                      <div className="space-y-2 pt-1 border-t border-white/[0.06]">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <input
+                            type="text"
+                            aria-label="Inspect symbol domain coverage"
+                            placeholder="Symbol (e.g. DSSL, HAL)"
+                            value={coverageSymbolFilter}
+                            onChange={(e) => setCoverageSymbolFilter(e.target.value.toUpperCase())}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void fetchDomainCoverage(coverageSymbolFilter, coverageStatusFilter);
+                            }}
+                            className="bg-[#060b16] border border-white/10 rounded px-2 py-1 text-[11px] text-slate-200 w-36 focus:outline-none focus:border-cyan-500/50"
+                          />
+                          <select
+                            aria-label="Filter symbol coverage status"
+                            value={coverageStatusFilter}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setCoverageStatusFilter(val);
+                              void fetchDomainCoverage(coverageSymbolFilter, val);
+                            }}
+                            className="bg-[#060b16] border border-white/10 rounded px-2 py-1 text-[11px] text-slate-200"
+                          >
+                            {(["ALL", "CURRENT", "STALE", "PARTIAL", "UNAVAILABLE", "PENDING", "FAILED"] as const).map((s) => (
+                              <option key={s} value={s}>{s}</option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => void fetchDomainCoverage(coverageSymbolFilter, coverageStatusFilter)}
+                            className="px-2 py-1 rounded bg-cyan-950/60 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold hover:bg-cyan-900/60"
+                          >
+                            Inspect ({domainCoverage.total_matched})
+                          </button>
+                        </div>
+
+                        <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                          {domainCoverage.symbols.length === 0 ? (
+                            <p className="text-[10px] text-slate-500">No symbols match the current filter.</p>
+                          ) : (
+                            domainCoverage.symbols.slice(0, 8).map((symRow) => (
+                              <div
+                                key={symRow.symbol}
+                                data-testid={`coverage-symbol-${symRow.symbol}`}
+                                className="p-2 rounded bg-[#050a14] border border-white/[0.05] space-y-1 text-[10px]"
+                              >
+                                <div className="flex items-center justify-between">
+                                  <span className="font-bold text-slate-100">
+                                    {symRow.symbol}{" "}
+                                    {!symRow.in_universe && (
+                                      <span className="text-amber-300 font-normal">(NOT_IN_UNIVERSE)</span>
+                                    )}
+                                  </span>
+                                  <span className="text-slate-500 truncate max-w-[180px]">{symRow.company_name || "—"}</span>
+                                </div>
+                                <div className="grid grid-cols-1 gap-1">
+                                  {Object.entries(symRow.domains).map(([dName, dInfo]) => (
+                                    <div key={dName} className="flex flex-wrap items-center justify-between gap-1 text-[9.5px] border-t border-white/[0.04] pt-1">
+                                      <span className="uppercase text-slate-400 w-16">{dName}</span>
+                                      <span className={
+                                        dInfo.status === "CURRENT" ? "text-emerald-300 font-bold"
+                                        : dInfo.status === "PARTIAL" || dInfo.status === "STALE" ? "text-amber-300 font-bold"
+                                        : dInfo.status === "PENDING" ? "text-sky-300 font-bold"
+                                        : "text-rose-300 font-bold"
+                                      }>
+                                        {dInfo.status}
+                                      </span>
+                                      <span className="text-slate-300">
+                                        {dInfo.rows_count} rows · {dInfo.provenance_class} · {dInfo.source}
+                                      </span>
+                                      <span className="text-slate-400">
+                                        {dInfo.min_date || "—"}..{dInfo.max_date || "—"} ·{" "}
+                                        {dInfo.survives_redeploy ? "durable" : "ephemeral"}
+                                      </span>
+                                      {(dInfo.last_error || dInfo.next_retry_at) && (
+                                        <span className="w-full text-rose-300 truncate" title={dInfo.last_error || ""}>
+                                          {dInfo.last_error ? `err: ${dInfo.last_error}` : ""}{" "}
+                                          {dInfo.next_retry_at ? `(retry ${dInfo.next_retry_at})` : ""}
+                                        </span>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
                       </div>
                     </>
                   )}

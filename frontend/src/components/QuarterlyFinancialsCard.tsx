@@ -26,13 +26,32 @@ export interface QuarterlyStatement {
 }
 
 export interface QuarterlyStatus {
-  status: "AVAILABLE" | "AVAILABLE_PARTIAL" | "PARTIAL_CORRUPTED" | "QUEUED" | "NOT_INGESTED" | "NOT_IN_UNIVERSE" | string;
+  status:
+    | "AVAILABLE"
+    | "AVAILABLE_PARTIAL"
+    | "PARTIAL_CORRUPTED"
+    | "CURRENT"
+    | "STALE"
+    | "PARTIAL"
+    | "QUEUED"
+    | "RETRY_WAIT"
+    | "FAILED"
+    | "UNAVAILABLE"
+    | "NOT_INGESTED"
+    | "NOT_IN_UNIVERSE"
+    | string;
   symbol_in_universe?: boolean;
   rows_count?: number;
   latest_period?: string | null;
   latest_source?: string | null;
   active_job_id?: string | null;
   active_job_status?: string | null;
+  queue_status?: string | null;
+  last_success_at?: string | null;
+  last_attempt_at?: string | null;
+  next_retry_at?: string | null;
+  last_error?: string | null;
+  survives_redeploy?: boolean;
   message?: string;
 }
 
@@ -51,30 +70,92 @@ export function QuarterlyFinancialsCard({ symbol, statements = [], quarterlyStat
   const recentFirst = [...statements].sort((a, b) => (a.period_end_date < b.period_end_date ? 1 : -1));
 
   if (!statements || statements.length === 0) {
-    const isActuallyQueued = quarterlyStatus?.status === "QUEUED" && Boolean(quarterlyStatus?.active_job_id);
-    const isUnknownSymbol = quarterlyStatus?.status === "NOT_IN_UNIVERSE";
+    const rawStatus = String(quarterlyStatus?.status || "NOT_INGESTED").toUpperCase();
+    const isActuallyQueued =
+      (rawStatus === "QUEUED" || rawStatus === "RETRY_WAIT" || rawStatus === "PENDING") &&
+      Boolean(quarterlyStatus?.active_job_id);
+    const isFailed = rawStatus === "FAILED" || rawStatus === "FAILED_PERMANENT";
+    const isUnavailableUpstream = rawStatus === "UNAVAILABLE" || rawStatus === "UNAVAILABLE_UPSTREAM" || rawStatus === "NOT_SOURCED";
+    const isUnknownSymbol = rawStatus === "NOT_IN_UNIVERSE";
+    const isRetryWait = String(quarterlyStatus?.queue_status || "").toUpperCase() === "RETRY_WAIT" || rawStatus === "RETRY_WAIT";
     const heading = isActuallyQueued
-      ? "Quarterly Filings Hydration Active"
+      ? isRetryWait
+        ? "Quarterly Filings Retry Scheduled"
+        : "Quarterly Filings Hydration Active"
+      : isFailed
+      ? "Quarterly Filings Ingestion Failed"
+      : isUnavailableUpstream
+      ? "Quarterly Filings Unavailable Upstream"
       : isUnknownSymbol
       ? "Symbol Not in Active Equity Universe"
       : "Quarterly Filings Not Ingested";
     const bodyText =
       quarterlyStatus?.message ||
       (isActuallyQueued
-        ? `Quarterly statement job ${quarterlyStatus?.active_job_id} is ${quarterlyStatus?.active_job_status || "QUEUED"} for ${symbol}.`
+        ? `Quarterly statement job ${quarterlyStatus?.active_job_id} is ${quarterlyStatus?.active_job_status || quarterlyStatus?.queue_status || "QUEUED"} for ${symbol}.`
+        : isFailed
+        ? `Quarterly ingestion failed for ${symbol}${quarterlyStatus?.last_error ? `: ${quarterlyStatus.last_error}` : "."}`
+        : isUnavailableUpstream
+        ? `Upstream providers returned no quarterly filings for ${symbol}. Check NSE XBRL / yfinance availability.`
         : isUnknownSymbol
         ? `${symbol} is not in securities_master; no quarterly filings are stored or queued.`
         : `Discrete quarterly financial statements for ${symbol} have not yet been ingested from exchange archives. No automated hydration job is currently queued.`);
     return (
-      <div className="bg-[#080c14] border border-white/[0.08] rounded-2xl p-6 text-center space-y-3">
+      <div
+        data-testid="quarterly-empty-state"
+        data-quarterly-status={rawStatus}
+        className="bg-[#080c14] border border-white/[0.08] rounded-2xl p-6 text-center space-y-3"
+      >
         <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-400 flex items-center justify-center mx-auto">
           <FileText className="w-5 h-5" />
         </div>
-        <h3 className="text-sm font-mono font-bold text-slate-200">{heading}</h3>
+        <div className="flex items-center justify-center gap-2 flex-wrap">
+          <h3 className="text-sm font-mono font-bold text-slate-200">{heading}</h3>
+          <span
+            className={cn(
+              "px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border",
+              isFailed
+                ? "bg-rose-950/70 border-rose-500/40 text-rose-300"
+                : isActuallyQueued
+                ? "bg-sky-950/70 border-sky-500/40 text-sky-300"
+                : isUnavailableUpstream
+                ? "bg-amber-950/70 border-amber-500/40 text-amber-300"
+                : "bg-slate-900 border-white/15 text-slate-300"
+            )}
+          >
+            {rawStatus}
+          </span>
+        </div>
         <p className="text-xs font-mono text-slate-400 max-w-md mx-auto">{bodyText}</p>
         {isActuallyQueued && quarterlyStatus?.active_job_id && (
           <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-cyan-950/60 border border-cyan-500/30 text-[11px] font-mono text-cyan-300">
-            Job ID: {quarterlyStatus.active_job_id} ({quarterlyStatus.active_job_status || "QUEUED"})
+            Job ID: {quarterlyStatus.active_job_id} ({quarterlyStatus.active_job_status || quarterlyStatus.queue_status || "QUEUED"})
+          </div>
+        )}
+        {(quarterlyStatus?.last_error || quarterlyStatus?.next_retry_at || typeof quarterlyStatus?.survives_redeploy === "boolean") && (
+          <div className="flex flex-wrap items-center justify-center gap-2 text-[10px] font-mono text-slate-400 pt-1">
+            {quarterlyStatus?.next_retry_at && (
+              <span className="px-2 py-0.5 rounded bg-sky-950/50 border border-sky-500/30 text-sky-300">
+                Next Retry: {quarterlyStatus.next_retry_at}
+              </span>
+            )}
+            {quarterlyStatus?.last_error && (
+              <span className="px-2 py-0.5 rounded bg-rose-950/50 border border-rose-500/30 text-rose-300 max-w-md truncate" title={quarterlyStatus.last_error}>
+                Error: {quarterlyStatus.last_error}
+              </span>
+            )}
+            {typeof quarterlyStatus?.survives_redeploy === "boolean" && (
+              <span
+                className={cn(
+                  "px-2 py-0.5 rounded border",
+                  quarterlyStatus.survives_redeploy
+                    ? "bg-emerald-950/50 border-emerald-500/30 text-emerald-300"
+                    : "bg-amber-950/50 border-amber-500/30 text-amber-300"
+                )}
+              >
+                {quarterlyStatus.survives_redeploy ? "AZURE_DURABLE" : "EPHEMERAL_SQLITE"}
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -134,14 +215,40 @@ export function QuarterlyFinancialsCard({ symbol, statements = [], quarterlyStat
             <BarChart3 className="w-4 h-4" />
           </div>
           <div>
-            <h3 className="text-base font-bold text-white font-mono tracking-tight flex items-center gap-2">
+            <h3 className="text-base font-bold text-white font-mono tracking-tight flex items-center gap-2 flex-wrap">
               Quarterly Financial Performance
               <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-950/80 border border-cyan-500/30 text-cyan-300 font-mono">
                 {statements.length} Quarters
               </span>
+              {quarterlyStatus?.status && (
+                <span
+                  data-testid="quarterly-status-badge"
+                  className={cn(
+                    "text-[10px] px-2 py-0.5 rounded-full border font-mono",
+                    quarterlyStatus.status === "AVAILABLE" || quarterlyStatus.status === "CURRENT"
+                      ? "bg-emerald-950/80 border-emerald-500/30 text-emerald-300"
+                      : "bg-amber-950/80 border-amber-500/30 text-amber-300"
+                  )}
+                >
+                  {quarterlyStatus.status}
+                </span>
+              )}
+              {typeof quarterlyStatus?.survives_redeploy === "boolean" && (
+                <span
+                  className={cn(
+                    "text-[10px] px-2 py-0.5 rounded-full border font-mono",
+                    quarterlyStatus.survives_redeploy
+                      ? "bg-emerald-950/50 border-emerald-500/25 text-emerald-300"
+                      : "bg-amber-950/50 border-amber-500/25 text-amber-300"
+                  )}
+                >
+                  {quarterlyStatus.survives_redeploy ? "AZURE_DURABLE" : "EPHEMERAL_SQLITE"}
+                </span>
+              )}
             </h3>
             <p className="text-[11px] text-slate-400 font-mono">
               Source: {latestQ?.filing_source || "Warehouse Statements"} · Period: {latestQ?.period_end_date || "—"}
+              {quarterlyStatus?.last_success_at ? ` · Synced: ${quarterlyStatus.last_success_at.slice(0, 10)}` : ""}
             </p>
           </div>
         </div>
